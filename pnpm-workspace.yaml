@@ -1,0 +1,10 @@
+# Permit native binary setup and the protobuf version check. Skip banners and no-ops.
+allowBuilds:
+  '@google/genai': false
+  core-js: false
+  es5-ext: false
+  esbuild: true
+  onnxruntime-node: true
+  protobufjs: true
+  sharp: true
+  tesseract.js: false
