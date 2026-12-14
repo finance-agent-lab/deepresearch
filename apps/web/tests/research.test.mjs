@@ -1287,3 +1287,139 @@ test('missing figure markers, editorial blockers and unsupported or structural r
   );
   assert.doesNotMatch(text, /echart|VANE_FIGURE/);
 });
+
+test('editor reads protected service assumptions and chart before publication when no revenue baseline exists', async () => {
+  const stock = [
+    source(
+      'https://example.gov.cn/inventory',
+      '截至2025年底，全国在用标准机架达10万架。',
+    ),
+  ];
+  const steps = [];
+  let drafts = 0,
+    calls = 0;
+  const request = input(
+    {
+      async generateObject({ messages }) {
+        calls++;
+        if (calls === 1) return noForecast();
+        if (calls === 2) return { figures: [] };
+        if (calls === 3) {
+          const { observations } = JSON.parse(messages[1].content);
+          assert.equal(observations[0].quantity, 10);
+          return {
+            services: [
+              {
+                observation: 1,
+                scope: '机架能效优化',
+                payer: '机房运营方',
+                assumption: '按托管服务压力测试，须核对续签合同',
+                annualFeeCny: 1000,
+                annualVolumeGrowthPct: 10,
+                annualFeeGrowthPct: 0,
+                downsidePaidPct: 10,
+                basePaidPct: 20,
+                upsidePaidPct: 30,
+                annualPaidStepPp: 0,
+              },
+            ],
+          };
+        }
+        const { manuscript } = JSON.parse(messages[1].content);
+        assert.ok(
+          manuscript.some((l) => !l.editable && l.text.includes('假设付费方')),
+        );
+        assert.ok(
+          manuscript.some((l) => !l.editable && l.text.includes('0.29282')),
+        );
+        return decision;
+      },
+      async *streamText() {
+        yield {
+          contentChunk: !drafts++
+            ? '## 结论\n\n机架是可能的计费基础[1]。'
+            : '## 市场空间\n\n单价需由合同验证[1]。\n\n[[VANE_FORECAST]]\n\n## 风险\n\n在用规模并不代表付费规模[1]。',
+        };
+      },
+    },
+    'quality',
+  );
+  request.followUp =
+    '行业研究报告，2026—2030年软件服务市场规模三情景预测与假设';
+  request.config.deepResearch = true;
+  request.onReportProgress = (p) => steps.push(p.stage);
+  const chunks = await Array.fromAsync(
+    writeReport(request, stock, {
+      ...longBrief,
+      sections: ['结论', '市场空间', '风险'],
+      forecastRequested: true,
+    }),
+  );
+  assert.equal(chunks.length, 1);
+  assert.equal(calls, 4);
+  assert.deepEqual(steps, [
+    'evidence',
+    'figures',
+    'draft',
+    'draft',
+    'review',
+    'publish',
+  ]);
+  const [{ contentChunk, additionalInfo }] = chunks;
+  assert.equal(contentChunk.match(/\x60{3}echart/g).length, 1);
+  assert.match(contentChunk, /0\.29282/);
+  assert.doesNotMatch(contentChunk, /VANE_/);
+  assert.match(additionalInfo.reportReview, /分项测算覆盖 1 项服务/);
+});
+
+test('the complete editor sees the retained financial paragraph and can still block release after an omission', async () => {
+  const sources = [
+    source(
+      'https://example.org/report.pdf',
+      '[PDF 第 4 页]\n营业收入   123,456.70   120,000.00\n公司提供工业软件服务，验收后计费。',
+    ),
+  ];
+  const assertion =
+    '甲公司2025年集团营业收入为123,456.70元 [1]（PDF 第 4 页）。';
+  const kept =
+    '公司披露其工业软件业务在验收后开始计费 [1]（PDF 第 4 页）。经营层需按不同客户说明项目交付的实际节奏，单独披露存量客户续约率和净回款情况。';
+  const checks =
+    '把合同按验收年份和产品类型分开，逐项比较客户回款和实际成本。'.repeat(13);
+  for (const block of [false, true]) {
+    let drafts = 0,
+      editors = 0;
+    const request = input(
+      {
+        async generateObject({ schema, messages }) {
+          if (schema.shape.facts) return noForecast();
+          if (schema.shape.figures) return { figures: [] };
+          editors++;
+          const { manuscript } = JSON.parse(messages[1].content);
+          assert(manuscript.some((l) => l.text === kept));
+          assert(!manuscript.some((l) => l.text.includes('123,456.70')));
+          return { ...decision, blockers: block ? ['缺少经营数据'] : [] };
+        },
+        async *streamText() {
+          yield {
+            contentChunk:
+              drafts++ === 0
+                ? '## 结论\n\n结算取决于合同验收 [1]（PDF 第 4 页）。'
+                : '## 业务\n\n' + kept + assertion + '\n\n## 风险\n\n' + checks,
+          };
+        },
+      },
+      'quality',
+    );
+    request.config.deepResearch = true;
+    const stream = writeReport(request, sources, longBrief);
+    if (block) await assert.rejects(stream.next(), /verification failed/);
+    else {
+      const results = await Array.fromAsync(stream);
+      assert.equal(results.length, 1);
+      assert.doesNotMatch(results[0].contentChunk, /123,456.70/);
+      assert.match(results[0].additionalInfo.reportReview, /已删去该句/);
+    }
+    assert.equal(drafts, 3);
+    assert.equal(editors, 1);
+  }
+});

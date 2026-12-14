@@ -484,3 +484,62 @@ test('never splices a financial series from two source records, tables or cited 
     assert.match(result.rejected[0].reason, /同一来源同一张表/);
   }
 });
+
+test('a visible financial title cannot substitute another metric, currency, or scale for a valid series', () => {
+  const src = source(
+    '[PDF 第 5 页]\n单位：元   币种：人民币\n2025年度   2024年度\n营业收入   120   80\n研发费用   29   13',
+  );
+  const f = {
+    ...regional,
+    metric: '营业收入',
+    unit: '元',
+    title: '年度营收（元）',
+    points: [pt('2024年度', 80), pt('2025年度', 120)],
+  };
+  for (const title of [
+    '年度研发费用',
+    '年度净利润',
+    '年度营业收入（美元）',
+    '年度营业收入（万元）',
+    '年度营业收入（%）',
+  ]) {
+    assert.equal(run([{ ...f, title }], [src]).accepted.length, 0, title);
+  }
+  assert.equal(run([f], [src]).accepted.length, 1);
+});
+
+test('year-end balances and relative amounts retain their exact column basis', () => {
+  const balance = source(
+    '[PDF 第 9 页]\n单位：元\n2025 年末   2024 年末\n总资产   120   80',
+  );
+  const f = {
+    ...regional,
+    title: '2024年末与2025年末总资产',
+    metric: '总资产',
+    unit: '元',
+    points: [pt('2024年末', 80), pt('2025年末', 120)],
+  };
+  assert.equal(run([f], [balance]).accepted.length, 1);
+  assert.equal(
+    run([{ ...f, points: [pt('2024年', 80), pt('2025年', 120)] }], [balance])
+      .accepted.length,
+    0,
+  );
+  const relative = source(
+    '[PDF 第 9 页]\n样本公司2025 年年度报告\n单位：元\n项目   本期发生额   上期发生额\n财务费用   −120   80',
+  );
+  const costs = {
+    ...f,
+    metric: '财务费用',
+    title: '2025年与上期财务费用',
+    points: [pt('上期发生额', 80), pt('本期发生额', -120)],
+  };
+  assert.equal(run([costs], [relative]).accepted.length, 1);
+  assert.equal(
+    run(
+      [{ ...costs, points: [costs.points[0], pt('本期发生额', 120)] }],
+      [relative],
+    ).accepted.length,
+    0,
+  );
+});

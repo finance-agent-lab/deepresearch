@@ -5,7 +5,7 @@ import {
 } from '../../../components/MessageRenderer/EChart/parse.ts';
 import { amountKey } from '../../utils/measurement.ts';
 import { evidencePassages } from '../../utils/pdfEvidence.ts';
-import { financialCells } from './financialTables.ts';
+import { financialCells, isRelativeColumn } from './financialTables.ts';
 import type { Chunk } from '../../types';
 
 // Keep the API contract compatible with strict structured outputs. Bounds and
@@ -102,6 +102,7 @@ type Match = {
   period?: string;
   dimension?: string;
   qualifier?: string;
+  metric?: string;
   location: string;
   tableKey?: string;
 };
@@ -116,12 +117,12 @@ const sameNumber = (raw: string, value: number) =>
 const ambiguous =
   /(?:预测|目标|拟达到|计划到|假设|预[计期]|有望|推算|测算|至少|至多|约为|不[低高超过]|超过|projected|forecast|estimated|target\b)/i;
 const timeToken =
-  /(?<![\d.])(?:(?:19|20)\d{2}(?:年度?|(?!(?:[\d.元千兆万亿%])))(?:\d{1,2}月?-\d{1,2}月|\d{1,2}月|Q[1-4])?|\d{1,2}月?-\d{1,2}月|\d{1,2}月|Q[1-4])/gi;
+  /(?<![\d.])(?:(?:19|20)\d{2}(?:年[度末底]?|(?!(?:[\d.元千兆万亿%])))(?:\d{1,2}月?-\d{1,2}月|\d{1,2}月|Q[1-4])?|\d{1,2}月?-\d{1,2}月|\d{1,2}月|Q[1-4])/gi;
 function normalizeDates(text: string) {
   return compact(text)
     .replace(/[–—‑~至到]/g, '-')
     .replace(/前(\d+)个?月/g, '1-$1月')
-    .replace(/上半年/g, '1-6月')
+    .replace(/上半年|半年度/g, '1-6月')
     .replace(/下半年/g, '7-12月')
     .replace(/第?([1-4])季度/g, 'Q$1')
     .replace(
@@ -134,6 +135,7 @@ function normalizeDates(text: string) {
 function periods(text: string) {
   return Array.from(normalizeDates(text).matchAll(timeToken), (m) =>
     m[0]
+      .replace(/年[末底]$/, '末')
       .replace(/年度?$|月(?=-)/g, '')
       .replace(/年度?/, '-')
       .toUpperCase(),
@@ -222,7 +224,6 @@ function prose(
   }
 }
 
-const relativeLabel = /^(?:本期数|上年同期数)$/;
 // A table header may belong to a previous excerpt on this page. The cited
 // data row itself must occur intact in the nominated passage and source part.
 function observation(
@@ -232,22 +233,26 @@ function observation(
   cells: SourceEvidence['cells'],
 ): Match | undefined {
   const lines = passage.text.split('\n').map((line) => line.trim());
+  const metric = nameKey(figure.metric);
   const rows = cells.filter(
     (cell) =>
       cell.partIndex === passage.partIndex &&
       lines.includes(cell.row) &&
-      nameKey(cell.metric) === nameKey(figure.metric),
+      (nameKey(cell.metric) === metric ||
+        nameKey(cell.metric + '(' + cell.unit + ')') === metric),
   );
   const label = compact(point.label);
-  const relative = relativeLabel.test(label);
+  const relative = isRelativeColumn(label);
   if (!rows.length)
     return relative ? undefined : prose(passage.text, point, figure);
   // Ratios printed beside period columns are not observations of the metric.
   const date = timeLabel(label);
-  if (!date && !relative) return;
-  const matched = rows.filter((c) =>
-    relative ? compact(c.label) === label : timeLabel(c.label) === date,
-  );
+  const matched = rows.filter((c) => {
+    if (c.segment)
+      return !date && !relative && !!c.period && compact(c.segment) === label;
+    if (relative) return compact(c.label) === label;
+    return !!date && timeLabel(c.label) === date;
+  });
   if (matched.length !== 1) return;
   const [cell] = matched;
   const unit = compact(cell.unit);
@@ -263,22 +268,28 @@ function observation(
   if (
     year &&
     (!/^(?:19|20)\d{2}$/.test(year) ||
-      (date && /^\d{4}/.test(date) && !date.startsWith(year)))
+      (date && /^\d{4}/.test(date) && !date.startsWith(year)) ||
+      (cell.period && !cell.period.startsWith(year)))
   )
     return;
-  const period = relative
-    ? year
-    : year && date?.startsWith('Q')
-      ? year + '-' + date
-      : date;
+  const period =
+    cell.period ??
+    (relative
+      ? year
+      : year && date?.startsWith('Q')
+        ? year + '-' + date
+        : date);
   return {
     period,
-    location: 'cell:' + cell.label,
+    metric: cell.metric,
+    location: 'cell:' + (cell.segment ?? cell.label),
+    // For time series hold the row fixed. For categories hold the column
+    // and period fixed while each point cites its own segment row.
     tableKey: JSON.stringify([
       point.sourceIndex,
       cell.tableId,
       cell.metric,
-      cell.row,
+      cell.segment ? period : cell.row,
     ]),
   };
 }
@@ -291,6 +302,55 @@ function cleanLabel(value: string, max: number) {
     !/[\p{C}\x60<>{}\[\]\\]/u.test(value)
   );
 }
+
+// Even with correct columns, the visible title must not rename the metric
+// or imply a currency or scale absent from the source row.
+function financialTitleIssue(f: Candidate, bySegment: boolean) {
+  const normalize = (s: string) =>
+    compact(s)
+      .replace(/营收/g, '营业收入')
+      .replace(/经营活动(?:产生的)?现金流量净额/g, '经营现金流')
+      .replace(/归属于上市公司股东的/g, '归母')
+      .replace(/扣除非经常性损益的/g, '扣非');
+  const title = normalize(f.title);
+  const metric = normalize(f.metric);
+  const names =
+    title.match(
+      /营业收入|营业成本|毛利率|营业利润|净利润|利润总额|经营现金流|研发费用|销售费用|管理费用|财务费用|总资产|净资产/g,
+    ) ?? [];
+  if (
+    names.some((name) => !metric.includes(name)) ||
+    (title.includes('归母') && !metric.includes('归母')) ||
+    (title.includes('净利润') &&
+      title.includes('扣非') !== metric.includes('扣非'))
+  )
+    return '图题与原表指标不符';
+  // A product panel has both amounts and rates in the same row. A chart
+  // comparing two actual period columns can still describe a 同比 comparison.
+  if (bySegment) {
+    const growth = metric.endsWith('同比增长');
+    const comparison = /同比|[较比]上年同期/.test(title);
+    if (
+      growth !== comparison ||
+      (growth && !title.includes(metric.replace(/同比增长$/, ''))) ||
+      (growth && /增长额|增减额|增加额|变动额|增量/.test(title)) ||
+      (!growth && /增长|增幅|增速|增减|变动率/.test(title))
+    )
+      return '图题与原表的金额或同比口径不符';
+  }
+  // Only yuan-denominated monetary rows are supported.
+  if (
+    /美元|港元|港币|欧元|日元|英镑|\b(?:USD|HKD|EUR|JPY|GBP)\b|[$€£]/i.test(
+      title,
+    )
+  )
+    return '图题币种与原表不符';
+  const unit = title.match(
+    /(?:\(|单位:?)(?:人民币)?((?:万亿|百万|千|万|亿)?元|%)(?=\)|$)/,
+  )?.[1];
+  if (unit && unit !== compact(f.unit)) return '图题数量级与原表不符';
+}
+
 function validateFigure(
   f: Candidate,
   sources: Chunk[],
@@ -322,12 +382,9 @@ function validateFigure(
   const observations: Evidence[] = [];
   const dates = f.points.map((p) => timeLabel(p.label));
   const timeSeries = dates.every(Boolean);
-  const relative = labels.some((l) => relativeLabel.test(l));
-  if (
-    relative &&
-    (labels.length !== 2 || !labels.every((l) => relativeLabel.test(l)))
-  )
-    return '同期对比只接受同一表的本期数和上年同期数';
+  const relative = labels.some(isRelativeColumn);
+  if (relative && (labels.length !== 2 || !labels.every(isRelativeColumn)))
+    return '同期对比只接受同一表的本期和上期对应列';
   if (!timeSeries && dates.some(Boolean)) return '分类与时期不可混用';
   if (f.type === 'line' && (!timeSeries || dates.length < 3))
     return '折线图需要至少三个有序时期';
@@ -348,6 +405,7 @@ function validateFigure(
   const qualifiers = new Set<string>();
   const locations = new Set<string>();
   const tables = new Set<string>();
+  let metric = f.metric;
   for (const [i, point] of f.points.entries()) {
     const fail = (reason: string) => '第 ' + (i + 1) + ' 点' + reason;
     if (
@@ -379,19 +437,22 @@ function validateFigure(
     const location = [sourceIndex, passageIndex, hit.location].join(':');
     if (locations.has(location)) return fail('重复使用同一原文数据点');
     locations.add(location);
+    if (hit.metric) metric = hit.metric;
     tables.add(hit.tableKey ?? '');
     scopes.add(hit.period ?? '');
     dimensions.add(hit.dimension ?? '');
     if (hit.qualifier || !timeSeries) qualifiers.add(hit.qualifier ?? '');
     observations.push({ ...point, quote: passage.text, page: passage.page });
   }
-  if (tables.size > 1) return '财务序列须来自同一来源同一张表的同一指标行';
+  if (tables.size > 1) return '财务序列须来自同一来源同一张表的同一指标行或列';
   if (!timeSeries && !relative && scopes.size > 1)
     return '不同分类的统计期间不一致';
   if (dimensions.size > 1 || qualifiers.size > 1)
     return '原文的主体或分类口径不同';
   const titleDates = periods(f.title);
-  if (!tables.has('') && titleDates.length) {
+  if (!tables.has('')) {
+    const issue = financialTitleIssue(f, !relative && !timeSeries);
+    if (issue) return issue;
     const years = titleDates.map((t) => t.match(/^\d{4}/)?.[0]).filter(Boolean);
     const latest = [...scopes].sort().at(-1)?.slice(0, 4);
     if (years.length && (!latest || !years.includes(latest)))
@@ -417,7 +478,7 @@ function validateFigure(
       xAxis: { type: 'category', data: f.points.map((p) => p.label) },
       yAxis: { type: 'value', name: f.unit },
       series: [
-        { type: f.type, name: f.metric, data: f.points.map((p) => p.value) },
+        { type: f.type, name: metric, data: f.points.map((p) => p.value) },
       ],
     }),
     sources,
@@ -435,10 +496,11 @@ function validateFigure(
   );
   return {
     ...f,
+    metric,
     points: observations,
     sourceIndices,
     data: result.data,
-    caption: f.metric + '（' + f.unit + '）' + [...refs].join(''),
+    caption: metric + '（' + f.unit + '）' + [...refs].join(''),
     markdown: '```echart\n' + JSON.stringify(result.data) + '\n```',
   };
 }

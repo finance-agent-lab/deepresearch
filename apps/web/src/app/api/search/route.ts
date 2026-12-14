@@ -56,6 +56,7 @@ export const POST = async (req: Request) => {
 
       agent
         .searchAsync(session, {
+          onReportProgress: (progress) => session.reportProgress(progress),
           chatHistory: history,
           config: {
             llm: llm,
@@ -145,7 +146,7 @@ export const POST = async (req: Request) => {
             } catch (error) {}
           });
 
-          const disconnect = session.subscribe(
+          const disconnect = session.subscribeStream(
             (event: string, data: Record<string, any>) => {
               if (event === 'data') {
                 if (signal.aborted) return;
@@ -153,6 +154,8 @@ export const POST = async (req: Request) => {
                 try {
                   if (
                     data.type === 'response' ||
+                    data.type === 'progress' ||
+                    data.type === 'heartbeat' ||
                     data.type === 'reportMarkdown' ||
                     data.type === 'reportReview'
                   ) {

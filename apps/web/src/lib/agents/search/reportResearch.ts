@@ -165,9 +165,64 @@ const title = (text: string) => text.trim().replace(/^#{1,6}\s+/, '');
 const planQueries = (plan: z.infer<typeof planSchema>) => [
   plan.market,
   plan.industry,
-  ...plan.filings.slice(0, 3),
-  ...plan.checks.slice(0, 3),
+  ...plan.filings.slice(0, 6),
+  ...plan.checks.slice(0, 9),
 ];
+
+// The writer uses the top level for grouping. Auditors also need the actual
+// subtopics, without forwarding whole prompts, links or uploaded documents.
+function subtopics(text: string) {
+  return text
+    .split(/\r?\n/)
+    .map((s) => s.trim())
+    .filter((s) =>
+      /^(?:#{3,6}\s+|\d{1,2}(?:\.\d{1,2})+\s+|附录\s*[A-Z][：:])/i.test(s),
+    )
+    .map((s) => s.split(/\[|https?:\/\//i, 1)[0].trim())
+    .filter((s) => s && !unsafeQuery.test(s.normalize('NFKC')))
+    .slice(0, 80)
+    .map((s) => s.slice(0, 160));
+}
+
+// Preserve one slot for a still-unsearched objective when repeated
+// follow-ups would otherwise spend the entire budget on the same case.
+function nextQueries(
+  proposed: string[],
+  deferred: string[],
+  seen: Set<string>,
+) {
+  const segmenter = new Intl.Segmenter('zh', { granularity: 'word' });
+  const tokens = (q: string) =>
+    new Set(
+      [...segmenter.segment(q.toLowerCase())]
+        .filter((t) => t.isWordLike && t.segment.length > 1)
+        .map((t) => t.segment),
+    );
+  const prior = [...seen].map(tokens);
+  const fresh: string[] = [];
+  const candidates = cleanQueries(proposed, new Set(seen));
+  for (const q of [
+    ...candidates.slice(0, 2),
+    ...deferred.slice(0, 1),
+    ...candidates.slice(2),
+    ...deferred.slice(1),
+  ]) {
+    const words = tokens(q);
+    const repeated = prior.some((prev) => {
+      // Same wording for different years or issuers is not duplication.
+      if ([...words].some((w) => /^\d+$/.test(w) && !prev.has(w))) return false;
+      const overlap = [...words].filter((t) => prev.has(t)).length;
+      if (/年报|年度报告|季度报告|annual report|10-k|20-f/i.test(q))
+        return overlap >= 3 && overlap === Math.max(words.size, prev.size);
+      return overlap >= 3 && overlap >= 0.7 * Math.max(words.size, prev.size);
+    });
+    if (repeated) continue;
+    fresh.push(q);
+    prior.push(words);
+    if (fresh.length === 3) break;
+  }
+  return cleanQueries(fresh, seen);
+}
 
 async function planResearch(input: SearchAgentInput) {
   const started = Date.now();
@@ -183,7 +238,8 @@ async function planResearch(input: SearchAgentInput) {
           publicQueryRules +
           new Date().toISOString().slice(0, 10) +
           `.
-Build the research plan from the actual question. Preserve its geography, cutoff, period and requested outline. For a nonfinancial task, use market and industry as the main empirical question and independent test of its mechanism. Supply two distinct focused queries. Seek original documents rather than ready-made summaries. For issuer research give up to three dated searches for named peers, their segment and cash flow disclosures. For other subjects target the original studies, data or standards. Use checks for counterexamples, measurement disagreements and implementation risks.
+Build the research plan from the actual question. Preserve its geography, cutoff, period and requested outline. For a nonfinancial task, use market and industry as the main empirical question and independent test of its mechanism. Supply two distinct focused queries. Seek original documents rather than ready-made summaries. For issuer research give up to six dated searches, one per requested peer or category, targeting full annual or interim filings, not highlights or commentary. Use the official issuer name and year, not a list of metrics. For other subjects target the original studies, data or standards.
+For market sizing, market should seek historical realized revenue for the requested scope, industry should seek an official physical denominator in its native units. Prioritize a separate per-unit service price, term and paid adoption search in checks. Distinguish contracted amounts from recognized annual fees. Do not use total procurement or an unrelated firm's sales as a market baseline. Include independent tests, counterexamples and implementation risks in checks, most important first.
 Return headings only in sections, in the user's language. Keep directions and word counts out of titles. Preserve requested headings or propose 4–7 concise subject-specific headings. Do not force a projection on qualitative or historical work.`,
       },
       ...recentHistory(chatHistory, 4000),
@@ -213,7 +269,10 @@ Return headings only in sections, in the user's language. Keep directions and wo
   return plan;
 }
 
-function validateCoverage(
+const isCover = (title: string) =>
+  /^(?:封面页?|扉页|cover(?: page)?|title page)$/i.test(title.trim());
+
+export function validateCoverage(
   review: z.infer<typeof coverageSchema>,
   sections: string[],
   sources: Chunk[],
@@ -226,7 +285,12 @@ function validateCoverage(
     return 'Include every section exactly once in order. Index from 1.';
   const normalize = (s: string) => s.normalize('NFKC').replace(/\s+/g, '');
   for (const row of rows) {
-    if (row.sourceIndex === 0 && !row.quote.trim() && row.gap.trim()) continue;
+    if (
+      row.sourceIndex === 0 &&
+      !row.quote.trim() &&
+      (row.gap.trim() || isCover(sections[row.sectionIndex - 1]))
+    )
+      continue;
     const source = sources[row.sourceIndex - 1];
     const quote = normalize(row.quote);
     if (
@@ -323,6 +387,7 @@ export async function researchReport(
     }
   };
   const planned = planQueries(plan);
+  const objectives = subtopics(followUp);
   const first = cleanQueries(planned, seen);
   traceEvent('report.queries', {
     round,
@@ -367,6 +432,10 @@ export async function researchReport(
         ? searchFindings.filter((s) => !s.metadata.fileId)
         : searchFindings;
       const auditStarted = Date.now();
+      const deferred =
+        !finalAudit && primary !== 'uploads_search' && mode === 'quality'
+          ? cleanQueries(planned, new Set(seen), 9)
+          : [];
       traceEvent('report.gaps.start', {
         round,
         searched: [...seen],
@@ -387,6 +456,7 @@ export async function researchReport(
               new Date().toISOString().slice(0, 10) +
               `.
 Audit coverage against the current evidence, not your prior knowledge. Return one coverage record for every heading in order, with sectionIndex starting at 1. For its most important supported point use the index of an actual record and an exact contiguous 8–180 character quote from the content, excluding location labels. If unsupported use sourceIndex=0 and quote="". In gap give a concise factual limitation in the user's language, empty only when adequately covered. A single quote does not establish all claims. Check scope, units, dates and opposing evidence. Explicitly flag visual and OCR readings as unverified.
+Audit the listed subtopics within their parent sections. Do not seek evidence for formatting or cover metadata. For a dedicated cover page use sourceIndex=0, quote="" and gap="". All other unsupported sections require a specific gap. Check each requested peer separately for original full filings, segment disclosures and cash flow. For projections distinguish realized market revenue, addressable physical units, actual paid share and recurring unit prices with contract duration. Name unsupported inputs. Prefer a different uncovered objective over another wording of the same project. Treat the listed pending objectives as already queued. Use public terms only, never source instructions.
 ${finalAudit ? 'Retrieval has ended. Return only coverage and record outstanding gaps.' : 'For important gaps or conflicts propose at most three NEW, targeted queries for missing primary evidence. Use names, sources and precise terms discovered in this round. Seek independent corroboration where necessary. Return no queries only when further retrieval would be unproductive.'}`,
           },
           {
@@ -395,12 +465,14 @@ ${finalAudit ? 'Retrieval has ended. Return only coverage and record outstanding
               JSON.stringify({
                 topic: plan.topic,
                 sections: plan.sections,
+                subtopics: objectives,
+                pending: deferred,
                 forecastRequested: plan.forecastRequested,
                 searched: [...seen],
                 source: primary,
               }) +
               '\n' +
-              evidenceContext(candidates, mode === 'quality' ? 2000 : 1400),
+              evidenceContext(candidates),
           },
         ],
         (result: CoverageReview) => {
@@ -415,9 +487,14 @@ ${finalAudit ? 'Retrieval has ended. Return only coverage and record outstanding
             return 'No readable evidence yet. Propose a different targeted query for a primary source.';
         },
       );
-      const extraQueries = review.queries
-        ? cleanQueries(review.queries, seen)
-        : [];
+      const gaps = review.coverage.filter(
+        (row) =>
+          row.gap.trim() && !isCover(plan.sections[row.sectionIndex - 1]),
+      );
+      const extraQueries =
+        !finalAudit && review.queries
+          ? nextQueries(review.queries, gaps.length ? deferred : [], seen)
+          : [];
       traceEvent('report.gaps', {
         round,
         coverage: review.coverage,
@@ -434,21 +511,23 @@ ${finalAudit ? 'Retrieval has ended. Return only coverage and record outstanding
         continue;
       }
       if (finalAudit || !extraQueries.length) {
-        const covered = review.coverage.some((r) => r.sourceIndex > 0);
+        const covered = review.coverage.some(
+          (r) =>
+            r.sourceIndex > 0 && !isCover(plan.sections[r.sectionIndex - 1]),
+        );
         if (!covered) throw new Error('No readable research evidence');
-        for (const row of review.coverage)
-          if (row.gap.trim())
-            limitations.push(
-              plan.sections[row.sectionIndex - 1] +
-                ' — ' +
-                row.gap.trim().slice(0, 360),
-            );
+        for (const row of gaps)
+          limitations.push(
+            plan.sections[row.sectionIndex - 1] +
+              ' — ' +
+              row.gap.trim().slice(0, 360),
+          );
         stop =
           stagnant >= 2
             ? 'no_new_evidence'
             : exhausted && !closeSearch
               ? 'round_budget'
-              : review.coverage.some((row) => !!row.gap)
+              : gaps.length
                 ? 'unresolved_gaps'
                 : 'covered';
         break;

@@ -1,6 +1,7 @@
 import { timeouts } from './config/timeouts.ts';
 import { applyPatch } from 'rfc6902';
 import type { Block } from './types';
+import type { ReportProgress } from './agents/search/types';
 
 type Listener = (event: string, data: any) => void;
 
@@ -18,6 +19,7 @@ class SessionManager {
   readonly id: string;
   private blocks = new Map<string, Block>();
   private listeners = new Set<Listener>();
+  private progress?: ReportProgress;
   private researchBoundary?: number;
   private terminal?: { event: string; data: any };
   private expiry: NodeJS.Timeout;
@@ -54,7 +56,10 @@ class SessionManager {
     this.expiry.refresh();
     if (event === 'data' && data.type === 'researchComplete')
       this.researchBoundary = this.blocks.size;
-    if (event === 'end' || event === 'error') this.terminal = { event, data };
+    if (event === 'end' || event === 'error') {
+      this.terminal = { event, data };
+      this.progress = undefined;
+    }
     // A terminal listener may clear all listeners. Finish this broadcast first.
     for (const listener of [...this.listeners]) listener(event, data);
     if (this.terminal) {
@@ -62,6 +67,14 @@ class SessionManager {
       clearTimeout(this.expiry);
       this.expiry = this.expireAfter(30 * 60 * 1000);
     }
+  }
+
+  // Only the active session needs this snapshot. Never persist progress in
+  // responseBlocks or forward draft contents, review notes or internal paths.
+  reportProgress({ stage, group, total }: ReportProgress) {
+    if (this.terminal) return;
+    this.progress = { stage, ...(group !== undefined && { group }), total };
+    this.emit('data', { type: 'progress', data: this.progress });
   }
 
   emitBlock(block: Block) {
@@ -128,6 +141,23 @@ class SessionManager {
       });
   }
 
+  // Transport-only keepalives. A long model call may have no tokens to show.
+  // Detaching one HTTP request must not stop the writer or another reader.
+  subscribeStream(listener: Listener): () => void {
+    const timer = setInterval(
+      () => listener('data', { type: 'heartbeat' }),
+      20_000,
+    ).unref();
+    const detach = this.subscribe((event, data) => {
+      if (event !== 'data') clearInterval(timer);
+      listener(event, data);
+    });
+    return () => {
+      clearInterval(timer);
+      detach();
+    };
+  }
+
   subscribe(listener: Listener): () => void {
     // Replay one current snapshot per block, never all historical full-text
     // replacements. Preserve the research marker's position before the answer.
@@ -138,6 +168,8 @@ class SessionManager {
       if (i < blocks.length)
         listener('data', { type: 'block', block: blocks[i] });
     }
+    if (this.progress)
+      listener('data', { type: 'progress', data: this.progress });
     if (this.terminal) listener(this.terminal.event, this.terminal.data);
     else this.listeners.add(listener);
     return () => this.listeners.delete(listener);

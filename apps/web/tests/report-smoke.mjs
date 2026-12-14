@@ -35,6 +35,7 @@ const fixtureForecast = {
   })),
 };
 const calls = [];
+const resumeDraft = Promise.withResolvers();
 let failure = '';
 const endpoint = createServer(async (req, res) => {
   let body = '';
@@ -74,6 +75,7 @@ const endpoint = createServer(async (req, res) => {
     return;
   }
   if (request.stream) {
+    await resumeDraft.promise;
     res.writeHead(200, { 'Content-Type': 'text/event-stream' });
     const normal = request.messages.some((m) =>
       m.content?.includes('附件的销售额是多少'),
@@ -181,6 +183,19 @@ async function listen(server) {
 }
 let app, dir;
 let base = process.env.VANE_TEST_URL || 'http://127.0.0.1:3000';
+async function offlinePage(browser, chatId) {
+  const page = await browser.newPage({ viewport: { width: 320, height: 740 } });
+  await page.route('**/*', (route) =>
+    route
+      .request()
+      .url()
+      .startsWith(base + '/')
+      ? route.continue()
+      : route.abort(),
+  );
+  await page.goto(base + '/c/' + chatId);
+  return page;
+}
 async function post(path, payload) {
   const form = payload instanceof FormData;
   const response = await requestVane(base + path, {
@@ -298,6 +313,8 @@ try {
     assert.equal(files.length, 1);
     assert.deepEqual(calls, [], 'upload must not call a model');
     const ids = { chatId: crypto.randomUUID(), messageId: crypto.randomUUID() };
+    // Never hang if a server regression starts buffering the entire stream.
+    const release = setTimeout(resumeDraft.resolve, 45_000).unref();
     const res = await post('/api/chat', {
       message: {
         ...ids,
@@ -309,12 +326,47 @@ try {
       chatModel,
       sources: ['web'],
     });
+    // Reconnect while the local writer is paused. The real session must
+    // replay its stage without pretending the draft is ready for download.
+    const preview = await chromium.launch({ headless: true });
+    try {
+      const page = await offlinePage(preview, ids.chatId);
+      const status = page
+        .getByRole('status')
+        .filter({ hasText: '正在撰写报告' });
+      await status.waitFor();
+      assert.match(await status.textContent(), /第 1 组，共 1 组/);
+      assert.equal(
+        await page
+          .locator('button', { hasText: /导出 Markdown|导出研报 PDF/ })
+          .count(),
+        0,
+      );
+      assert.equal(await page.getByText('审稿意见').count(), 0);
+      const pending = await requestVane(base + '/api/report', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(ids),
+      });
+      assert.equal(pending.status, 404);
+    } finally {
+      clearTimeout(release);
+      resumeDraft.resolve();
+      await preview.close();
+    }
+    const progress = [];
     const blocks = await readChatStream(
       res,
       [],
       () => {},
       () => {},
+      (event) => progress.push(event),
     );
+    assert.deepEqual(
+      progress.map((p) => p.stage),
+      ['evidence', 'draft', 'review', 'publish'],
+    );
+    assert.ok(!blocks.some((b) => ['progress', 'heartbeat'].includes(b.type)));
     const sources = blocks.find((b) => b.type === 'source').data;
     assert.equal(sources[0].metadata.fileId, files[0].fileId);
     assert.equal(sources.length, 1);
@@ -384,18 +436,7 @@ try {
     // download uses the original text and citations without another model call.
     const browser = await chromium.launch({ headless: true });
     try {
-      const page = await browser.newPage({
-        viewport: { width: 320, height: 740 },
-      });
-      await page.route('**/*', (route) =>
-        route
-          .request()
-          .url()
-          .startsWith(base + '/')
-          ? route.continue()
-          : route.abort(),
-      );
-      await page.goto(base + '/c/' + ids.chatId);
+      const page = await offlinePage(browser, ids.chatId);
       const button = page.getByRole('button', {
         name: '导出 Markdown',
         exact: true,

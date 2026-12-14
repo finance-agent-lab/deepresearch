@@ -104,6 +104,10 @@ const mocks = {
   './answer': `
     export function prepareAnswer(input, result) {
       async function* answer() {
+        if (result.report) {
+          input.onReportProgress({stage:'draft', group:1, total:2, draft:'private'});
+          input.onReportProgress({stage:'review', total:2});
+        }
         yield {
           contentChunk: ${JSON.stringify(article)},
           additionalInfo: result.report ? { reportReview: ${JSON.stringify(review)} } : {},
@@ -180,13 +184,30 @@ test('search keeps review metadata separate from the single exported Markdown in
       .map((s) => JSON.parse(s));
   const streamed = await call(true);
   const events = await frames(streamed);
+  assert.deepEqual(events.slice(2, 4), [
+    { type: 'progress', data: { stage: 'draft', group: 1, total: 2 } },
+    { type: 'progress', data: { stage: 'review', total: 2 } },
+  ]);
   assert.deepEqual(
     events.map((e) => e.type),
-    ['init', 'sources', 'response', 'reportMarkdown', 'reportReview', 'done'],
+    [
+      'init',
+      'sources',
+      'progress',
+      'progress',
+      'response',
+      'reportMarkdown',
+      'reportReview',
+      'done',
+    ],
   );
-  assert.equal(events[2].data, article);
-  assert.equal(events[3].data, result.reportMarkdown);
-  assert.equal(events[4].data, review);
+  assert.equal(events[4].data, article);
+  assert.equal(events[5].data, result.reportMarkdown);
+  assert.equal(events[6].data, review);
+  assert.deepEqual(
+    (await frames(await call(true, false))).map((e) => e.type),
+    ['init', 'sources', 'response', 'done'],
+  );
   const plain = await call(false, false);
   assert.deepEqual(Object.keys(await plain.json()), ['message', 'sources']);
   const failure = await call(true, true, 'fail');

@@ -1,5 +1,6 @@
 import {
   createNumberAudit,
+  omitUnverifiedAmounts,
   hasCitation,
   outlineIssues,
   normalize,
@@ -12,6 +13,7 @@ import { createReportWorkspace } from './reportWorkspace';
 import { figurePassages as reviewPassages } from './reportFigures';
 import {
   planFigures,
+  planServices,
   figureInstructions,
   figureIssues,
   insertFigures,
@@ -701,13 +703,24 @@ async function writeGroups(
     brief,
     sourceCount: sources.length,
   });
+  const progress = input.onReportProgress;
+  const total = groups.length;
+  progress?.({ stage: 'evidence', total });
   const reviewed = await reviewSources(input, brief, sources);
   const editorial =
     groups.length > 1 && (config.deepResearch || brief.sections.length >= 6);
+  if (editorial && !textOnly(followUp)) progress?.({ stage: 'figures', total });
   const planned = editorial
     ? await planFigures(input, groups, sources)
     : { accepted: [], rejected: [] };
   const forecast = reviewed.forecast;
+  const services =
+    editorial && brief.forecastRequested && !forecast
+      ? await planServices(input, sources)
+      : undefined;
+  const computation = forecast
+    ? formatForecast(forecast, followUp)
+    : services?.markdown;
   const forecastGroup = Math.max(
     0,
     groups.findIndex((group) =>
@@ -719,7 +732,7 @@ async function writeGroups(
   const context = evidenceContext(sources);
   traceEvent('report.groups', {
     groups,
-    forecastGroup: forecast ? forecastGroup + 1 : null,
+    forecastGroup: computation ? forecastGroup + 1 : null,
     contextCharacters: context.length,
   });
   const system =
@@ -736,9 +749,19 @@ ${
   forecast
     ? 'Use only this computed scenario dataset. Discuss its drivers and reversal conditions without repeating calculated figures or drawing a separate forecast chart. ' +
       JSON.stringify({ ...forecast, chart: undefined })
-    : brief.forecastRequested
-      ? 'No verified calculation base or defensible scenario assumptions were established. Explain the missing inputs and formula. Do not invent a numerical market forecast. You may quote clearly attributed third-party projections as such or use an explicit user-supplied base.'
-      : ''
+    : services
+      ? 'The application inserts conditional service sensitivities with observed physical denominators and hypothetical fees. These are independent stress tests, never market totals. Discuss the payers and scenario conditions in the summary and limitations in the assumptions section. Do not copy or compute numbers. Avoid claiming no quantitative analysis is available. Use only these specific service boundaries: ' +
+        JSON.stringify(
+          services.services.map(({ spec, base }) => ({
+            scope: spec.scope,
+            payer: spec.payer,
+            base: base.quote,
+            sourceIndex: base.sourceIndex,
+          })),
+        )
+      : brief.forecastRequested
+        ? 'No verified calculation base or defensible scenario assumptions were established. Explain the missing inputs and formula. Do not invent a numerical market forecast. You may quote clearly attributed third-party projections as such or use an explicit user-supplied base.'
+        : ''
 }
 `;
   const protectedText = planned.accepted.map((f) => f.caption);
@@ -756,6 +779,7 @@ ${
     const prior = ws.readReport().replace(fence, '').slice(-2400);
     const figures = planned.accepted.filter((f) => f.groupIndex === group);
     const groupStarted = Date.now();
+    progress?.({ stage: 'draft', group, total });
     traceEvent('report.group.start', { group, section });
     const remaining = groups.length - i;
     const lengthInstruction = lengthRange
@@ -802,11 +826,12 @@ ${
           lengthInstruction +
           (editorial ? figureInstructions(figures) : '') +
           '\n严守逐句引注。每一个含金额、用电量、增速、比例、编号等数据的句子和每一行表格，都要在本句句号之前或本行内给出编号。同一来源在相邻句中重复标注。段尾统一标注无法支持前句。每个识别数据所在的句子和表格行都须写明待核，PDF 引注后附物理页码。' +
+          '\n财报金额须由原页对应行单位或同表单位声明支持，不能为跨页残表推定币种或单位。表头不完整时跳过金额，说明缺少的口径。不要在修订时反复照抄程序无法核验的金额。' +
           (charts.length
             ? '\nCharts already included. Values are samples for deduplication, never evidence. Refer back in prose. Do not redraw by renaming, reordering or switching axes: ' +
               JSON.stringify(charts.slice(-20).map((record) => record.summary))
             : '') +
-          (forecast && i === forecastGroup
+          (computation && i === forecastGroup
             ? '\nPlace ' +
               marker +
               ' alone on a line where the computed forecast should appear. The application will insert its assumptions, annual values and sensitivity. Do not duplicate these.'
@@ -846,7 +871,7 @@ ${
           );
       }
       const markers = candidate.split(marker).length - 1;
-      if (forecast && i === forecastGroup) {
+      if (computation && i === forecastGroup) {
         if (
           markers !== 1 ||
           !candidate
@@ -870,6 +895,7 @@ ${
       rewrite: !!issues.length,
     });
     if (issues.length) {
+      progress?.({ stage: 'rewrite', group, total });
       rewrites++;
       const revision = await draft(
         input,
@@ -892,17 +918,26 @@ ${
         group,
         'rewrite',
       );
-      const after = review(revision);
-      ws.record(group, 'rewrite', revision, after);
+      const unresolved = review(revision);
+      // Never publish an unverified amount. In a long report, removing a
+      // narrowly isolated assertion is followed by all checks and the editor.
+      const omitted =
+        editorial && unresolved.length
+          ? omitUnverifiedAmounts(revision, unresolved, sources, audit)
+          : undefined;
+      const corrected = omitted?.content ?? revision;
+      const after = omitted ? review(corrected) : unresolved;
+      ws.record(group, 'rewrite', corrected, after, omitted?.notes);
       traceEvent('report.rewrite', {
         group,
         revision,
+        ...(omitted ? { omitted: omitted.notes, corrected } : {}),
         issuesBefore: issues,
         issuesAfter: after,
         accepted: !after.length,
       });
       if (after.length) throw new Error('Report verification failed');
-      content = revision;
+      content = corrected;
     }
     for (const paragraph of paragraphKeys(content)) paragraphs.add(paragraph);
     const claims = content.replace(fence, '').split('\n').filter(hasCitation);
@@ -920,8 +955,8 @@ ${
       group,
       charts,
     );
-    if (forecast && i === forecastGroup) {
-      const insert = formatForecast(forecast, followUp);
+    if (computation && i === forecastGroup) {
+      const insert = computation;
       protectedText.push(insert);
       traceEvent('report.forecast.insert', {
         group,
@@ -945,6 +980,7 @@ ${
 
   // Read back the complete saved file. Deterministic gates run again after
   // any editorial revisions and before the first public text chunk.
+  progress?.({ stage: 'review', total });
   const review = editorial
     ? await reviewManuscript(input, ws, groups, context, audit, protectedText)
     : { issues: [], notes: ['短报告仅执行程序检查，未进行独立模型复审。'] };
@@ -952,8 +988,17 @@ ${
   const issues = [
     ...review.issues,
     ...outlineIssues(manuscript, brief.sections, brief.sections, followUp),
-    ...chartIssues(manuscript, sources, followUp, forecast),
+    // Every stress chart was built and parsed by the calculation module.
+    // Exempt only the exact protected block, never an authored copy.
+    ...chartIssues(
+      services ? manuscript.replace(services.markdown, '') : manuscript,
+      sources,
+      followUp,
+      forecast,
+    ),
   ];
+  if (computation && manuscript.split(computation).length !== 2)
+    issues.push('Computed analysis is missing, edited or duplicated.');
   if (/\[\[VANE_(?:FIGURE|FORECAST)/.test(manuscript))
     issues.push('Unresolved report marker');
   for (const figure of planned.accepted) {
@@ -975,7 +1020,14 @@ ${
       ' 张图。',
     ...planned.accepted.map((f) => '已核对 ' + f.title + ' · ' + f.caption),
     ...planned.rejected.map((r) => '未使用候选图 ' + r.index + '，' + r.reason),
-    ...(brief.forecastRequested && !forecast
+    ...(services
+      ? [
+          '分项测算覆盖 ' +
+            services.services.length +
+            ' 项服务。付费率和测试价是条件假设，不能加总为全行业规模。',
+        ]
+      : []),
+    ...(brief.forecastRequested && !computation
       ? ['未能核实同口径预测基期或情景假设，未生成数值预测。']
       : []),
     ...review.notes,
@@ -984,6 +1036,7 @@ ${
   const published = ws.finish(issues, notes, (body) =>
     reportMarkdown(body, sources),
   );
+  progress?.({ stage: 'publish', total });
   traceEvent('report.writer.end', {
     groupCount: groups.length,
     rewrites,

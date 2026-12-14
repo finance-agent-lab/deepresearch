@@ -182,6 +182,25 @@ Clients should process each line as a separate JSON object. The different messag
 - **`response`**: Chunks of the generated answer text
 - **`done`**: Indicates the stream is complete
 
+#### Progress during long reports
+
+Streaming `/api/search`, `/api/chat` and `/api/reconnect/<id>` send optional
+`progress` events while a report is being prepared. The `stage` can be
+`evidence`, `figures`, `draft`, `rewrite`, `review` or `publish`. The optional
+`group` is one-based and `total` counts writing groups. A group may need a
+revision. Treat `publish` as work in progress until the terminal success event.
+
+```jsonl
+{"type":"progress","data":{"stage":"draft","group":2,"total":5}}
+{"type":"heartbeat"}
+{"type":"progress","data":{"stage":"review","total":5}}
+```
+
+Each streaming connection sends a `heartbeat` every 20 seconds while open.
+Ignore it when assembling the answer. Neither event contains draft text.
+Reconnecting to an active chat replays its latest stage. Progress and
+heartbeats are omitted from saved answers, exports and non-streaming JSON.
+
 #### Reviewed reports
 
 After a report passes final review, a non-streaming request returns two

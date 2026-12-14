@@ -143,7 +143,7 @@ export const POST = async (req: Request) => {
       // A browser can close the tab while the agent is still saving its reply.
       const write = (chunk: Uint8Array) => writer.write(chunk).catch(() => {});
       const close = () => writer.close().catch(() => {});
-      const disconnect = session.subscribe((event: string, data: any) => {
+      const disconnect = session.subscribeStream((event: string, data: any) => {
         if (event === 'data') {
           if (data.type === 'block') {
             write(
@@ -164,14 +164,12 @@ export const POST = async (req: Request) => {
                 }) + '\n',
               ),
             );
-          } else if (data.type === 'researchComplete') {
-            write(
-              encoder.encode(
-                JSON.stringify({
-                  type: 'researchComplete',
-                }) + '\n',
-              ),
-            );
+          } else if (
+            data.type === 'researchComplete' ||
+            data.type === 'progress' ||
+            data.type === 'heartbeat'
+          ) {
+            write(encoder.encode(JSON.stringify(data) + '\n'));
           }
         } else if (event === 'end') {
           write(
@@ -199,6 +197,7 @@ export const POST = async (req: Request) => {
 
       agent
         .searchAsync(session, {
+          onReportProgress: (progress) => session.reportProgress(progress),
           chatHistory: history,
           followUp: message.content,
           chatId: body.message.chatId,

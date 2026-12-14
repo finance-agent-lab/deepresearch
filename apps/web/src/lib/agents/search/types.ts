@@ -5,6 +5,12 @@ import type { ChatTurnMessage, Chunk } from '@/lib/types';
 
 export type SearchSources = 'web' | 'discussions' | 'academic';
 
+export type ReportProgress = {
+  stage: 'evidence' | 'figures' | 'draft' | 'rewrite' | 'review' | 'publish';
+  group?: number;
+  total: number;
+};
+
 export type SearchAgentConfig = {
   deepResearch?: boolean;
   sources: SearchSources[];
@@ -15,6 +21,7 @@ export type SearchAgentConfig = {
 };
 
 export type SearchAgentInput = {
+  onReportProgress?: (progress: ReportProgress) => void;
   chatHistory: ChatTurnMessage[];
   followUp: string;
   config: SearchAgentConfig;

@@ -8,6 +8,7 @@ import { useChat } from '@/lib/hooks/useChat';
 import SettingsButtonMobile from './Settings/SettingsButtonMobile';
 import { Block } from '@/lib/types';
 import type { ResearchMode } from '@/lib/hooks/researchMode';
+import type { ReportProgress } from '@/lib/agents/search/types';
 import Loader from './ui/Loader';
 
 export interface BaseMessage {
@@ -21,6 +22,7 @@ export interface Message extends BaseMessage {
   query: string;
   responseBlocks: Block[];
   status: 'answering' | 'completed' | 'error';
+  reportProgress?: ReportProgress;
   optimizationMode?: ResearchMode | null;
   errorMessage?: string | null;
 }

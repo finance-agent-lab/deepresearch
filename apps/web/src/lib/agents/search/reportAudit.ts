@@ -43,7 +43,25 @@ function metricBefore(prefix: string) {
   if (/(?:毛利率|gross margin)$/i.test(label)) return 'gross_margin';
   if (/(?:净利率|net margin)$/i.test(label)) return 'net_margin';
   if (/(?:营业收入|营收|销售额|revenue|sales)$/i.test(label)) return 'sales';
+  if (
+    /(?:扣非(?:后)?(?:归母)?|扣除非经常性损益(?:后)?(?:的)?)净利润$/.test(label)
+  )
+    return 'adjusted_income';
+  if (/(?:归母|归属于(?:上市公司|母公司)股东的?)净利润$/.test(label))
+    return 'attributable_income';
   if (/(?:净利润|net income|net profit)$/i.test(label)) return 'net_income';
+  if (/(?:研发费用|R&D expense[s]?)$/i.test(label)) return 'research_expense';
+  if (/(?:营业成本|cost of sales)$/i.test(label)) return 'cost_of_sales';
+  if (/(?:销售费用|selling expenses?)$/i.test(label)) return 'selling_expense';
+  if (/(?:管理费用|administrative expenses?)$/i.test(label))
+    return 'administrative_expense';
+  if (/(?:财务费用|finance costs?)$/i.test(label)) return 'finance_expense';
+  if (/(?:资产总计|总资产|资产总额|total assets)$/i.test(label))
+    return 'assets';
+  if (/(?:净资产|股东权益|所有者权益)$/i.test(label)) return 'net_assets';
+  if (/(?:应收账款|accounts receivable)$/i.test(label)) return 'receivables';
+  if (/(?:合同负债|contract liabilities)$/i.test(label))
+    return 'contract_liabilities';
   if (/(?:营业利润|operating profit)$/i.test(label)) return 'operating_profit';
   if (
     /(?:经营现金流|经营活动(?:产生的)?现金流量净额|operating cash flow)$/i.test(
@@ -54,8 +72,21 @@ function metricBefore(prefix: string) {
 }
 
 function numeric(s: string) {
-  const tokens: { label: string; key: string; metric?: string }[] = [];
-  const text = normalize(s).replace(/\\%/g, '%').replace(/\{,\}/g, ',');
+  const tokens: {
+    label: string;
+    key: string;
+    metric?: string;
+    prefix?: string;
+  }[] = [];
+  // Chinese research notes often shorten a change in a rate to "pct".
+  // An English percentage or a growth rate alone is not a percentage point.
+  const text = normalize(s)
+    .replace(/\\%/g, '%')
+    .replace(/\{,\}/g, ',')
+    .replace(
+      /((?:毛利率|净利率|费用率|占比|市占率|渗透率|负债率|覆盖率)[^。！？；\n]{0,24}?(?:同比|环比|增加|提升|下降|上升|减少|下滑|回落|降低)\s*[+-]?\d+(?:\.\d+)?)\s*pct\b/gi,
+      '$1个百分点',
+    );
   for (const match of text.matchAll(amountPattern)) {
     const [, prefix = '', value, scale = '', suffix = ''] = match;
     if (!prefix && !suffix && !/^[a-z]/i.test(scale)) continue;
@@ -73,13 +104,14 @@ function numeric(s: string) {
       left && right && left !== right ? left + '/' + right : left || right;
     // '同比下降 13%' is the negative observation printed as -13% in filings.
     const decline =
-      unit === '%' &&
+      (unit === '%' || unit === '个百分点') &&
       !/^[+-]/.test(value) &&
       /(?:下降|减少|下滑|降低|回落|下跌|decreased by|declined by|fell by)\s*$/i.test(
         text.slice(Math.max(0, match.index - 24), match.index),
       );
     tokens.push({
       label,
+      prefix: text.slice(Math.max(0, match.index - 80), match.index),
       key: amountKey(decline ? '-' + value : value, unit, shift),
       metric: metricBefore(
         text.slice(Math.max(0, match.index - 40), match.index),
@@ -287,7 +319,7 @@ const identifier = /\b[A-Z][A-Z0-9]{0,23}-\d{3,12}\b/g;
 // Preserve unambiguous associations within a sentence even if the same
 // excerpt includes other years, amounts or metrics.
 function observations(text: string) {
-  type Context = { year?: string; metric?: string };
+  type Context = { year?: string; metric?: string; segment?: string };
   const index = new Map<string, Context[]>();
   for (const sentence of sentences(text)) {
     const year = singleYear(sentence);
@@ -299,6 +331,12 @@ function observations(text: string) {
   }
   return index;
 }
+
+const segmentKey = (value: string) =>
+  normalize(value)
+    .replace(/\s/g, '')
+    .toLowerCase()
+    .replace(/^(.{2,})业务$/, '$1');
 
 export function createNumberAudit(
   sources: Chunk[],
@@ -313,6 +351,11 @@ export function createNumberAudit(
     );
   const numbers = sources.map((source) => {
     const cells = financialCells(source);
+    const segments = [
+      ...new Set(
+        cells.flatMap((c) => (c.segment ? [segmentKey(c.segment)] : [])),
+      ),
+    ];
     return evidencePassages(source).map(
       ({ text, page, needsReview }, partIndex) => {
         const local = cells.filter((c) => c.partIndex === partIndex);
@@ -336,7 +379,11 @@ export function createNumberAudit(
           if (!key) continue;
           keys.add(key);
           const contexts = index.get(key) ?? [];
-          contexts.push({ year: cell.year, metric: metricBefore(cell.metric) });
+          contexts.push({
+            year: cell.year,
+            metric: metricBefore(cell.metric),
+            segment: cell.segment && segmentKey(cell.segment),
+          });
           index.set(key, contexts);
         }
         return {
@@ -347,6 +394,7 @@ export function createNumberAudit(
           needsReview,
           keys,
           observations: index,
+          segments,
           rows: needsReview ? visualRows(text) : [],
         };
       },
@@ -416,16 +464,34 @@ export function createNumberAudit(
           issues,
         );
         const year = strict ? singleYear(line) : undefined;
-        for (const { label, key, metric } of numeric(line)) {
+        for (const { label, key, metric, prefix } of numeric(line)) {
           const support = refs.filter((part) => {
             if (!part.keys.has(key)) return false;
             const observations = part.observations.get(key);
+            const context = prefix?.replace(/\s/g, '').toLowerCase() ?? '';
+            // Resolve overlapping product names by the last complete label,
+            // preferring the longer one when two end at the same position.
+            let segment = '',
+              last = -1;
+            for (const name of part.segments) {
+              const start = context.lastIndexOf(name);
+              const end = start + name.length;
+              if (
+                start < 0 ||
+                end < last ||
+                (end === last && segment.length >= name.length)
+              )
+                continue;
+              segment = name;
+              last = end;
+            }
             return (
               !observations ||
               observations.some(
                 (item) =>
                   (!year || !item.year || item.year === year) &&
-                  (!metric || !item.metric || item.metric === metric),
+                  (!metric || !item.metric || item.metric === metric) &&
+                  (!segment || !item.segment || item.segment === segment),
               )
             );
           });
@@ -481,6 +547,105 @@ export function createNumberAudit(
 
 export function auditNumbers(text: string, sources: Chunk[], query: string) {
   return createNumberAudit(sources, query)(text);
+}
+
+// After a full correction, a PDF can still have an isolated amount without
+// its unit (e.g. a balance table split across pages). Only omit a standalone
+// statement, never infer its denomination or modify a reported number.
+export function omitUnverifiedAmounts(
+  draft: string,
+  issues: string[],
+  sources: Chunk[],
+  audit: ReturnType<typeof createNumberAudit>,
+) {
+  if (
+    !issues.length ||
+    issues.length > 3 ||
+    !issues.every((s) => /^-?\d+(?:\.\d+)?元$/.test(s))
+  )
+    return;
+  const lines = draft.split('\n');
+  const notes: string[] = [];
+  const resolved = new Set<string>();
+  let fenced = false;
+  for (const [i, line] of lines.entries()) {
+    if (/^\s*(?:\x60{3}|~~~)/.test(line)) fenced = !fenced;
+    if (
+      fenced ||
+      /[|\x60<>]|^\s*(?:[#>+-]|\d+[.)]\s)|\[\[|!\[|https?:/.test(line) ||
+      lines[i - 1]?.trim() ||
+      lines[i + 1]?.trim()
+    )
+      continue;
+    const sentences = line.split(/(?<=。)/);
+    const keep: string[] = [];
+    for (const [j, sentence] of sentences.entries()) {
+      const match = sentence
+        .trim()
+        .match(
+          /^([\p{L}\d·]{2,40}?(?:营业收入|归母净利润|营业成本|经营活动产生的现金流量净额|研发费用|净利润))为\s*(-?[\d,]+(?:\.\d+)?)\s*元\s*\[(\d+)\]\s*[（(]PDF\s*第\s*(\d+)\s*页[）)]。$/u,
+        );
+      if (!match) {
+        keep.push(sentence);
+        continue;
+      }
+      const [, subject, value, id, page] = match;
+      const key = value.replaceAll(',', '') + '元';
+      if (!issues.includes(key) || !audit(sentence).includes(key)) {
+        keep.push(sentence);
+        continue;
+      }
+      const source = sources[+id - 1];
+      if (
+        !source ||
+        source.metadata.evidenceType !== 'excerpt' ||
+        source.metadata.unverified ||
+        source.metadata.method === 'ocr' ||
+        !evidencePassages(source).some(
+          (p) =>
+            !p.needsReview &&
+            (p.page ?? source.metadata.page) === +page &&
+            [...normalize(p.text).matchAll(/[+-]?\d[\d,]*(?:\.\d+)?/g)].some(
+              (m) => m[0].replaceAll(',', '') + '元' === key,
+            ),
+        )
+      )
+        return;
+      if (
+        /^(?:上述|该|因此|由此|据此|这|前者|后者|两者|二者|相较|分别|其|受此)/.test(
+          sentences[j + 1]?.trim() ?? '',
+        )
+      )
+        return;
+      notes.push(
+        subject +
+          ' [' +
+          id +
+          ']（PDF 第 ' +
+          page +
+          ' 页）未能同时核实金额、单位及口径，已删去该句。',
+      );
+      resolved.add(key);
+    }
+    if (keep.length === sentences.length) continue;
+    const remaining = keep.join('').trim();
+    if (
+      remaining.length < 60 ||
+      !hasCitation(remaining) ||
+      audit(remaining).length
+    )
+      return;
+    lines[i] = remaining;
+  }
+  const content = lines.join('\n');
+  if (
+    notes.length > 3 ||
+    resolved.size !== issues.length ||
+    content.length < draft.length * 0.9 ||
+    audit(content).length
+  )
+    return;
+  return { content, notes };
 }
 
 function titleKey(text: string) {

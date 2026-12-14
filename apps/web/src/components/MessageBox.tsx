@@ -26,6 +26,15 @@ import AssistantSteps from './AssistantSteps';
 import { ResearchBlock } from '@/lib/types';
 import Renderer from './Widgets/Renderer';
 
+const reportSteps = {
+  evidence: '正在核对报告证据',
+  figures: '正在核对图表数据',
+  draft: '正在撰写报告',
+  rewrite: '正在修订报告',
+  review: '正在复核全文',
+  publish: '正在终审并保存报告',
+};
+
 const MessageBox = ({
   section,
   sectionIndex,
@@ -58,6 +67,8 @@ const MessageBox = ({
   const sources = sourceBlocks.flatMap((block) => block.data);
 
   const failed = section.message.status === 'error';
+  const progress =
+    section.message.status === 'answering' && section.message.reportProgress;
   const hasContent = !failed && section.parsedTextBlocks.length > 0;
   const review = section.message.responseBlocks.find(
     (block) => block.type === 'reportReview',
@@ -127,7 +138,30 @@ const MessageBox = ({
           {section.widgets.length > 0 && <Renderer widgets={section.widgets} />}
 
           <div className="flex flex-col space-y-2">
-            {sources.length > 0 && (
+            {progress && (
+              <div
+                role="status"
+                aria-atomic="true"
+                className="flex items-start gap-3 rounded-xl border border-light-200 p-4 text-sm dark:border-dark-200"
+              >
+                <Disc3
+                  size={18}
+                  className="mt-0.5 shrink-0 text-sky-700 motion-safe:animate-spin dark:text-sky-400"
+                />
+                <div className="min-w-0 space-y-1">
+                  <p className="font-medium text-black dark:text-white">
+                    {reportSteps[progress.stage]} ·{' '}
+                    {progress.group
+                      ? `第 ${progress.group} 组，共 ${progress.total} 组`
+                      : `共 ${progress.total} 组`}
+                  </p>
+                  <p className="text-black/65 dark:text-white/65">
+                    全文通过终审并保存后即可下载。
+                  </p>
+                </div>
+              </div>
+            )}
+            {!progress && sources.length > 0 && (
               <div className="flex flex-row items-center space-x-2">
                 <Disc3
                   className={cn(

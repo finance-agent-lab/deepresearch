@@ -137,22 +137,48 @@ export function selectEvidence(
       ),
     ),
   );
-  let remaining = { speed: 14000, balanced: 28000, quality: 48000 }[mode];
-  const selected: Chunk[] = [];
-  for (const source of ranked) {
-    if (selected.length >= limit || remaining < 240) break;
-    const allowance = Math.max(
-      600,
-      Math.floor(remaining / Math.min(6, ranked.length - selected.length)),
+  const budget = { speed: 14000, balanced: 28000, quality: 48000 }[mode];
+  // Reserve space across rounds before distributing the rest. A long
+  // early document must not push out a later filing or opposing result.
+  const pool = ranked.slice(0, limit);
+  const reserve = Math.min(800, Math.floor(budget / Math.max(pool.length, 1)));
+  const allocation = pool.map(({ content }) =>
+    Math.min(reserve, content.length),
+  );
+  let remaining = budget - allocation.reduce((a, b) => a + b, 0);
+  const priority = pool.map(({ content, metadata }, index) => {
+    const table =
+      /营业收入|经营活动产生的现金流量净额|毛利率|表格 \||cash flows?|gross margin/i.test(
+        content,
+      );
+    const filing = /年度报告|季度报告|招股说明书|annual report|20-f|10-k/i.test(
+      metadata.title ?? '',
     );
-    const content = clip(
-      source.content,
-      Math.min(maxLength, allowance, remaining),
-    );
-    remaining -= content.length;
-    selected.push({ ...source, content });
+    const original =
+      isWebUrl(metadata.url) &&
+      /(?:^|\.)gov(?:\.\w+)?$/i.test(new URL(metadata.url).hostname);
+    const weight =
+      metadata.fileId || metadata.evidenceRole === 'conflict'
+        ? 3
+        : table && filing && !pdfNeedsReview(content)
+          ? 2
+          : original || table
+            ? 1
+            : 0;
+    return { index, weight };
+  });
+  for (const { index } of priority.sort((a, b) => b.weight - a.weight)) {
+    if (!remaining) break;
+    const spare =
+      Math.min(maxLength, pool[index].content.length) - allocation[index];
+    const extra = Math.min(spare, remaining);
+    allocation[index] += extra;
+    remaining -= extra;
   }
-  return selected;
+  return pool.map((source, i) => ({
+    ...source,
+    content: clip(source.content, allocation[i]),
+  }));
 }
 
 // JSON escaping keeps source text, including fake </result> markers, inside its record.

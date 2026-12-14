@@ -1,6 +1,7 @@
 import { applyPatch } from 'rfc6902';
 import type { Message } from '@/components/ChatWindow';
 import type { Block } from '@/lib/types';
+import type { ReportProgress } from '../agents/search/types';
 
 export function answerText(blocks: Block[]) {
   return blocks
@@ -26,6 +27,7 @@ export async function readChatStream(
   initial: Block[],
   onBlocks: (blocks: Block[]) => void,
   onResearchComplete: () => void,
+  onReportProgress?: (progress: ReportProgress) => void,
 ) {
   if (
     !response.ok &&
@@ -63,6 +65,10 @@ export async function readChatStream(
         }
         if (event.type === 'researchComplete') {
           onResearchComplete();
+          continue;
+        }
+        if (event.type === 'progress') {
+          onReportProgress?.(event.data);
           continue;
         }
         if (event.type === 'block') {

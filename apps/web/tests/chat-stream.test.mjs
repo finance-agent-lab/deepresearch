@@ -11,6 +11,59 @@ async function* tokens(...values) {
   for (const contentChunk of values) yield { contentChunk };
 }
 
+test('active reconnect gets one latest progress snapshot, never a draft or historical heartbeat', async (t) => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const session = SessionManager.createSession();
+  const live = [];
+  const detach = session.subscribeStream((_, data) => live.push(data));
+  const observed = [];
+  session.subscribe((event, data) => observed.push(data.type || event));
+  session.emit('data', { type: 'researchComplete' });
+  session.reportProgress({ stage: 'draft', group: 1, total: 2 });
+  t.mock.timers.tick(20_000);
+  assert.equal(live.at(-1).type, 'heartbeat');
+  detach();
+  session.reportProgress({
+    stage: 'rewrite',
+    group: 2,
+    total: 2,
+    draft: 'private',
+  });
+  assert.deepEqual(session.getAllBlocks(), []);
+  const replay = [];
+  session.subscribeStream((event, data) =>
+    replay.push(event === 'end' ? { type: 'messageEnd' } : data),
+  );
+  t.mock.timers.tick(20_000);
+  assert.equal(live.length, 3);
+  assert.deepEqual(replay, [
+    { type: 'researchComplete' },
+    { type: 'progress', data: { stage: 'rewrite', group: 2, total: 2 } },
+    { type: 'heartbeat' },
+  ]);
+  session.reportProgress({ stage: 'review', total: 2 });
+  await session.streamText(tokens('已审核正文'));
+  session.emit('end', {});
+  t.mock.timers.tick(40_000);
+  assert.equal(replay.at(-1).type, 'messageEnd');
+  assert.ok(!observed.includes('heartbeat'));
+  const stages = [];
+  const blocks = await readChatStream(
+    new Response(replay.map((frame) => JSON.stringify(frame)).join('\n')),
+    [],
+    () => {},
+    () => {},
+    (p) => stages.push(p.stage),
+  );
+  assert.deepEqual(stages, ['rewrite', 'review']);
+  assert.deepEqual(blocks, session.getAllBlocks());
+  assert.equal(answerText(blocks), '已审核正文');
+  const final = [];
+  session.subscribeStream((event, data) => final.push(data.type || event));
+  t.mock.timers.tick(40_000);
+  assert.deepEqual(final, ['researchComplete', 'block', 'end']);
+});
+
 test('reconnect snapshots contain one current block each and a single terminal event', async () => {
   const session = SessionManager.createSession();
   const live = [];

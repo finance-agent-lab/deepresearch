@@ -27,7 +27,7 @@ export const POST = async (
       };
       if (req.signal.aborted) return abort();
       req.signal.addEventListener('abort', abort, { once: true });
-      disconnect = session.subscribe((event, data) => {
+      disconnect = session.subscribeStream((event, data) => {
         if (closed) return;
         const message =
           event === 'data'

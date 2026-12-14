@@ -289,6 +289,9 @@ function ChatSession({
 
       msg.responseBlocks.forEach((block) => {
         if (block.type === 'text') {
+          // A reviewed report arrives as a single long message. Parse it once
+          // after messageEnd confirms the server saved this version.
+          if (msg.reportProgress && msg.status === 'answering') return;
           const { markdown, speech } = prepareAnswerMarkdown(
             block.data,
             sources,
@@ -370,6 +373,11 @@ function ChatSession({
         () => {
           if (!controller.signal.aborted) setResearchEnded(true);
         },
+        (reportProgress) => {
+          if (controller.signal.aborted) return;
+          update({ reportProgress });
+          setMessageAppeared(true);
+        },
       );
       if (controller.signal.aborted) return;
       const history: [string, string][] = [
@@ -378,7 +386,11 @@ function ChatSession({
         ['assistant', answerText(blocks)],
       ];
       chatHistory.current = history;
-      update({ status: 'completed', responseBlocks: blocks });
+      update({
+        status: 'completed',
+        responseBlocks: blocks,
+        reportProgress: undefined,
+      });
 
       // Optional follow-up calls must respect the same source policy.
       if (
@@ -423,7 +435,7 @@ function ChatSession({
         !(error instanceof SyntaxError || error instanceof TypeError)
           ? error.message
           : '回答传输失败，请检查连接或刷新后重试。';
-      update({ status: 'error', errorMessage });
+      update({ status: 'error', errorMessage, reportProgress: undefined });
       toast.error(errorMessage);
     } finally {
       if (activeRequest.current === controller) {

@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { createNumberAudit } from '../src/lib/agents/search/reportAudit.ts';
+import {
+  createNumberAudit,
+  omitUnverifiedAmounts,
+} from '../src/lib/agents/search/reportAudit.ts';
 
 // Synthetic native PDF text. Repeated page markers are excerpt boundaries.
 const auditFor = (...lines) =>
@@ -141,4 +144,114 @@ test('the change column supplies a percent sign for bare values without turning 
   assert.ok(
     audit('经营活动现金流量净额同比增长15.18%[1]（PDF 第 10 页）。').length,
   );
+});
+
+test('the same filing and fiscal period do not allow swapping expenses, earnings and adjusted earnings', () => {
+  const audit = auditFor(
+    '[PDF 第 5 页]',
+    '单位：元',
+    '2025 年   2024 年',
+    '营业收入   120   80',
+    '研发费用   34   12',
+    '销售费用   5   6',
+    '归属于上市公司股东的净利润   11   -10',
+    '归属于上市公司股东的扣除非经常性损益的净利润   8   -9',
+  );
+  const claim = (text) => audit('2025年' + text + '元[1]（PDF 第 5 页）。');
+  for (const s of [
+    '营业收入120',
+    '研发费用34',
+    '归母净利润11',
+    '扣非归母净利润8',
+  ])
+    assert.deepEqual(claim(s), [], s);
+  for (const s of [
+    '研发费用120',
+    '营业收入34',
+    '销售费用34',
+    '归母净利润8',
+    '扣非净利润11',
+  ])
+    assert.ok(claim(s).length, s);
+});
+
+test('separates changes in percentage points from percent changes and respects direction', () => {
+  const audit = auditFor(
+    '公司功率预测产品毛利率（61.8%）同比下降7.6pct。营业收入增长8.6pct。',
+  );
+  assert.deepEqual(audit('产品毛利率同比下降7.6个百分点 [1]。'), []);
+  assert.ok(audit('产品毛利率同比上升7.6个百分点 [1]。').length);
+  assert.ok(audit('产品毛利率同比下降7.6% [1]。').length);
+  assert.ok(audit('营业收入增长8.6个百分点 [1]。').length);
+});
+
+test('only an isolated, still-uncertain PDF amount may be omitted in an otherwise verified long paragraph', () => {
+  const sources = [
+    {
+      content:
+        '[PDF 第 4 页]\n营业收入   123,456.70   120,000.00\n公司提供工业软件服务，验收后计费。',
+      metadata: { evidenceType: 'excerpt' },
+    },
+  ];
+  const audit = createNumberAudit(sources, '分析公司业务', true);
+  const sentence =
+    '甲公司2025年集团营业收入为123,456.70元 [1]（PDF 第 4 页）。';
+  const retained =
+    '公司披露其工业软件业务在验收后开始计费 [1]（PDF 第 4 页）。经营层需按不同客户说明项目交付的实际节奏，单独披露存量客户续约率和净回款情况。';
+  const more =
+    '项目验收和合同付款之间存在时间差。一般情况下还需复核分期付款、年末交付集中度以及客户信用风险等客观因素。';
+  const text = [more.repeat(8), retained + sentence].join('\n\n');
+  const check = (s) => omitUnverifiedAmounts(s, audit(s), sources, audit);
+  const fixed = check(text);
+  assert.equal(fixed.content, text.replace(sentence, ''));
+  assert.equal(fixed.notes.length, 1);
+  assert.deepEqual(audit(fixed.content), []);
+  for (const unsafe of [
+    text.replace('123,456.70', '999'),
+    text
+      .replace('第 4 页）。\n', '第 5 页）。\n')
+      .replace(sentence, sentence.replace('第 4 页', '第 5 页')),
+    text + '因此应确认业绩。',
+    text.replace(retained, ''),
+    text.replace(sentence, '|' + sentence + '|'),
+    text.replace(sentence, sentence.repeat(4)),
+    text.replace('营业收入为', '营业收入或许是'),
+    text.replace('123,456.70元', '123456.70%'),
+    text.replace('123,456.70元', '123,456.70万元'),
+    text.replace(sentence, '\n\n' + sentence),
+    retained + sentence,
+  ]) {
+    assert.equal(check(unsafe), undefined);
+  }
+});
+
+test('the same page cannot lend an AIDC figure to IDC or move a change into an amount', () => {
+  const audit = auditFor(
+    '[PDF 第 9 页]',
+    '集团 2026 年半年度报告全文',
+    '单位：元',
+    '营业收入   营业成本   毛利率   营业收入比上年同期增减   营业成本比上年同期增减   毛利率比上年同期增减',
+    '分产品或服务',
+    'IDC   业务   1,200.50   600.25   50.00%   8.44%   10.89%   -1.19%',
+    'AIDC   业务   1,050.00   735.00   30.00%   26.24%   58.61%   -6.59%',
+  );
+  const check = (s) => audit(s + ' [1]（PDF 第 9 页）。');
+  assert.deepEqual(
+    check('AIDC营业收入同比增长26.24%，营业成本同比增长58.61%'),
+    [],
+  );
+  assert.deepEqual(
+    check('IDC业务营业收入为1,200.50元，AIDC业务营业收入为1,050.00元'),
+    [],
+  );
+  for (const s of [
+    'AIDC营业收入为1,200.50元',
+    'IDC毛利率为30%',
+    'IDC营业收入同比增长26.24%',
+    'AIDC营业成本同比增长26.24%',
+    'AIDC毛利率为26.24%',
+    'AIDC业务毛利率为50%',
+  ]) {
+    assert.ok(check(s).length, s);
+  }
 });

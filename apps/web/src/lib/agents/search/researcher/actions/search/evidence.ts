@@ -63,18 +63,33 @@ export function snippets(query: string, hits: SearxngSearchResult[]): Chunk[] {
   return results;
 }
 
+const disclosure =
+  /年度报告|年报|季度报告|季报|半年度报告|财务报表|招股说明书|annual report|\b(?:10-[kq]|20-f)\b/i;
+const segment =
+  /分部|分(?:行业|产品|业务|板块)|业务分拆|产品收入|segment|by product/i;
+const cashFlow = /现金流|回款|cash flow/i;
+
 // A ranking hint only. Neither a domain nor the presence of a PDF verifies a claim.
 function disclosureWeight({ metadata }: Chunk) {
-  const { hostname } = new URL(metadata.url);
+  const { hostname, pathname } = new URL(metadata.url);
   const official =
     /(?:^|\.)(?:gov(?:\.cn|\.hk|\.uk)?|cninfo\.com\.cn|sse\.com\.cn|szse\.cn|bse\.cn|hkexnews\.hk)$/i.test(
       hostname,
     );
-  const filing =
-    /年度报告|季度报告|半年度报告|招股说明书|财务报表|annual report|\b10-[kq]\b/i.test(
-      metadata.title,
-    );
-  return (official ? 0.15 : 0) + (filing ? 0.06 : 0);
+  const filing = disclosure.test(metadata.title);
+  const base = (official ? 0.15 : 0) + (filing ? 0.06 : 0);
+  if (!disclosure.test(metadata.query ?? '')) return base;
+  const year = metadata.query.match(/\b(?:19|20)\d{2}\b/)?.[0];
+  if (
+    year &&
+    /(?:19|20)\d{2}/.test(metadata.title) &&
+    !metadata.title.includes(year)
+  )
+    return base - 0.25;
+  if (/解读|点评|研报|预警|commentary|analysis/i.test(metadata.title))
+    return base - 0.2;
+  if (!/\.pdf$/i.test(pathname) || !filing) return base;
+  return base + (/摘要|summary/i.test(metadata.title) ? 0.12 : 0.48);
 }
 
 export function rankSnippets(
@@ -138,6 +153,27 @@ export function mixSources(
 
 type Passage = { text: string; location: string; order: number; score: number };
 
+// Require a dated operating scale in the same sentence as the business it
+// describes. A nationwide total or a planned deployment is not an issuer count.
+function hasOperatingCount(text: string) {
+  return text.split(/[。！？；|]/).some((sentence) => {
+    const snapshot = sentence.match(
+      /(?:报告期末|\d{4}年(?:底|末|\d{1,2}月(?:底|末|\d{1,2}日)))[，,]?(.{1,120})/,
+    )?.[1];
+    return (
+      snapshot &&
+      !/^(?:全国|我国|全球|全行业)|预计|规划|计划|目标|拟建/.test(snapshot) &&
+      /公司|集团|本行|平台/.test(snapshot) &&
+      /用户|客户|会员|门店|网点|站点|场站|电站|基站|设备|终端|机柜|装机|充电桩/.test(
+        snapshot,
+      ) &&
+      /\d[\d,.]*(?:余|多)?(?:[万亿]?(?:家|名|户|个(?!月)|座|人|间|台|套|处|架|辆|[千兆吉]瓦)|[万亿](?=[，,、]|$)|[kmgt]w)/i.test(
+        snapshot,
+      )
+    );
+  });
+}
+
 function queryTerms(question: string) {
   const words = new Set<string>();
   const segmenter = new Intl.Segmenter('zh', { granularity: 'word' });
@@ -146,11 +182,11 @@ function queryTerms(question: string) {
     if (words.size === 48) break;
   }
   // Financial query wording and the precise row labels used in filings differ.
-  if (/现金流|回款|cash flow/i.test(question)) {
+  if (cashFlow.test(question)) {
     words.add('经营活动产生的现金流量净额');
     words.add('应收账款');
   }
-  if (/分部|产品收入|segment/i.test(question)) {
+  if (segment.test(question)) {
     words.add('分产品');
     words.add('分行业');
     words.add('营业收入');
@@ -167,11 +203,21 @@ export function selectExcerpt(
   maxChars: number,
 ) {
   const terms = queryTerms(question);
+  const annual = disclosure.test(question);
+  const wantsSegment = segment.test(question) || annual;
+  const wantsCash = cashFlow.test(question) || annual;
+  const filing = wantsSegment || wantsCash;
   const asksVisual =
     /读图|看图|图中|图示|配图|截图|图片|图例|坐标轴|图像|(?:解读|识别|提取|分析).{0,6}图表|\b(?:image|screenshot|figure|diagram|legend)s?\b/i.test(
       question,
     );
   const passages: Passage[] = [];
+  const highlights = new Map<string, Passage>();
+  function nominate(topic: string, passage: Passage) {
+    const current = highlights.get(topic);
+    if (!current || passage.score > current.score)
+      highlights.set(topic, passage);
+  }
   const seen = new Set<string>();
   let page = '';
   let review = '';
@@ -190,7 +236,22 @@ export function selectExcerpt(
       /\d[\d.,]*\s*(?:%|％|万|亿|元|吨|美元|million|billion)|\d\s*\|/i.test(
         text,
       );
-    passages.push({
+    const filingText = filing && page && !review ? text.replace(/\s/g, '') : '';
+    const rowLabels = filingText && /\d[,.]\d/.test(text) ? filingText : '';
+    // Repeated filing headers otherwise outscore the tables inside them.
+    const tableScore =
+      (wantsSegment &&
+      /分产品|分行业|分业务|分部/.test(rowLabels) &&
+      /毛利率|营业收入/.test(rowLabels)
+        ? 6
+        : 0) +
+      (wantsCash && /经营活动产生的现金流量净额/.test(rowLabels) ? 5 : 0) +
+      (/营业收入/.test(rowLabels) && /净利润/.test(rowLabels) ? 4 : 0) +
+      (/营业收入[\d,.]+(?:万|亿)?元/.test(rowLabels) &&
+      /归母净利润/.test(rowLabels)
+        ? 4
+        : 0);
+    const passage = {
       text,
       location: [page || '[网页 第 ' + start + ' 段]', review]
         .filter(Boolean)
@@ -198,12 +259,36 @@ export function selectExcerpt(
       order: passages.length,
       score:
         matches +
+        tableScore +
         (asksVisual && review.startsWith('[视觉识别 待核]') ? 1 : 0) +
         (numeric && matches ? 0.5 : 0) +
         (matches && /^(?:表格 |续表 \[PDF 第 \d+ 页\] 表头 )\|/m.test(text)
           ? 0.6
           : 0),
-    });
+    };
+    passages.push(passage);
+    if (annual && filingText) {
+      if (hasOperatingCount(filingText)) nominate('operations', passage);
+      if (
+        /主要会计数据/.test(rowLabels) &&
+        /营业收入/.test(rowLabels) &&
+        /净利润/.test(rowLabels) &&
+        !/季度/.test(rowLabels)
+      )
+        nominate('earnings', passage);
+      if (
+        /分产品|分行业|分业务/.test(rowLabels) &&
+        /毛利率|占营业收入比重/.test(rowLabels) &&
+        /单位[:：]/.test(rowLabels)
+      )
+        nominate('business', passage);
+      if (/经营活动产生的现金流量净额/.test(rowLabels))
+        nominate('cash', passage);
+      if (
+        /研发(?:投入金额|费用)(?:[（(][万亿]?元[）)])?[：:]?\d/.test(rowLabels)
+      )
+        nominate('research', passage);
+    }
   }
   const lines = content.split(/\r?\n/);
   for (let i = 0; i < lines.length; i++) {
@@ -232,10 +317,27 @@ export function selectExcerpt(
     if (line === '[PDF 已截断]') continue;
     if (page && line.startsWith('表格 |') && !buffer.startsWith('表格 |'))
       flush();
+    // Keep the denomination and first data rows together when the table
+    // starts late on a page. Never carry labels over a page or OCR boundary.
+    if (
+      filing &&
+      page &&
+      !review &&
+      buffer.length > 380 &&
+      (/^(?:单位[:：]|主要会计数据)/.test(line) ||
+        (/分产品|分行业|分业务|分部/.test(line) &&
+          /^\s*单位[:：]/.test(lines[i + 1] ?? '')))
+    )
+      flush();
     if (
       buffer &&
       buffer.length + line.length >
-        Math.min(600, maxChars - page.length - review.length - 4)
+        Math.min(
+          filing && page && !review && /分产品|分行业|分业务|分部/.test(buffer)
+            ? 1100
+            : 600,
+          maxChars - page.length - review.length - 4,
+        )
     )
       flush();
     if (!buffer) start = i + 1;
@@ -259,8 +361,18 @@ export function selectExcerpt(
   }
   flush();
   let remaining = maxChars;
+  // Promote one operating disclosure alongside the strongest core tables.
+  // Keep whole passages so their units, periods and row labels travel together.
+  const preferred = new Set(
+    highlights.has('operations') ? highlights.values() : [],
+  );
   const selected = passages
-    .sort((a, b) => b.score - a.score || a.order - b.order)
+    .sort(
+      (a, b) =>
+        Number(preferred.has(b)) - Number(preferred.has(a)) ||
+        b.score - a.score ||
+        a.order - b.order,
+    )
     .filter(({ text, location }) => {
       const size = text.length + location.length + 3;
       if (size > remaining) return false;
