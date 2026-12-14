@@ -1,6 +1,13 @@
 import { evidencePassages, calculationText } from '../../utils/pdfEvidence.ts';
 import { z } from 'zod';
 import { createNumberAudit } from './reportAudit.ts';
+import {
+  growthSensitivity,
+  projectGrowth,
+  validAmount,
+  validGrowthRate,
+  validHorizon,
+} from './financialMath.ts';
 import type { Chunk } from '@/lib/types';
 
 // Keep the schema suitable for structured model output. Cross-field checks
@@ -30,7 +37,6 @@ scope 写清市场边界和地区。sourceIndex 是原始来源编号，从 1 �
 `;
 
 type Forecast = z.infer<typeof forecastSchema>;
-type Assumption = Forecast['scenarios'][number];
 
 function normalize(text: string) {
   return text.normalize('NFKC').replace(/−/g, '-').replace(/\s+/g, ' ').trim();
@@ -102,12 +108,6 @@ function baseIssue(input: Forecast, source: Chunk, text: string) {
   return issue;
 }
 
-// Retain precision during compounding. Round only the displayed outputs.
-const display = (n: number) => Number(n.toPrecision(12));
-const factor = (s: Assumption) =>
-  (1 + s.growthPct / 100) * (1 + (s.priceGrowthPct ?? 0) / 100);
-const validAmount = (n: number) => n > 0 && n <= Number.MAX_SAFE_INTEGER;
-
 export function calculateForecast(
   raw: unknown,
   sources: Chunk[],
@@ -131,8 +131,7 @@ export function calculateForecast(
   if (!unit || unit.length > 32) return reject('invalid_unit');
   if (!Number.isInteger(baseYear) || baseYear < 1000 || baseYear >= asOfYear)
     return reject('invalid_base_year');
-  if (!Number.isInteger(horizon) || horizon < 1 || horizon > 59)
-    return reject('invalid_horizon');
+  if (!validHorizon(horizon)) return reject('invalid_horizon');
   if (!Number.isInteger(sourceIndex)) return reject('invalid_source_index');
   if (!validAmount(baseValue)) return reject('invalid_base_value');
   const source = sources[sourceIndex - 1];
@@ -152,7 +151,10 @@ export function calculateForecast(
   if (input.scenarios.length !== 3) return reject('scenario_count');
   const checkRationale = createNumberAudit(sources, '', true);
   for (const s of input.scenarios) {
-    if (s.growthPct <= -100 || (s.priceGrowthPct ?? 0) <= -100)
+    if (
+      !validGrowthRate(s.growthPct) ||
+      !validGrowthRate(s.priceGrowthPct ?? 0)
+    )
       return reject('invalid_growth_rate');
     if ((s.priceGrowthPct !== null) !== split)
       return reject('price_growth_method_mismatch');
@@ -172,31 +174,20 @@ export function calculateForecast(
   }
 
   const years = Array.from({ length: horizon + 1 }, (_, i) => baseYear + i);
-  const scenarios = input.scenarios.map((s, i) => ({
-    ...s,
-    name: ['悲观', '基准', '乐观'][i],
-    cagrPct: display((factor(s) - 1) * 100),
-    values: years.map((_, n) => display(baseValue * factor(s) ** n)),
-  }));
+  const scenarios = [];
+  for (const [i, assumptions] of input.scenarios.entries()) {
+    const projection = projectGrowth(baseValue, horizon, assumptions);
+    if (!projection) return reject('terminal_value_out_of_range');
+    scenarios.push({
+      ...assumptions,
+      name: ['悲观', '基准', '乐观'][i],
+      ...projection,
+    });
+  }
   const [low, mid, high] = scenarios.map((s) => s.values[horizon]);
-  if (!validAmount(low) || !validAmount(high))
-    return reject('terminal_value_out_of_range');
   if (!(low < mid && mid < high)) return reject('invalid_scenario_order');
 
-  // Vary one annual driver at a time, holding the other fixed.
-  const central = input.scenarios[1];
-  const drivers: ('growthPct' | 'priceGrowthPct')[] = split
-    ? ['growthPct', 'priceGrowthPct']
-    : ['growthPct'];
-  const sensitivity = drivers.flatMap((driver) =>
-    [-1, 1].flatMap((shiftPp) => {
-      const rate = central[driver]! + shiftPp;
-      if (rate <= -100) return [];
-      const shifted = { ...central, [driver]: rate };
-      const endValue = display(baseValue * factor(shifted) ** horizon);
-      return validAmount(endValue) ? [{ driver, shiftPp, endValue }] : [];
-    }),
-  );
+  const sensitivity = growthSensitivity(baseValue, horizon, input.scenarios[1]);
   return {
     ...input,
     basePage: base.page,

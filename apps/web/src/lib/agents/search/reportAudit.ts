@@ -7,6 +7,7 @@ import {
   energyKey,
 } from '../../utils/measurement.ts';
 import type { Chunk } from '@/lib/types';
+import { financialCells } from './financialTables.ts';
 import { evidencePassages } from '../../utils/pdfEvidence.ts';
 
 const citation =
@@ -36,6 +37,7 @@ const amountPattern = new RegExp(
 function metricBefore(prefix: string) {
   const label = prefix
     .trim()
+    .replace(/(?:同比|较上年)(?:增长|下降|减少|下滑|上升|增加)\s*$/, '')
     .replace(/(?:为|达到|达|是|约|[:=]|was|of|at|totaled)\s*$/i, '')
     .trim();
   if (/(?:毛利率|gross margin)$/i.test(label)) return 'gross_margin';
@@ -43,7 +45,11 @@ function metricBefore(prefix: string) {
   if (/(?:营业收入|营收|销售额|revenue|sales)$/i.test(label)) return 'sales';
   if (/(?:净利润|net income|net profit)$/i.test(label)) return 'net_income';
   if (/(?:营业利润|operating profit)$/i.test(label)) return 'operating_profit';
-  if (/(?:经营现金流|operating cash flow)$/i.test(label))
+  if (
+    /(?:经营现金流|经营活动(?:产生的)?现金流量净额|operating cash flow)$/i.test(
+      label,
+    )
+  )
     return 'operating_cash_flow';
 }
 
@@ -65,9 +71,16 @@ function numeric(s: string) {
     const right = currencies[suffix.toLowerCase()] ?? suffix.toLowerCase();
     const unit =
       left && right && left !== right ? left + '/' + right : left || right;
+    // '同比下降 13%' is the negative observation printed as -13% in filings.
+    const decline =
+      unit === '%' &&
+      !/^[+-]/.test(value) &&
+      /(?:下降|减少|下滑|降低|回落|下跌|decreased by|declined by|fell by)\s*$/i.test(
+        text.slice(Math.max(0, match.index - 24), match.index),
+      );
     tokens.push({
       label,
-      key: amountKey(value, unit, shift),
+      key: amountKey(decline ? '-' + value : value, unit, shift),
       metric: metricBefore(
         text.slice(Math.max(0, match.index - 40), match.index),
       ),
@@ -298,18 +311,47 @@ export function createNumberAudit(
     /编号|批次|序列号|交付码|项目代码|\b(?:identifier|batch|serial|project code|delivery code)\b/i.test(
       query,
     );
-  const numbers = sources.map((source) =>
-    evidencePassages(source).map(({ text, page, needsReview }) => ({
-      page: page ?? source.metadata.page,
-      codes: checkCodes
-        ? new Set(normalize(text).match(identifier))
-        : undefined,
-      needsReview,
-      keys: evidenceNumbers(text, needsReview),
-      observations: observations(text),
-      rows: needsReview ? visualRows(text) : [],
-    })),
-  );
+  const numbers = sources.map((source) => {
+    const cells = financialCells(source);
+    return evidencePassages(source).map(
+      ({ text, page, needsReview }, partIndex) => {
+        const local = cells.filter((c) => c.partIndex === partIndex);
+        // Bind metrics and years to their own columns, never to the entire row.
+        const tableRows = new Set(local.map((c) => c.row));
+        const prose = text
+          .split('\n')
+          .filter((line) => !tableRows.has(line.trim()))
+          .join('\n');
+        const native =
+          (page ?? source.metadata.page) && !needsReview
+            ? prose.replace(
+                /(\d)[ \t]*\n[ \t]*((?:万亿|亿|万|千)?元)(?=[，。；、,;\s]|$)/g,
+                '$1$2',
+              )
+            : prose;
+        const keys = evidenceNumbers(native, needsReview);
+        const index = observations(native);
+        for (const cell of local) {
+          const key = numeric(cell.value + cell.unit)[0]?.key;
+          if (!key) continue;
+          keys.add(key);
+          const contexts = index.get(key) ?? [];
+          contexts.push({ year: cell.year, metric: metricBefore(cell.metric) });
+          index.set(key, contexts);
+        }
+        return {
+          page: page ?? source.metadata.page,
+          codes: checkCodes
+            ? new Set(normalize(text).match(identifier))
+            : undefined,
+          needsReview,
+          keys,
+          observations: index,
+          rows: needsReview ? visualRows(text) : [],
+        };
+      },
+    );
+  });
   const supplied = new Set(numeric(query).map((t) => t.key));
   return (text: string, diagnostics?: string[]) => {
     const issues = new Set<string>();
@@ -469,22 +511,33 @@ export function outlineIssues(
   outline: string[],
   query = '',
 ) {
-  const prose = text.replace(fence, '').replaceAll('[[VANE_FORECAST]]', '');
+  const prose = text
+    .replace(fence, '')
+    .replace(/\[\[VANE_(?:FORECAST|FIGURE_[A-Z])\]\]/g, '');
   const issues = [];
   const heads = [
     ...prose.matchAll(/^ {0,3}#{1,6}[ \t]+(.+?)[ \t]*#*[ \t]*$/gm),
   ];
   const children = new Map<string, string[]>();
   let parent = '';
-  for (const [, levels, heading] of query
-    .replace(fence, '')
-    .matchAll(/^(#{2,6})[ \t]+(.+)$/gm)) {
-    if (levels === '##') parent = titleKey(heading);
-    else if (parent) {
-      const list = children.get(parent) ?? [];
-      list.push(heading);
-      children.set(parent, list);
+  const number = (s: string) =>
+    normalize(s)
+      .trim()
+      .replace(/\*/g, '')
+      .match(/^\d+(?:\.\d+)+(?=\s)/)?.[0];
+  for (const line of query.replace(fence, '').split('\n')) {
+    const head = line.match(/^(#{1,6})[ \t]+(.+)$/);
+    if (head && head[1].length <= 2) {
+      parent = head[1] === '##' ? titleKey(head[2]) : '';
+      continue;
     }
+    if (!parent) continue;
+    const heading = (head?.[2] ?? line).split('[[')[0].trim();
+    if (!head && !number(heading) && !/^附录\s*[A-Z][：:\s]/i.test(heading))
+      continue;
+    const list = children.get(parent) ?? [];
+    list.push(heading);
+    children.set(parent, list);
   }
   const expand = (s: string) => [s, ...(children.get(titleKey(s)) ?? [])];
   const required = assigned.flatMap(expand);
@@ -492,7 +545,13 @@ export function outlineIssues(
   const matched = heads.filter((m) => known.has(titleKey(m[1])));
   if (
     matched.length !== required.length ||
-    required.some((s, i) => titleKey(s) !== titleKey(matched[i]?.[1] ?? ''))
+    required.some((s, i) => {
+      const actual = matched[i]?.[1] ?? '';
+      return (
+        titleKey(s) !== titleKey(actual) ||
+        (number(s) && number(s) !== number(actual))
+      );
+    })
   )
     issues.push(
       'Missing, duplicate or out-of-order headings. Required: ' +

@@ -3,7 +3,7 @@ import { searchError, requestError } from '@/lib/agents/search/errors';
 import ModelRegistry from '@/lib/models/registry';
 import { z } from 'zod';
 import SessionManager from '@/lib/session';
-import { ChatTurnMessage } from '@/lib/types';
+import type { ChatTurnMessage } from '@/lib/types';
 import APISearchAgent from '@/lib/agents/search/api';
 
 const model = z.object({
@@ -78,6 +78,8 @@ export const POST = async (req: Request) => {
         return new Promise<Response>((resolve) => {
           let message = '';
           let sources: any[] = [];
+          let reportMarkdown: string | undefined;
+          let reportReview: string | undefined;
 
           session.subscribe((event: string, data: Record<string, any>) => {
             if (event === 'data') {
@@ -86,6 +88,10 @@ export const POST = async (req: Request) => {
                   message += data.data;
                 } else if (data.type === 'searchResults') {
                   sources = data.data;
+                } else if (data.type === 'reportMarkdown') {
+                  reportMarkdown = data.data;
+                } else if (data.type === 'reportReview') {
+                  reportReview = data.data;
                 }
               } catch (error) {
                 resolve(
@@ -98,7 +104,12 @@ export const POST = async (req: Request) => {
             }
 
             if (event === 'end') {
-              resolve(Response.json({ message, sources }, { status: 200 }));
+              resolve(
+                Response.json(
+                  { message, sources, reportMarkdown, reportReview },
+                  { status: 200 },
+                ),
+              );
             }
 
             if (event === 'error') {
@@ -140,11 +151,15 @@ export const POST = async (req: Request) => {
                 if (signal.aborted) return;
 
                 try {
-                  if (data.type === 'response') {
+                  if (
+                    data.type === 'response' ||
+                    data.type === 'reportMarkdown' ||
+                    data.type === 'reportReview'
+                  ) {
                     controller.enqueue(
                       encoder.encode(
                         JSON.stringify({
-                          type: 'response',
+                          type: data.type,
                           data: data.data,
                         }) + '\n',
                       ),

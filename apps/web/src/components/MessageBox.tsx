@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import AnswerMarkdown from './MessageRenderer/AnswerMarkdown';
 import ReportPDF from './MessageActions/ReportPDF';
+import ReportMarkdown from './MessageActions/ReportMarkdown';
 import Copy from './MessageActions/Copy';
 import Rewrite from './MessageActions/Rewrite';
 import MessageSources from './MessageSources';
@@ -58,6 +59,9 @@ const MessageBox = ({
 
   const failed = section.message.status === 'error';
   const hasContent = !failed && section.parsedTextBlocks.length > 0;
+  const review = section.message.responseBlocks.find(
+    (block) => block.type === 'reportReview',
+  )?.data;
 
   const { speechStatus, start, stop } = useSpeech({ text: speechMessage });
 
@@ -166,17 +170,29 @@ const MessageBox = ({
                   {parsedMessage}
                 </AnswerMarkdown>
 
+                {section.message.status === 'completed' && review?.trim() && (
+                  <details className="min-w-0 max-w-full rounded-xl border border-light-200 text-sm text-black/80 dark:border-dark-200 dark:text-white/80">
+                    <summary className="cursor-pointer rounded-xl px-4 py-3 font-medium">
+                      审稿意见
+                    </summary>
+                    <div className="max-h-80 overflow-y-auto whitespace-pre-wrap px-4 pb-4 leading-relaxed [overflow-wrap:anywhere]">
+                      {review}
+                    </div>
+                  </details>
+                )}
+
                 {section.message.status !== 'completed' ||
                 (loading && isLast) ? null : (
-                  <div className="flex flex-row items-center justify-between w-full text-black dark:text-white py-4">
+                  <div className="flex flex-wrap items-center justify-between gap-y-2 w-full text-black dark:text-white py-4">
                     <div className="flex flex-row items-center -ml-2">
                       <Rewrite
                         rewrite={rewrite}
                         messageId={section.message.messageId}
                       />
                     </div>
-                    <div className="flex flex-row items-center -mr-2">
+                    <div className="flex min-w-0 max-w-full flex-wrap items-center -mr-2">
                       <ReportPDF section={section} />
+                      <ReportMarkdown section={section} />
                       <Copy section={section} />
                       <button
                         onClick={() => {

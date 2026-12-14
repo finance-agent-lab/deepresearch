@@ -26,10 +26,7 @@ export type ToolMessage = {
 export type ChatTurnMessage = UserMessage | AssistantMessage;
 
 export type Message =
-  | UserMessage
-  | AssistantMessage
-  | SystemMessage
-  | ToolMessage;
+  UserMessage | AssistantMessage | SystemMessage | ToolMessage;
 
 export type Chunk = {
   content: string;
@@ -39,6 +36,13 @@ export type Chunk = {
 export type TextBlock = {
   id: string;
   type: 'text';
+  data: string;
+};
+
+// Keep the audit separate from the answer, PDF, voice and follow-up history.
+export type ReportReviewBlock = {
+  id: string;
+  type: 'reportReview';
   data: string;
 };
 
@@ -117,6 +121,7 @@ export type ResearchBlock = {
 
 export type Block =
   | TextBlock
+  | ReportReviewBlock
   | SourceBlock
   | SuggestionBlock
   | WidgetBlock

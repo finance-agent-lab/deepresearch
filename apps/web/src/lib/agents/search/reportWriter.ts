@@ -7,6 +7,16 @@ import {
   columnUnit,
   fence,
 } from './reportAudit';
+import { reportMarkdown } from '../../utils/reportMarkdown.ts';
+import { createReportWorkspace } from './reportWorkspace';
+import { figurePassages as reviewPassages } from './reportFigures';
+import {
+  planFigures,
+  figureInstructions,
+  figureIssues,
+  insertFigures,
+  reviewManuscript,
+} from './reportEditor';
 import { evidencePassages } from '../../utils/pdfEvidence.ts';
 import {
   parseChart,
@@ -52,38 +62,7 @@ type Fact = Omit<
   page?: number;
 };
 
-// Use a source-local index so the model can select text without retyping it.
-// Keep the exact original bytes and location, including on repeated PDF pages.
-export function reviewPassages(source: Chunk) {
-  if (source.metadata.evidenceType !== 'excerpt') return [];
-  const result: { passageIndex: number; page?: number; text: string }[] = [];
-  for (const part of evidencePassages(source)) {
-    if (part.needsReview) continue;
-    let rest = part.text.trim();
-    while (rest.length) {
-      let end = Math.min(rest.length, 360);
-      if (rest.length > end) {
-        const stops = [...rest.slice(0, end).matchAll(/[。！？；\n]|[.!?]\s/g)];
-        const last = stops.at(-1)?.index;
-        if (last !== undefined && last >= 100) end = last + 1;
-        // Avoid an incomplete numeric value or a split surrogate pair.
-        if (/[\uDC00-\uDFFF]/.test(rest[end])) end--;
-        const tail = rest.slice(0, end).match(/[+\-−\d.,，]+$/);
-        if (tail && tail.index! > 0 && /[\d.,，%％]/.test(rest[end]))
-          end = tail.index!;
-      }
-      const text = rest.slice(0, end).trim();
-      if (text.length >= 8)
-        result.push({
-          passageIndex: result.length + 1,
-          page: part.page ?? source.metadata.page,
-          text,
-        });
-      rest = rest.slice(end).trimStart();
-    }
-  }
-  return result;
-}
+export { reviewPassages };
 
 // A model may nominate a passage but cannot rewrite it into a verified figure.
 export function supportedFacts(review: { facts: Fact[] }, sources: Chunk[]) {
@@ -693,6 +672,28 @@ export async function* writeReport(
   sources: Chunk[],
   brief: Brief,
 ): AsyncGenerator<StreamTextOutput> {
+  const groups = sectionGroups(brief, input);
+  const ws = createReportWorkspace(groups);
+  traceEvent('report.workspace', { id: ws.id, groups: groups.length });
+  try {
+    const contentChunk = await writeGroups(input, sources, brief, groups, ws);
+    yield {
+      contentChunk,
+      toolCallChunk: [],
+      additionalInfo: { reportReview: ws.readReview() },
+    };
+  } finally {
+    ws.fail();
+  }
+}
+
+async function writeGroups(
+  input: SearchAgentInput,
+  sources: Chunk[],
+  brief: Brief,
+  groups: string[][],
+  ws: ReturnType<typeof createReportWorkspace>,
+) {
   const { followUp, config } = input;
   const started = Date.now();
   traceEvent('report.writer.start', {
@@ -701,7 +702,11 @@ export async function* writeReport(
     sourceCount: sources.length,
   });
   const reviewed = await reviewSources(input, brief, sources);
-  const groups = sectionGroups(brief, input);
+  const editorial =
+    groups.length > 1 && (config.deepResearch || brief.sections.length >= 6);
+  const planned = editorial
+    ? await planFigures(input, groups, sources)
+    : { accepted: [], rejected: [] };
   const forecast = reviewed.forecast;
   const forecastGroup = Math.max(
     0,
@@ -736,7 +741,7 @@ ${
       : ''
 }
 `;
-  let prior = '';
+  const protectedText = planned.accepted.map((f) => f.caption);
   const charts: ChartHistory = [];
   const audit = createNumberAudit(sources, followUp, true);
   const priorClaims: string[] = [];
@@ -748,6 +753,8 @@ ${
   let rewrites = 0;
   for (const [i, section] of groups.entries()) {
     const group = i + 1;
+    const prior = ws.readReport().replace(fence, '').slice(-2400);
+    const figures = planned.accepted.filter((f) => f.groupIndex === group);
     const groupStarted = Date.now();
     traceEvent('report.group.start', { group, section });
     const remaining = groups.length - i;
@@ -793,6 +800,7 @@ ${
           '\n' +
           scope +
           lengthInstruction +
+          (editorial ? figureInstructions(figures) : '') +
           '\n严守逐句引注。每一个含金额、用电量、增速、比例、编号等数据的句子和每一行表格，都要在本句句号之前或本行内给出编号。同一来源在相邻句中重复标注。段尾统一标注无法支持前句。每个识别数据所在的句子和表格行都须写明待核，PDF 引注后附物理页码。' +
           (charts.length
             ? '\nCharts already included. Values are samples for deduplication, never evidence. Refer back in prose. Do not redraw by renaming, reordering or switching axes: ' +
@@ -813,6 +821,7 @@ ${
       const issues = [
         ...outlineIssues(candidate, section, brief.sections, followUp),
         ...audit(candidate, explain ? diagnostics : undefined),
+        ...(editorial ? figureIssues(candidate, figures) : []),
         ...chartIssues(candidate, sources, followUp, forecast),
       ];
       if (!hasCitation(candidate))
@@ -852,6 +861,7 @@ ${
       return issues;
     };
     const issues = review(content, true);
+    ws.record(group, 'draft', content, issues, diagnostics);
     traceEvent('report.audit', {
       group,
       content,
@@ -883,6 +893,7 @@ ${
         'rewrite',
       );
       const after = review(revision);
+      ws.record(group, 'rewrite', revision, after);
       traceEvent('report.rewrite', {
         group,
         revision,
@@ -902,16 +913,16 @@ ${
         .join('\n'),
     );
     content = checkedCharts(
-      content,
+      insertFigures(content, figures),
       sources,
       followUp,
       forecast,
       group,
       charts,
     );
-    prior = (prior + '\n' + content.replace(fence, '')).slice(-2400);
     if (forecast && i === forecastGroup) {
       const insert = formatForecast(forecast, followUp);
+      protectedText.push(insert);
       traceEvent('report.forecast.insert', {
         group,
         markerPresent: content.includes(marker),
@@ -929,14 +940,57 @@ ${
       unresolved: [],
       durationMs: Date.now() - groupStarted,
     });
-    yield { contentChunk, toolCallChunk: [] };
+    ws.accept(group, final);
   }
+
+  // Read back the complete saved file. Deterministic gates run again after
+  // any editorial revisions and before the first public text chunk.
+  const review = editorial
+    ? await reviewManuscript(input, ws, groups, context, audit, protectedText)
+    : { issues: [], notes: ['短报告仅执行程序检查，未进行独立模型复审。'] };
+  const manuscript = ws.readReport();
+  const issues = [
+    ...review.issues,
+    ...outlineIssues(manuscript, brief.sections, brief.sections, followUp),
+    ...chartIssues(manuscript, sources, followUp, forecast),
+  ];
+  if (/\[\[VANE_(?:FIGURE|FORECAST)/.test(manuscript))
+    issues.push('Unresolved report marker');
+  for (const figure of planned.accepted) {
+    if (manuscript.split(figure.markdown).length !== 2)
+      issues.push('Missing or repeated chart: ' + figure.title);
+  }
+  if (
+    lengthRange &&
+    (size(manuscript) < lengthRange.min || size(manuscript) > lengthRange.max)
+  )
+    issues.push('Report length out of range');
+  const notes = [
+    '共 ' +
+      groups.length +
+      ' 个写作组，' +
+      sources.length +
+      ' 条候选资料，全文包含 ' +
+      [...manuscript.matchAll(chartBlock)].length +
+      ' 张图。',
+    ...planned.accepted.map((f) => '已核对 ' + f.title + ' · ' + f.caption),
+    ...planned.rejected.map((r) => '未使用候选图 ' + r.index + '，' + r.reason),
+    ...(brief.forecastRequested && !forecast
+      ? ['未能核实同口径预测基期或情景假设，未生成数值预测。']
+      : []),
+    ...review.notes,
+  ];
+  traceEvent('report.final_review', { issues, notes });
+  const published = ws.finish(issues, notes, (body) =>
+    reportMarkdown(body, sources),
+  );
   traceEvent('report.writer.end', {
     groupCount: groups.length,
     rewrites,
     unresolved: [],
     durationMs: Date.now() - started,
   });
+  return published;
 }
 
 function paragraphKeys(content: string) {

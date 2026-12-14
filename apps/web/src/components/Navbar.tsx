@@ -9,24 +9,14 @@ import {
   PopoverPanel,
   Transition,
 } from '@headlessui/react';
-import { isResearchReport } from '@/lib/prompts/search/report';
 import ReportPDF from './MessageActions/ReportPDF';
+import ReportMarkdown, {
+  isReportSection,
+} from './MessageActions/ReportMarkdown';
+import { downloadFile } from './MessageActions/downloadFile';
+import { reportMarkdown } from '@/lib/utils/reportMarkdown';
+import { answerText } from '@/lib/hooks/chatStream';
 import { useChat, Section } from '@/lib/hooks/useChat';
-import { SourceBlock } from '@/lib/types';
-
-const downloadFile = (filename: string, content: string, type: string) => {
-  const blob = new Blob([content], { type });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  setTimeout(() => {
-    document.body.removeChild(a);
-    URL.revokeObjectURL(url);
-  }, 0);
-};
 
 const exportAsMarkdown = (sections: Section[], title: string) => {
   const date = new Date(
@@ -35,7 +25,7 @@ const exportAsMarkdown = (sections: Section[], title: string) => {
   let md = `# 💬 Chat Export: ${title}\n\n`;
   md += `*Exported on: ${date}*\n\n---\n`;
 
-  sections.forEach((section, idx) => {
+  sections.forEach((section) => {
     md += `\n---\n`;
     md += `**🧑 User**  
 `;
@@ -47,31 +37,18 @@ const exportAsMarkdown = (sections: Section[], title: string) => {
       md += `**🤖 Assistant**  
 `;
       md += `*${new Date(section.message.createdAt).toLocaleString()}*\n\n`;
-      md += `> ${section.message.responseBlocks
-        .filter((b) => b.type === 'text')
-        .map((block) => block.data)
-        .join('\n')
-        .replace(/\n/g, '\n> ')}\n`;
-    }
-
-    const sourceResponseBlock = section.message.responseBlocks.find(
-      (block) => block.type === 'source',
-    ) as SourceBlock | undefined;
-
-    if (
-      sourceResponseBlock &&
-      sourceResponseBlock.data &&
-      sourceResponseBlock.data.length > 0
-    ) {
-      md += `\n**Citations:**\n`;
-      sourceResponseBlock.data.forEach((src: any, i: number) => {
-        const url = src.metadata?.url || '';
-        md += `- [${i + 1}] [${url}](${url})\n`;
-      });
+      const blocks = section.message.responseBlocks;
+      const sources = blocks.flatMap((b) =>
+        b.type === 'source' ? b.data : [],
+      );
+      md += reportMarkdown(answerText(blocks), sources) + '\n';
     }
   });
   md += '\n---\n';
-  downloadFile(`${title || 'chat'}.md`, md, 'text/markdown');
+  downloadFile(
+    `${title || 'chat'}.md`,
+    new Blob([md], { type: 'text/markdown;charset=utf-8' }),
+  );
 };
 
 const Navbar = () => {
@@ -84,15 +61,8 @@ const Navbar = () => {
   const completed = sections.filter(
     (s) => s.message.status === 'completed' && s.parsedTextBlocks.length,
   );
-  const latestReport =
-    [...completed]
-      .reverse()
-      .find(
-        (s) =>
-          s.message.optimizationMode === 'deepResearch' ||
-          isResearchReport(s.message.query) ||
-          s.parsedTextBlocks.some((t) => t.includes('执行摘要')),
-      ) ?? completed.at(-1);
+  const latestReport = [...completed].reverse().find(isReportSection);
+  const latestExport = latestReport ?? completed.at(-1);
 
   useEffect(() => {
     const intervalId = setInterval(() => setNow(new Date()), 1000);
@@ -130,7 +100,7 @@ const Navbar = () => {
           </div>
 
           <div className="flex items-center gap-1 min-w-0">
-            {latestReport &&
+            {latestExport &&
               sections.at(-1)?.message.status === 'completed' && (
                 <Popover className="relative">
                   <PopoverButton
@@ -159,23 +129,27 @@ const Navbar = () => {
                           </p>
                         </div>
                         <div className="space-y-1">
-                          <button
-                            className="w-full flex items-center gap-3 px-3 py-2 text-left rounded-xl hover:bg-light-secondary dark:hover:bg-dark-secondary transition-colors duration-200"
-                            onClick={() =>
-                              exportAsMarkdown(completed, title || '')
-                            }
-                          >
-                            <FileText size={16} className="text-[#24A0ED]" />
-                            <div>
-                              <p className="text-sm font-medium text-black dark:text-white">
-                                Markdown
-                              </p>
-                              <p className="text-xs text-black/50 dark:text-white/50">
-                                .md format
-                              </p>
-                            </div>
-                          </button>
-                          <ReportPDF menu section={latestReport} />
+                          {latestReport ? (
+                            <ReportMarkdown menu section={latestReport} />
+                          ) : (
+                            <button
+                              className="w-full flex items-center gap-3 px-3 py-2 text-left rounded-xl hover:bg-light-secondary dark:hover:bg-dark-secondary transition-colors duration-200"
+                              onClick={() =>
+                                exportAsMarkdown(completed, title || '')
+                              }
+                            >
+                              <FileText size={16} className="text-[#24A0ED]" />
+                              <div>
+                                <p className="text-sm font-medium text-black dark:text-white">
+                                  导出完整对话
+                                </p>
+                                <p className="text-xs text-black/50 dark:text-white/50">
+                                  Markdown (.md)
+                                </p>
+                              </div>
+                            </button>
+                          )}
+                          <ReportPDF menu section={latestExport} />
                         </div>
                       </div>
                     </PopoverPanel>

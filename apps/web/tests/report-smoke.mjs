@@ -3,6 +3,7 @@
 import { requestVane, timeoutEnv } from './client-http.mjs';
 import assert from 'node:assert/strict';
 import { jsPDF } from 'jspdf';
+import { chromium } from 'playwright';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { spawn } from 'node:child_process';
@@ -12,6 +13,7 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { readChatStream, answerText } from '../src/lib/hooks/chatStream.ts';
 import { parseChart } from '../src/components/MessageRenderer/EChart/parse.ts';
+import { reportMarkdown } from '../src/lib/utils/reportMarkdown.ts';
 
 const live = process.argv.includes('--live');
 const model = live ? process.env.OPENAI_CHAT_MODEL : 'gpt-6.2-sol';
@@ -318,6 +320,12 @@ try {
     assert.equal(sources.length, 1);
     const text = answerText(blocks);
     assert.ok(text.includes('100亿元[1]') && text.includes('121 亿元'));
+    const review = blocks.find((b) => b.type === 'reportReview')?.data;
+    assert.match(review, /终审通过/);
+    const markdown = reportMarkdown(text, sources);
+    assert.ok(markdown.startsWith(text));
+    assert.match(markdown, /\[1\]\*\* 样本\.txt/);
+    assert.ok(!markdown.includes(files[0].fileId));
     const code = text.split('```echart')[1]?.split('```')[0];
     assert.ok(code && parseChart(code, sources).data);
     const traceId = res.headers.get('x-vane-trace-id');
@@ -329,6 +337,9 @@ try {
     assert.equal(summary.writeErrors, 0);
     assert.equal(summary.modelCalls, 5);
     assert.equal(await read('answer.md'), text);
+    assert.equal(await read('report.md'), markdown);
+    await assert.rejects(read('report-review.md'), { code: 'ENOENT' });
+    assert.doesNotMatch(markdown, /报告评审记录|终审通过/);
     assert.deepEqual(JSON.parse(await read('sources.json')), sources);
     const events = await read('events.jsonl');
     assert.ok(
@@ -355,7 +366,129 @@ try {
     const saved = async () =>
       (await (await requestVane(base + '/api/chats/' + ids.chatId)).json())
         .messages;
-    assert.equal((await saved())[0].optimizationMode, 'deepResearch');
+    const restored = (await saved())[0];
+    assert.equal(restored.optimizationMode, 'deepResearch');
+    assert.equal(
+      restored.responseBlocks.find((b) => b.type === 'reportReview')?.data,
+      review,
+    );
+    const replay = await readChatStream(
+      await post('/api/reconnect/' + restored.backendId, {}),
+      [],
+      () => {},
+      () => {},
+    );
+    assert.equal(answerText(replay), text);
+    assert.equal(replay.find((b) => b.type === 'reportReview')?.data, review);
+    // On a narrow screen the review stays in the conversation. The report
+    // download uses the original text and citations without another model call.
+    const browser = await chromium.launch({ headless: true });
+    try {
+      const page = await browser.newPage({
+        viewport: { width: 320, height: 740 },
+      });
+      await page.route('**/*', (route) =>
+        route
+          .request()
+          .url()
+          .startsWith(base + '/')
+          ? route.continue()
+          : route.abort(),
+      );
+      await page.goto(base + '/c/' + ids.chatId);
+      const button = page.getByRole('button', {
+        name: '导出 Markdown',
+        exact: true,
+      });
+      const summary = page.locator('summary', { hasText: '审稿意见' });
+      const panel = page.locator('details', { has: summary });
+      for (const el of [button, summary]) {
+        await el.scrollIntoViewIfNeeded();
+        const rect = await el.boundingBox();
+        assert.ok(rect && rect.x >= 0 && rect.x + rect.width <= 320);
+      }
+      assert.equal(await panel.getAttribute('open'), null);
+      await summary.click();
+      const notes = panel.locator('div');
+      await notes.waitFor({ state: 'visible' });
+      assert.equal(await notes.textContent(), review);
+      await summary.click();
+      assert.equal(await panel.getAttribute('open'), null);
+      const downloadReport = async () => {
+        const [download] = await Promise.all([
+          page.waitForEvent('download'),
+          button.click(),
+        ]);
+        assert.match(download.suggestedFilename(), /\.md$/);
+        return readFile(await download.path(), 'utf8');
+      };
+      const illustrated = await downloadReport();
+      const definition = illustrated.match(
+        /\[vane-figure-1\]: data:image\/png;base64,([A-Za-z0-9+/=]+)\s*$/,
+      );
+      assert.ok(
+        definition,
+        'expected a PNG reference at the end of the Markdown',
+      );
+      const png = Buffer.from(definition[1], 'base64');
+      assert.equal(png.subarray(0, 8).toString('hex'), '89504e470d0a1a0a');
+      assert.equal(png.readUInt32BE(16), 1560);
+      assert.equal(png.readUInt32BE(20), 680);
+      const body = illustrated.slice(0, definition.index);
+      assert.match(body, /!\[.+\]\[vane-figure-1\]/);
+      const original = '```echart' + code + '```';
+      const [before, after] = markdown.split(original);
+      assert.ok(
+        body.startsWith(before) && body.trimEnd().endsWith(after.trimEnd()),
+      );
+      assert.ok(body.includes(original) && body.includes('<details>'));
+      assert.doesNotMatch(body, /报告评审记录|终审通过/);
+      // A blocked canvas must leave the original chart and all references intact.
+      await page.evaluate(() => {
+        HTMLCanvasElement.prototype.toDataURL = () => 'data:,';
+      });
+      assert.equal(await downloadReport(), markdown);
+      assert.equal(
+        await page.getByRole('button', { name: '导出研报 PDF' }).count(),
+        1,
+      );
+      await page.getByRole('button', { name: '导出已完成的回答' }).click();
+      await button.nth(1).waitFor({ state: 'visible' });
+      assert.equal(
+        await page.locator('button', { hasText: /审稿|导出完整对话/ }).count(),
+        0,
+      );
+
+      // Malicious review strings must be shown literally, and older reports
+      // without a review block should still have their Markdown action.
+      const hostile = '<img src="invalid">' + 'A'.repeat(400);
+      let withReview = true;
+      await page.route('**/api/chats/' + ids.chatId, async (route) => {
+        const response = await route.fetch();
+        const data = await response.json();
+        data.messages[0].responseBlocks = restored.responseBlocks.flatMap(
+          (block) =>
+            block.type !== 'reportReview'
+              ? [block]
+              : withReview
+                ? [{ ...block, data: hostile }]
+                : [],
+        );
+        await route.fulfill({ json: data });
+      });
+      await page.reload();
+      await summary.click();
+      assert.equal(await notes.textContent(), hostile);
+      assert.equal(await panel.locator('img').count(), 0);
+      assert.ok(await notes.evaluate((el) => el.scrollWidth <= el.clientWidth));
+      withReview = false;
+      await page.reload();
+      await button.waitFor({ state: 'visible' });
+      assert.equal(await summary.count(), 0);
+      assert.equal(calls.filter((p) => p === '/v1/chat/completions').length, 5);
+    } finally {
+      await browser.close();
+    }
     const ask = (content, deepResearch = false) => ({
       message: { chatId: ids.chatId, messageId: crypto.randomUUID(), content },
       optimizationMode: 'speed',
@@ -374,6 +507,7 @@ try {
     const q = ask('仅看附件的销售额是多少？');
     const reply = await consume(q);
     assert.match(answerText(reply), /100亿元\[1\]/);
+    assert.ok(!reply.some((b) => b.type === 'reportReview'));
     assert.equal(calls.filter((p) => p === '/v1/responses').length, 1);
     for (const scenario of ['decision', 'stream', 'audit']) {
       failure = scenario;
@@ -395,7 +529,9 @@ try {
           !result.errorMessage.includes('fixture-private-secret'),
       );
       assert.ok(
-        !result.responseBlocks.some((b) => b.type === 'text'),
+        !result.responseBlocks.some(
+          (b) => b.type === 'text' || b.type === 'reportReview',
+        ),
         'unverified text saved',
       );
       if (failure === 'decision') assert.equal(calls.slice(before).length, 3);

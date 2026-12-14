@@ -1,10 +1,29 @@
-import { test } from 'node:test';
+import { reportMarkdown } from '../src/lib/utils/reportMarkdown.ts';
+import { test, after } from 'node:test';
+import {
+  existsSync,
+  mkdtempSync,
+  rmSync,
+  readdirSync,
+  readFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import assert from 'node:assert/strict';
 import { registerHooks } from 'node:module';
 import {
   isResearchReport,
   sourcePolicy,
 } from '../src/lib/prompts/search/report.ts';
+
+const oldDataDir = process.env.DATA_DIR;
+const root = mkdtempSync(join(tmpdir(), 'vane-reports-'));
+process.env.DATA_DIR = root;
+after(() => {
+  if (oldDataDir === undefined) delete process.env.DATA_DIR;
+  else process.env.DATA_DIR = oldDataDir;
+  rmSync(root, { recursive: true, force: true });
+});
 
 const hooks = registerHooks({
   resolve(specifier, context, next) {
@@ -1103,4 +1122,168 @@ test('upper bounds include headings and citations, excluding spaces, and never t
     /Report verification failed/,
   );
   assert.equal(calls, 2);
+});
+
+test('numbered children, nested sections and appendices survive, including outline link annotations', async () => {
+  const { outlineIssues } =
+    await import('../src/lib/agents/search/reportAudit.ts');
+  const question =
+    '## 第三章 定义\n3.1 边界\n　　3.1.1 算力[[(原文)]](https://example.org)\n## 附录\n附录A：政策\n# 写作要求\n9.1 其他事项';
+  const headings = ['第三章 定义', '附录'];
+  const check = (text) => outlineIssues(text, headings, headings, question);
+  const valid =
+    '## 第三章 定义\n### 3.1 边界\n#### 3.1.1 算力\n按装机量统计。\n## 附录\n### 附录A：政策\n现行政策。';
+  assert.deepEqual(check(valid), []);
+  for (const invalid of [
+    valid.replace('3.1.1', '3.2.1'),
+    valid.replace('### 附录A：政策', ''),
+    valid.replace('按装机量统计。', ''),
+  ])
+    assert.ok(check(invalid).length);
+});
+
+const longBrief = { ...singleSection, sections: ['结论', '业务', '风险'] };
+const longSources = [
+  source(
+    'https://example.org/power',
+    '2026年1至9月，全国交易电量58536亿千瓦时。省内交易电量45499亿千瓦时，同比增长22%；跨省跨区交易电量13037亿千瓦时，同比增长9.1%。',
+  ),
+];
+const figure = {
+  groupIndex: 2,
+  title: '2026年1—9月各范围交易电量',
+  metric: '交易电量',
+  unit: '亿千瓦时',
+  type: 'bar',
+  points: ['省内', '跨省跨区'].map((label, i) => ({
+    label,
+    value: [45499, 13037][i],
+    sourceIndex: 1,
+    passageIndex: 1,
+  })),
+};
+const decision = { notes: ['不能直接推断利润。'], edits: [], blockers: [] };
+function editorialRequest(decide, { skip = false, omit = false } = {}) {
+  let calls = 0;
+  let drafts = 0;
+  const request = input(
+    {
+      async generateObject({ messages }) {
+        if (!calls++) return noForecast();
+        if (!skip && calls === 2)
+          return { figures: [figure, { ...figure, unit: '亿元' }] };
+        const { manuscript } = JSON.parse(messages[1].content);
+        assert.ok(
+          manuscript.some((m) => m.text === '## 结论') &&
+            manuscript.some((m) => m.text === '## 风险'),
+        );
+        return decide(manuscript);
+      },
+      async *streamText({ messages }) {
+        const prompt = messages[0].content;
+        if (!drafts++) {
+          yield { contentChunk: '## 结论\n\n交易扩容必然增利[1]。' };
+          return;
+        }
+        assert.ok(prompt.includes('交易扩容必然增利'));
+        assert.equal(prompt.includes('[[VANE_FIGURE_A]]'), !skip);
+        yield {
+          contentChunk:
+            '## 业务\n\n各区域交易量有差异[1]。\n\n' +
+            (skip || omit ? '' : '[[VANE_FIGURE_A]]\n\n') +
+            '## 风险\n\n仍需核对利润[1]。',
+        };
+      },
+    },
+    'quality',
+  );
+  request.followUp = skip ? '纯文本行业研究报告' : '行业研究报告';
+  request.config.deepResearch = true;
+  return request;
+}
+
+test('the final editor reads saved Markdown and releases a verified revision with a checked chart exactly once', async () => {
+  const dir = join(root, 'data', 'reports');
+  const old = new Set(existsSync(dir) ? readdirSync(dir) : []);
+  let reviews = 0;
+  const request = editorialRequest((lines) => {
+    const original = lines.find((l) => l.text.includes('必然'));
+    if (!reviews++) {
+      assert.ok(original.editable);
+      assert.ok(lines.some((l) => l.text.includes('"series"') && !l.editable));
+      return {
+        ...decision,
+        edits: [
+          {
+            line: original.line,
+            reason: '混淆电量与利润',
+            replacement: '交易扩容与利润不可等同[1]。',
+          },
+        ],
+      };
+    }
+    assert.equal(original, undefined);
+    return decision;
+  });
+  const chunks = await Array.fromAsync(
+    writeReport(request, longSources, longBrief),
+  );
+  assert.equal(chunks.length, 1);
+  assert.equal(reviews, 2);
+  const [{ contentChunk, additionalInfo }] = chunks;
+  assert.match(contentChunk, /不可等同/);
+  assert.equal(contentChunk.match(/\x60{3}echart/g).length, 1);
+  assert.doesNotMatch(contentChunk, /VANE_|必然/);
+  assert.match(additionalInfo.reportReview, /未使用候选图/);
+  assert.match(additionalInfo.reportReview, /混淆电量与利润/);
+  const location = join(
+    dir,
+    readdirSync(dir).find((s) => !old.has(s)),
+  );
+  assert.equal(
+    readFileSync(join(location, 'report.md'), 'utf8'),
+    reportMarkdown(contentChunk, longSources),
+  );
+  assert.deepEqual(
+    readdirSync(location).filter((n) => n.endsWith('.md')),
+    ['report.md'],
+  );
+  assert.match(additionalInfo.reportReview, /终审通过/);
+  assert.equal(
+    JSON.parse(readFileSync(join(location, 'manifest.json'))).status,
+    'completed',
+  );
+});
+
+test('missing figure markers, editorial blockers and unsupported or structural revisions release no partial draft', async () => {
+  for (const request of [
+    editorialRequest(() => decision, { omit: true }),
+    editorialRequest(() => ({ ...decision, blockers: ['期间不可比'] })),
+    ...['销售额999亿元[1]。', '## 篡改标题', '抹去原引注。'].map(
+      (replacement) =>
+        editorialRequest((lines) => ({
+          ...decision,
+          edits: [
+            {
+              line: lines.find((l) => l.editable).line,
+              reason: '示例',
+              replacement,
+            },
+          ],
+        })),
+    ),
+  ]) {
+    await assert.rejects(
+      writeReport(request, longSources, longBrief).next(),
+      /Report verification failed|Invalid research plan/,
+    );
+  }
+  const text = await joined(
+    writeReport(
+      editorialRequest(() => decision, { skip: true }),
+      longSources,
+      longBrief,
+    ),
+  );
+  assert.doesNotMatch(text, /echart|VANE_FIGURE/);
 });

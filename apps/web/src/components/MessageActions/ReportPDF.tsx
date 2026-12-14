@@ -2,6 +2,7 @@ import type { Section } from '@/lib/hooks/useChat';
 import { useState } from 'react';
 import { FileDown, LoaderCircle } from 'lucide-react';
 import { toast } from 'sonner';
+import { downloadFile, reportTitle } from './downloadFile';
 
 export default function ReportPDF({
   section,
@@ -18,9 +19,7 @@ export default function ReportPDF({
   )
     return null;
   const { messageId, chatId } = section.message;
-  const title =
-    section.parsedTextBlocks.join('\n').match(/《([^》\n]{2,110})》/)?.[1] ||
-    '研究报告';
+  const title = reportTitle(section.parsedTextBlocks.join('\n'));
   async function download() {
     setBusy(true);
     try {
@@ -34,14 +33,7 @@ export default function ReportPDF({
         !res.headers.get('content-type')?.includes('application/pdf')
       )
         throw new Error();
-      const url = URL.createObjectURL(await res.blob());
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = title.replace(/[\\/:*?"<>|]/g, '-') + '.pdf';
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      setTimeout(() => URL.revokeObjectURL(url), 60000);
+      downloadFile(title + '.pdf', await res.blob());
     } catch {
       toast.error('研报 PDF 生成失败，请检查图表和 Chromium 服务后重试。');
     } finally {
@@ -55,7 +47,7 @@ export default function ReportPDF({
       onClick={download}
       title="导出本篇正文、图表和引用资料清单"
       className={
-        'flex items-center gap-2 rounded-xl px-3 py-2 hover:bg-light-secondary dark:hover:bg-dark-secondary text-sm font-medium disabled:opacity-60 ' +
+        'flex shrink-0 items-center gap-2 rounded-xl px-3 py-2 hover:bg-light-secondary dark:hover:bg-dark-secondary text-sm font-medium disabled:opacity-60 ' +
         (menu ? 'w-full text-left' : 'text-sky-700 dark:text-sky-400')
       }
     >

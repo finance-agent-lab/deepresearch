@@ -182,6 +182,43 @@ Clients should process each line as a separate JSON object. The different messag
 - **`response`**: Chunks of the generated answer text
 - **`done`**: Indicates the stream is complete
 
+#### Reviewed reports
+
+After a report passes final review, a non-streaming request returns two
+additional UTF-8 strings. Ordinary answers keep the original response shape.
+
+| Field | Contents |
+| --- | --- |
+| `reportMarkdown` | The full `message`, including the original `echart` fences, followed by the cited sources. Numbers refer to the original `sources` array, including references used only by charts. |
+| `reportReview` | Review metadata for display as plain text. It summarizes checks, revisions and the final decision. |
+
+With `stream: true`, each field arrives in its own event after the last
+`response` and before `done`. This abbreviated example shows the order.
+
+```jsonl
+{"type":"init","data":"Stream connected"}
+{"type":"sources","data":[{"content":"...","metadata":{"title":"Survey","url":"https://example.org/survey"}}]}
+{"type":"response","data":"Findings [1]"}
+{"type":"reportMarkdown","data":"Findings [1]\n\n---\n\n## 正文及图表引用资料\n\n- **[1]** [Survey](<https://example.org/survey>) · 网页\n"}
+{"type":"reportReview","data":"# 报告评审记录\n\n## 全文终审\n- 终审通过\n"}
+{"type":"done"}
+```
+
+Concatenate only `response` events for the displayed answer. After `done`, use
+`reportMarkdown` for the single Markdown download. Display `reportReview` as
+plain text in a collapsible section below the answer. Keep it out of the
+Markdown and PDF. Discard both fields on `error` or unexpected EOF. Review
+checks can miss factual mistakes. Verify the original sources.
+
+The chat API uses blocks. For a completed report, `/api/chat` emits a
+`reportReview` block with the review text in `block.data`. Chat history and
+reconnect preserve this block. The UI builds the Markdown download from the
+original text and source blocks. Older conversations without a saved review
+can still export the report. Follow-up history contains only the answer text.
+With `VANE_TRACE=1`, a successful reviewed report also writes `report.md` to
+the private run directory. Review events stay in the internal trace. Tracing
+is optional.
+
 ### Fields in the Response
 
 - **`message`** (string): The search result, generated based on the query and enabled `sources`.

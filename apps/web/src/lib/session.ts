@@ -85,9 +85,15 @@ class SessionManager {
     return Array.from(this.blocks.values());
   }
 
-  async streamText(stream: AsyncIterable<{ contentChunk: string }>) {
+  async streamText(
+    stream: AsyncIterable<{
+      contentChunk: string;
+      additionalInfo?: Record<string, unknown>;
+    }>,
+  ) {
     const id = crypto.randomUUID();
     let text = '';
+    let review: string | undefined;
     let sent = 0;
     let last = 0;
     const flush = () => {
@@ -99,7 +105,9 @@ class SessionManager {
       sent = text.length;
     };
     try {
-      for await (const { contentChunk } of stream) {
+      for await (const { contentChunk, additionalInfo } of stream) {
+        const record = additionalInfo?.reportReview;
+        if (typeof record === 'string' && record.trim()) review = record;
         if (!contentChunk) continue;
         text += contentChunk;
         // Keep the existing replace protocol but coalesce rapid token bursts.
@@ -111,6 +119,13 @@ class SessionManager {
       flush();
     }
     if (!sent) throw new Error('Empty model response');
+    // Only publish a completed review. Reconnect and SQLite replay this block.
+    if (review)
+      this.emitBlock({
+        id: crypto.randomUUID(),
+        type: 'reportReview',
+        data: review,
+      });
   }
 
   subscribe(listener: Listener): () => void {

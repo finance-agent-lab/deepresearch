@@ -2,6 +2,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { appendFileSync, mkdirSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { reportMarkdown } from './utils/reportMarkdown.ts';
 import type SessionManager from './session';
 import type { Chunk } from './types';
 
@@ -218,6 +219,7 @@ export async function withTrace(
     traceEvent('run.start', { route, sessionId: session.id });
     summary(run, 'running');
     let answer = '';
+    let reviewed = false;
     let sources: Chunk[] = [];
     const finish = (error?: unknown) => {
       if (run.closed) return;
@@ -229,6 +231,8 @@ export async function withTrace(
       write(run, 'blocks.json', blocks);
       write(run, 'answer.md', text);
       write(run, 'sources.json', sources);
+      if (!error && reviewed && text.trim())
+        write(run, 'report.md', reportMarkdown(text, sources));
       const status = error ? 'failed' : 'completed';
       const stats = { characters: text.length, sources: sources.length, error };
       traceEvent('run.' + status, stats);
@@ -247,6 +251,11 @@ export async function withTrace(
         write(run, 'sources.json', sources);
       }
       if (data.type === 'response') answer += data.data;
+      if (
+        data.type === 'reportReview' ||
+        (data.type === 'block' && data.block.type === 'reportReview')
+      )
+        reviewed = true;
       if (data.type === 'researchComplete')
         traceEvent('research.complete', { sourceCount: sources.length });
     });
