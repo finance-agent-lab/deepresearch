@@ -1,3 +1,7 @@
+import {
+  isResearchReport,
+  reportInstructions,
+} from '@/lib/prompts/search/report';
 import { getWriterPrompt } from '@/lib/prompts/search/writer';
 import type { ResearcherOutput, SearchAgentInput, WidgetOutput } from './types';
 
@@ -28,9 +32,13 @@ ${widgets.map((widget) => widget.llmContext).join('\n')}
     input.config.systemInstructions,
     input.config.mode,
   );
+  const report = isResearchReport(input.followUp);
   const answerStream = input.config.llm.streamText({
     messages: [
-      { role: 'system', content: prompt },
+      {
+        role: 'system',
+        content: report ? prompt + reportInstructions(input.followUp) : prompt,
+      },
       ...input.chatHistory,
       { role: 'user', content: input.followUp },
     ],

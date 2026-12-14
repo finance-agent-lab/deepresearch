@@ -17,13 +17,32 @@ export const splitText = (
   maxTokens = 512,
   overlapTokens = 64,
 ): string[] => {
-  const segments = text.split(splitRegex).filter(Boolean);
+  if (!Number.isSafeInteger(maxTokens) || maxTokens < 1)
+    throw new RangeError('maxTokens must be a positive integer');
+  // A source may have a long paragraph without any sentence delimiter.
+  // Split it at Unicode code point boundaries before packing chunks.
+  const segments: string[] = [];
+  const segmentTokenCounts: number[] = [];
+  function append(segment: string) {
+    if (!segment) return;
+    const count = getTokenCount(segment);
+    if (count > maxTokens) {
+      const chars = Array.from(segment);
+      if (chars.length === 1)
+        throw new RangeError('Token budget too small for one character');
+      const middle = Math.floor(chars.length / 2);
+      append(chars.slice(0, middle).join(''));
+      append(chars.slice(middle).join(''));
+      return;
+    }
+    segments.push(segment);
+    segmentTokenCounts.push(count);
+  }
+  for (const segment of text.split(splitRegex)) append(segment);
 
   if (segments.length === 0) {
     return [];
   }
-
-  const segmentTokenCounts = segments.map(getTokenCount);
 
   const result: string[] = [];
 

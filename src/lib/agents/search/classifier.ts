@@ -1,3 +1,4 @@
+import { isResearchReport } from '@/lib/prompts/search/report';
 import z from 'zod';
 import { ClassifierInput } from './types';
 import { classifierPrompt } from '@/lib/prompts/search/classifier';
@@ -34,8 +35,20 @@ const schema = z.object({
     ),
 });
 
+const reportSchema = schema.extend({
+  researchQueries: z
+    .array(z.string())
+    .describe(
+      'Three distinct, short search engine queries in the language of primary sources. Cover regulation, quantitative industry data, and company disclosures. Include concrete local terms, named authorities or company names, and relevant dates. Never include instructions, roleplay, raw URLs or private information.',
+    ),
+});
+
 export const classify = async (input: ClassifierInput) => {
-  const output = await input.llm.generateObject<typeof schema>({
+  const report =
+    input.enabledSources.includes('web') && isResearchReport(input.query);
+  const output = await input.llm.generateObject<
+    typeof schema | typeof reportSchema
+  >({
     messages: [
       {
         role: 'system',
@@ -46,7 +59,7 @@ export const classify = async (input: ClassifierInput) => {
         content: `<conversation_history>\n${formatChatHistoryAsString(input.chatHistory)}\n</conversation_history>\n<user_query>\n${input.query}\n</user_query>`,
       },
     ],
-    schema,
+    schema: report ? reportSchema : schema,
   });
 
   return output;

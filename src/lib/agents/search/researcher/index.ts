@@ -65,6 +65,13 @@ class Researcher {
       mode: input.config.mode,
     };
     const enabled = new Set(availableTools.map((tool) => tool.name));
+    const reportQueries = [
+      ...new Set(
+        input.classification.researchQueries
+          ?.map((q) => q.trim())
+          .filter((q) => q && q.length <= 120 && !q.includes('://')),
+      ),
+    ].slice(0, 3);
     for (let i = 0; i < maxIteration; i++) {
       const researcherPrompt = getResearcherPrompt(
         availableActionsDescription,
@@ -207,9 +214,9 @@ class Researcher {
         await ActionRegistry.execute(
           'web_search',
           {
-            queries: [
-              input.classification.standaloneFollowUp || input.followUp,
-            ],
+            queries: reportQueries.length
+              ? reportQueries
+              : [input.classification.standaloneFollowUp || input.followUp],
           },
           actionConfig,
         ),

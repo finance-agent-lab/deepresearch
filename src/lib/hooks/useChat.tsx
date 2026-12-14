@@ -276,10 +276,10 @@ export const chatContext = createContext<ChatContext>({
 });
 
 export const ChatProvider = ({ children }: { children: React.ReactNode }) => {
-  const params: { chatId: string } = useParams();
+  const params = useParams<{ chatId: string }>() ?? { chatId: undefined };
 
   const searchParams = useSearchParams();
-  const initialMessage = searchParams.get('q');
+  const initialMessage = searchParams?.get('q') ?? null;
 
   const [chatId, setChatId] = useState<string | undefined>(params.chatId);
   const [newChatCreated, setNewChatCreated] = useState(false);
@@ -343,6 +343,7 @@ export const ChatProvider = ({ children }: { children: React.ReactNode }) => {
             block.data,
             sources,
             msg.status === 'answering',
+            msg.query,
           );
           let processedText = markdown;
           speechMessage += speech;

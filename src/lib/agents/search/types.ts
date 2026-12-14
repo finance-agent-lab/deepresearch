@@ -60,6 +60,7 @@ export type ClassifierOutput = {
     showStockWidget: boolean;
     showCalculationWidget: boolean;
   };
+  researchQueries?: string[];
   standaloneFollowUp: string;
 };
 

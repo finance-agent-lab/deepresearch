@@ -3,6 +3,7 @@
 import Markdown, { MarkdownToJSX, RuleType } from 'markdown-to-jsx';
 import { cn } from '@/lib/utils';
 import type { Chunk } from '@/lib/types';
+import ReportMath from './ReportMath';
 import ThinkBox from '../ThinkBox';
 import Citation from './Citation';
 import CodeBlock from './CodeBlock';
@@ -43,6 +44,7 @@ export default function AnswerMarkdown({
       return next();
     },
     overrides: {
+      reportmath: { component: ReportMath },
       think: {
         component: ({ children }: { children: string }) => (
           <ThinkBox content={children} thinkingEnded={thinkingEnded} />

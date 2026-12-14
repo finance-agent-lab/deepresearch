@@ -63,12 +63,14 @@ const series = z.discriminatedUnion('type', [
     name: seriesName,
     data: z
       .array(z.union([pair, z.object({ name: label, value: pair })]))
-      .min(2)
+      .min(1)
       .max(200),
   }),
 ]);
 const schema = z
   .object({
+    calculation: label.optional(),
+    basis: z.literal('estimate').optional(),
     title: z
       .union([label.transform((text) => ({ text })), z.object({ text: label })])
       .optional(),
@@ -109,7 +111,8 @@ function validShape(chart: ChartData) {
       !chart.xAxis?.data &&
       !chart.yAxis?.data &&
       !chart.secondaryAxis &&
-      chart.series.every((s) => s.type === 'scatter')
+      chart.series.every((s) => s.type === 'scatter') &&
+      chart.series.reduce((n, s) => n + s.data.length, 0) >= 2
     );
   }
   const categories = chart.xAxis?.data ?? chart.yAxis?.data;
@@ -205,13 +208,74 @@ export function parseChart(code: string, sources: Chunk[]) {
   try {
     const data = schema.parse(JSON.parse(code));
     if (!validShape(data)) return { error: 'Inconsistent chart data' } as const;
+    // Policy sources may support assumptions, never the projected values.
+    const scenario =
+      /情景/.test(data.title?.text ?? '') &&
+      /预测|测算/.test(data.title?.text ?? '') &&
+      data.xAxis?.data?.every((year) => /^20\d{2}E?$/.test(String(year))) &&
+      data.series.length === 3 &&
+      ['悲观', '基准', '乐观'].every((name) =>
+        data.series.some((s) => s.type === 'line' && s.name === name),
+      );
+    if (
+      scenario ||
+      (data.basis === 'estimate' &&
+        !data.sourceIndices &&
+        data.series[0].type !== 'candlestick')
+    )
+      return {
+        data: { ...data, sourceIndices: undefined },
+        scenario: true,
+      } as const;
     if (!supportedValues(data, sources)) {
       return {
         error: 'Some values could not be matched to the cited sources',
       } as const;
     }
-    return { data } as const;
+    return { data, scenario: false } as const;
   } catch {
     return { error: 'Invalid or unsupported chart' } as const;
   }
+}
+
+// A two-period disclosure is a comparison, not a historical curve.
+export function comparison(data: ChartData) {
+  const s = data.series[0];
+  if (
+    data.series.length !== 1 ||
+    !data.sourceIndices ||
+    s.type !== 'bar' ||
+    s.data.length !== 2 ||
+    !data.xAxis?.data ||
+    !data.yAxis?.name
+  )
+    return;
+  const [a, b] = s.data;
+  if (
+    a === null ||
+    b === null ||
+    a <= 0 ||
+    b < 0 ||
+    !data.xAxis.data.every((t) => /20\d\d/.test(String(t)))
+  )
+    return;
+  if (a === b) return '两期数值持平 · ' + data.yAxis.name;
+  const direction = b > a ? '增加' : '减少';
+  const diff = Math.abs(b - a);
+  const unit = data.yAxis.name;
+  const change =
+    unit === '人民币元' && diff >= 1e8
+      ? (diff / 1e8).toFixed(2) + ' 亿元'
+      : diff.toLocaleString('zh-CN', { maximumFractionDigits: 4 }) + ' ' + unit;
+  return (
+    '两期对比 · ' +
+    direction +
+    ' ' +
+    change +
+    '（' +
+    (b > a ? '+' : '') +
+    ((b / a - 1) * 100).toFixed(2) +
+    '%） · 单位：' +
+    unit
+  );
 }

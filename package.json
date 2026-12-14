@@ -9,6 +9,7 @@
     "build": "next build --webpack",
     "start": "next start",
     "test:search": "node tests/search-smoke.mjs",
+    "test:pdf": "node --experimental-strip-types --test tests/pdf-source.test.mjs",
     "test:charts": "node --experimental-strip-types --test tests/echart.test.mjs",
     "lint": "next lint",
     "format:write": "prettier . --write"
@@ -34,6 +35,7 @@
     "js-tiktoken": "^1.0.21",
     "jsdom": "^29.0.1",
     "jspdf": "^4.2.1",
+    "katex": "0.16.28",
     "lightweight-charts": "^5.0.9",
     "lucide-react": "^0.556.0",
     "mammoth": "^1.9.1",
@@ -46,6 +48,7 @@
     "openai": "^6.9.0",
     "partial-json": "^0.1.7",
     "pdf-parse": "^2.4.5",
+    "pdfjs-dist": "5.6.205",
     "playwright": "^1.59.1",
     "react": "^18",
     "react-dom": "^18",

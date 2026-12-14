@@ -1,0 +1,219 @@
+import type { NextApiRequest, NextApiResponse } from 'next';
+import React from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import Markdown, { RuleType } from 'markdown-to-jsx';
+import { and, eq } from 'drizzle-orm';
+import db from '@/lib/db';
+import { messages } from '@/lib/db/schema';
+import { prepareAnswerMarkdown } from '@/lib/utils/answerMarkdown';
+import {
+  parseChart,
+  comparison,
+} from '@/components/MessageRenderer/EChart/parse';
+import { options } from '@/components/MessageRenderer/EChart/engine';
+import ReportMath from '@/components/MessageRenderer/ReportMath';
+import { init, use } from 'echarts/core';
+import { SVGRenderer } from 'echarts/renderers';
+import type { Chunk } from '@/lib/types';
+import { chromium } from 'playwright';
+
+use([SVGRenderer]);
+export const config = {
+  api: { responseLimit: false, bodyParser: { sizeLimit: '2kb' } },
+};
+
+const css = `
+@page{size:A4;margin:19mm 17mm 18mm}
+body{margin:0;color:#1a2e40;font:10.5pt/1.73 "PingFang SC","Noto Sans CJK SC",sans-serif;print-color-adjust:exact;-webkit-print-color-adjust:exact}
+h1,h2,h3,h4,h5{text-wrap:balance;break-after:avoid;line-height:1.42;color:#103453;margin:1.2em 0 .45em}
+h1,h2{font-size:18pt;border-top:2pt solid #135578;padding-top:10pt}
+h3{font-size:13pt;color:#076566}
+h4{font-size:11.5pt}
+p,li{orphans:3;widows:3;break-inside:avoid;margin:0 0 8pt;text-align:left;overflow-wrap:anywhere}
+strong{color:#102e4a}
+a{color:#086979;text-decoration:none}
+figure{break-inside:avoid;margin:14pt 0 16pt;padding:10pt 11pt 7pt;border:1px solid #cadbe4;border-top:2pt solid #137974;background:#f8fbfc}
+figcaption{font-size:11pt;font-weight:600;color:#123656}
+figure svg{width:100%;height:auto;display:block}
+small{display:block;font-size:8.5pt;color:#476176}
+sup{font:8pt sans-serif}
+table{border-collapse:collapse;width:100%;font-size:9pt;margin:10pt 0}
+th,td{text-align:left;padding:5pt;border-bottom:1px solid #cddce5}
+th{color:white;background:#184664}
+tr{break-inside:avoid}tr:nth-child(even){background:#eef5f7}
+math{font-size:1.12em}
+pre{white-space:pre-wrap}
+.cover{break-after:page;border-top:6pt solid #123656;padding-top:36mm}
+.cover h2{display:none}
+.cover p:first-of-type{font-size:25pt;text-wrap:balance;line-height:1.5;text-align:left;border-bottom:2px solid #128477;padding-bottom:14mm;margin-bottom:14mm}
+.cover p{line-height:2;color:#344d64}
+.cover p:first-of-type strong:first-child:not(:last-child){color:#0c756f;font-size:18pt;letter-spacing:2pt}
+.cover p:first-of-type strong:last-child{letter-spacing:.3pt}
+.cover p:not(:first-of-type){line-height:2.3}
+
+`;
+
+function chart(code: string, sources: Chunk[], index: number) {
+  const parsed = parseChart(code, sources);
+  if (!parsed.data) throw new Error('Invalid chart ' + index);
+  const data = parsed.data;
+  const instance = init(null, undefined, {
+    renderer: 'svg',
+    ssr: true,
+    width: 780,
+    height: comparison(data) ? 134 : 340,
+  });
+  try {
+    instance.setOption({
+      ...options(data, false, false, true),
+      animation: false,
+    });
+    return (
+      <figure>
+        <figcaption>
+          图 {index}　{data.title?.text || data.series[0].name}
+        </figcaption>
+        {comparison(data) && <small>{comparison(data)}</small>}
+        <div
+          dangerouslySetInnerHTML={{ __html: instance.renderToSVGString() }}
+        />
+        <small>
+          {parsed.scenario
+            ? data.calculation || '模型情景测算，非历史实绩'
+            : data.sourceIndices?.map((i) => (
+                <a
+                  key={i}
+                  href={
+                    /^https?:\/\//i.test(sources[i - 1]?.metadata.url)
+                      ? sources[i - 1].metadata.url
+                      : undefined
+                  }
+                >
+                  [{i}]{' '}
+                </a>
+              ))}
+        </small>
+      </figure>
+    );
+  } finally {
+    instance.dispose();
+  }
+}
+
+function report(raw: string, sources: Chunk[], query: string) {
+  // Only the selected answer is rendered. Exclude thinking and untrusted raw HTML.
+  const clean = raw
+    .replace(/<think>[\s\S]*?(?:<\/think>|$)/gi, '')
+    .replace(/<(?=[a-zA-Z!/])/g, '&lt;')
+    .trim();
+  const start = clean.search(/^#{1,3}\s*封面页\s*$/m);
+  const { markdown } = prepareAnswerMarkdown(
+    start >= 0 ? clean.slice(start) : clean,
+    sources,
+    false,
+    query,
+  );
+  let number = 0;
+  function render(text: string) {
+    return renderToStaticMarkup(
+      <Markdown
+        options={{
+          forceWrapper: true,
+          overrides: {
+            reportmath: { component: ReportMath },
+            citation: {
+              component: ({ href, children }) => (
+                <sup>
+                  <a href={/^https?:\/\//.test(href) ? href : undefined}>
+                    [{children}]
+                  </a>
+                </sup>
+              ),
+            },
+            details: { component: 'div' },
+            summary: { component: () => null },
+            img: { component: () => null },
+          },
+          renderRule(next, node) {
+            if (node.type === RuleType.codeBlock && node.lang === 'echart')
+              return chart(node.text, sources, ++number);
+            return next();
+          },
+        }}
+      >
+        {text}
+      </Markdown>,
+    );
+  }
+  const split = markdown.search(/^#{1,3}\s*执行摘要/m);
+  const article =
+    start >= 0 && split > 0
+      ? '<section class="cover">' +
+        render(
+          markdown
+            .slice(0, split)
+            .replace(
+              /^\*\*《([^：\n]{2,10})：([^》\n]{5,19})》\*\*[ \t]*$/m,
+              '**$1**  \n**$2**',
+            ),
+        ) +
+        '</section>' +
+        render(markdown.slice(split))
+      : render(markdown);
+  return (
+    '<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src \'none\';style-src \'unsafe-inline\'"><style>' +
+    css +
+    '</style><body>' +
+    article +
+    '</body></html>'
+  );
+}
+
+export default async function handler(
+  req: NextApiRequest,
+  res: NextApiResponse,
+) {
+  if (req.method !== 'POST') return res.status(405).end();
+  const { chatId, messageId } = req.body ?? {};
+  if (typeof chatId !== 'string' || typeof messageId !== 'string')
+    return res.status(400).end();
+  const item = await db.query.messages.findFirst({
+    where: and(
+      eq(messages.chatId, chatId),
+      eq(messages.messageId, messageId),
+      eq(messages.status, 'completed'),
+    ),
+  });
+  if (!item) return res.status(404).end();
+  const blocks = item.responseBlocks ?? [];
+  const text = blocks
+    .flatMap((b) => (b.type === 'text' ? [b.data] : []))
+    .join('\n\n');
+  const sources = blocks.flatMap((b) => (b.type === 'source' ? b.data : []));
+  if (!text.trim()) return res.status(422).end();
+  if (text.length > 500000) return res.status(413).end();
+  const html = report(text, sources, item.query);
+  const browser = await chromium.launch({ channel: 'chromium-headless-shell' });
+  try {
+    const page = await browser.newPage({
+      javaScriptEnabled: false,
+      offline: true,
+    });
+    await page.route('**/*', (route) => route.abort());
+    await page.setContent(html, { waitUntil: 'load' });
+    const pdf = await page.pdf({
+      preferCSSPageSize: true,
+      printBackground: true,
+      displayHeaderFooter: true,
+      headerTemplate: '<span></span>',
+      footerTemplate:
+        '<div style="width:100%;text-align:right;margin-right:17mm;color:#587084;font-size:9px"><span class="pageNumber"></span>　/　<span class="totalPages"></span></div>',
+    });
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', 'attachment; filename="report.pdf"');
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.send(pdf);
+  } finally {
+    await browser.close();
+  }
+}

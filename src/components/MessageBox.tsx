@@ -13,6 +13,7 @@ import {
   CornerDownRight,
 } from 'lucide-react';
 import AnswerMarkdown from './MessageRenderer/AnswerMarkdown';
+import ReportPDF from './MessageActions/ReportPDF';
 import Copy from './MessageActions/Copy';
 import Rewrite from './MessageActions/Rewrite';
 import MessageSources from './MessageSources';
@@ -146,6 +147,7 @@ const MessageBox = ({
                       />
                     </div>
                     <div className="flex flex-row items-center -mr-2">
+                      <ReportPDF section={section} />
                       <Copy section={section} />
                       <button
                         onClick={() => {

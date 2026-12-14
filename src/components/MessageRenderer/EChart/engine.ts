@@ -13,7 +13,7 @@ import {
   TooltipComponent,
 } from 'echarts/components';
 import { CanvasRenderer } from 'echarts/renderers';
-import type { ChartData } from './parse';
+import { comparison, type ChartData } from './parse';
 
 use([
   BarChart,
@@ -28,10 +28,11 @@ use([
   CanvasRenderer,
 ]);
 
-function options(
+export function options(
   data: ChartData,
   dark: boolean,
   compact: boolean,
+  print = false,
 ): EChartsCoreOption {
   const text = dark ? '#c7d1de' : '#42526a';
   const border = dark ? '#2c3644' : '#e5eaf1';
@@ -41,15 +42,77 @@ function options(
   const scatter = first.type === 'scatter';
   const candles = first.type === 'candlestick';
   const volume = candles && data.series.length > 1;
+  if (
+    comparison(data) &&
+    first.type === 'bar' &&
+    first.data.every((v) => v !== null && v >= 0)
+  ) {
+    // Small disclosed samples: use a compact, aligned zero-baseline comparison.
+    return {
+      animation: false,
+      grid: {
+        top: 12,
+        bottom: 8,
+        left: compact ? 72 : 110,
+        right: compact ? 80 : 155,
+      },
+      tooltip: { trigger: 'item', renderMode: 'richText', confine: true },
+      xAxis: { type: 'value', show: false, min: 0 },
+      yAxis: {
+        type: 'category',
+        inverse: true,
+        data: data.xAxis!.data,
+        axisLine: { show: false },
+        axisTick: { show: false },
+        axisLabel: {
+          color: text,
+          width: compact ? 65 : 100,
+          overflow: 'truncate',
+          fontSize: compact ? 10 : 13,
+        },
+      },
+      series: [
+        {
+          type: 'bar',
+          name: first.name,
+          barMaxWidth: 26,
+          label: {
+            show: true,
+            position: 'right',
+            color: text,
+            fontWeight: 600,
+            fontSize: compact ? 10 : 13,
+            formatter: ({ value }: { value: number }) =>
+              compact && value > 1e8
+                ? (value / 1e8).toFixed(2) + '亿'
+                : value.toLocaleString('zh-CN', { maximumFractionDigits: 4 }),
+          },
+          data: first.data.map((value, i) => ({
+            value,
+            itemStyle: {
+              borderRadius: [0, 5, 5, 0],
+              color: i
+                ? dark
+                  ? '#36d6b4'
+                  : '#08877b'
+                : dark
+                  ? '#7195bb'
+                  : '#7091ac',
+            },
+          })),
+        },
+      ],
+    };
+  }
   const legend = pie || (!candles && data.series.length > 1);
-  const zoom = (data.xAxis?.data?.length ?? 0) > 12;
+  const zoom = !print && (data.xAxis?.data?.length ?? 0) > (compact ? 12 : 18);
   const up = dark ? '#ff6b79' : '#dc3445';
   const down = dark ? '#30caa1' : '#00866a';
   const labels =
     !legend && !data.yAxis?.data && first.data.length <= (compact ? 5 : 9);
   const axis = (spec: ChartData['xAxis'], vertical: boolean) => ({
     type: spec?.data ? 'category' : 'value',
-    name: spec?.name,
+    name: spec?.name === '人民币元' ? '人民币（元）' : spec?.name,
     scale: spec?.scale,
     nameLocation: vertical ? 'end' : 'middle',
     nameGap: vertical ? 14 : 32,
@@ -61,6 +124,16 @@ function options(
     },
     data: spec?.data?.map(String),
     axisLabel: {
+      ...(!spec?.data && spec?.name === '人民币元'
+        ? {
+            formatter: (n: number) =>
+              n === 0
+                ? '0'
+                : (n / 1e8).toLocaleString('zh-CN', {
+                    maximumFractionDigits: 4,
+                  }) + '亿',
+          }
+        : {}),
       color: text,
       hideOverlap: true,
       overflow: 'truncate',
@@ -126,9 +199,8 @@ function options(
       };
 
   return {
-    animationDuration: matchMedia('(prefers-reduced-motion: reduce)').matches
-      ? 0
-      : 350,
+    animationDuration:
+      print || matchMedia('(prefers-reduced-motion: reduce)').matches ? 0 : 350,
     color: dark
       ? ['#53b8ff', '#36d6b4', '#f6b95c', '#aa9aff', '#ff8596', '#91ce68']
       : ['#097bcc', '#008e79', '#d47b06', '#8260dd', '#d94e72', '#659a32'],
@@ -143,7 +215,7 @@ function options(
       axisPointer: { type: first.type === 'bar' ? 'shadow' : 'line' },
     },
     legend: {
-      type: 'scroll',
+      type: print ? 'plain' : 'scroll',
       show: legend,
       bottom: zoom ? 32 : 0,
       icon: 'circle',
@@ -228,10 +300,26 @@ function options(
           return {
             ...common,
             yAxisIndex: s.yAxisIndex,
-            label: { show: labels, position: 'top', color: text },
             stack: s.stack,
+            label: {
+              show: labels,
+              position: 'top',
+              color: text,
+              formatter: ({ value }: { value: number }) =>
+                Number(value).toLocaleString('zh-CN', {
+                  maximumFractionDigits: 4,
+                }),
+            },
             barMaxWidth: 52,
-            itemStyle: { borderRadius: 3 },
+            itemStyle: {
+              borderRadius: 3,
+              ...(!legend && s.data.some((v) => v !== null && v < 0)
+                ? {
+                    color: ({ value }: { value: number }) =>
+                      value < 0 ? '#db7158' : '#159c90',
+                  }
+                : {}),
+            },
           };
         case 'line':
           return {

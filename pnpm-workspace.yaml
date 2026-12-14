@@ -1,6 +1,7 @@
 # Permit native binary setup and the protobuf version check. Skip banners and no-ops.
 allowBuilds:
   '@google/genai': false
+  better-sqlite3: false # v13 ships prebuilt native binaries.
   core-js: false
   es5-ext: false
   esbuild: true

@@ -12,7 +12,7 @@ import {
 import type { Chunk } from '@/lib/types';
 import { cn } from '@/lib/utils';
 import CodeBlock from '../CodeBlock';
-import { parseChart, type ChartData } from './parse';
+import { comparison, parseChart, type ChartData } from './parse';
 import type { mountChart } from './engine';
 
 export function ChartPending() {
@@ -159,6 +159,7 @@ function EChart({ code, sources }: { code: string; sources: Chunk[] }) {
     );
   }
 
+  const change = comparison(data);
   const title = data.title?.text || data.series[0].name || 'Chart';
   return (
     <figure className="not-prose my-5 min-w-0 overflow-hidden rounded-2xl border border-light-200 dark:border-dark-200 bg-white dark:bg-dark-secondary p-3 sm:p-4 text-slate-900 dark:text-slate-100">
@@ -209,6 +210,11 @@ function EChart({ code, sources }: { code: string; sources: Chunk[] }) {
           )}
         </div>
       </div>
+      {change && (
+        <p className="text-sm font-medium tabular-nums text-teal-700 dark:text-teal-300 mb-2">
+          {change}
+        </p>
+      )}
       {view === 'Chart' && (
         <div className="relative">
           <div
@@ -217,9 +223,11 @@ function EChart({ code, sources }: { code: string; sources: Chunk[] }) {
             aria-label={title}
             className={cn(
               'w-full',
-              data.series[0].type === 'candlestick'
-                ? 'h-[360px] sm:h-[400px]'
-                : 'h-64 sm:h-80',
+              change
+                ? 'h-32'
+                : data.series[0].type === 'candlestick'
+                  ? 'h-[360px] sm:h-[400px]'
+                  : 'h-64 sm:h-80',
               failed && 'hidden',
             )}
           />
@@ -241,6 +249,12 @@ function EChart({ code, sources }: { code: string; sources: Chunk[] }) {
       )}
       {view === 'Data' && <DataTable data={data} />}
       {view === 'JSON' && <CodeBlock language="json">{code}</CodeBlock>}
+      {parsed.scenario && (
+        <p className="mt-2 text-xs text-amber-700 dark:text-amber-300">
+          {data.calculation ||
+            '模型情景测算 · 预测值未经来源核验，不代表历史实绩'}
+        </p>
+      )}
       {data.sourceIndices && (
         <div className="mt-3 flex flex-wrap items-center gap-1.5 border-t border-light-200 dark:border-dark-200 pt-3 text-xs text-slate-500 dark:text-slate-400">
           Sources

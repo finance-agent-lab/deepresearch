@@ -13,12 +13,16 @@ const nextConfig = {
   },
   serverExternalPackages: [
     'pdf-parse',
+    'pdfjs-dist',
     'playwright',
     'officeparser',
     'file-type',
   ],
   outputFileTracingIncludes: {
     '/api/**': [
+      './node_modules/pdfjs-dist/legacy/build/pdf.worker.mjs',
+      './node_modules/pdfjs-dist/cmaps/**',
+      './node_modules/pdfjs-dist/standard_fonts/**',
       './node_modules/@napi-rs/canvas/**',
       './node_modules/@napi-rs/canvas-linux-x64-gnu/**',
       './node_modules/@napi-rs/canvas-linux-x64-musl/**',

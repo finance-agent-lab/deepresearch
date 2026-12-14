@@ -346,7 +346,7 @@ export const executeSearch = async (input: {
       
       It can also remove filler words to reduce the sentence to "Contains antioxidants; reduces inflammation." 
       
-      For tables/numerical data extraction, Assistant should extract the raw numerical data or the content of the table without trying to summarize it to avoid losing important details. For example, if a table lists specific battery life hours for different modes, Assistant should list every mode and its corresponding hour count rather than giving a general average.
+      Keep the corresponding PDF page number with each extracted fact when page markers are available. For tables/numerical data extraction, Assistant should extract the raw numerical data or the content of the table without trying to summarize it to avoid losing important details. For example, if a table lists specific battery life hours for different modes, Assistant should list every mode and its corresponding hour count rather than giving a general average.
       
       Make sure the extracted facts are in bullet points format to make it easier to read and understand.
 

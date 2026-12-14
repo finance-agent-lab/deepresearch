@@ -1,3 +1,4 @@
+import { readPdfSource } from './pdfSource';
 import { JSDOM } from 'jsdom';
 import { Readability } from '@mozilla/readability';
 import { Mutex } from 'async-mutex';
@@ -49,11 +50,16 @@ class Scraper {
   static async scrape(
     url: string,
   ): Promise<{ content: string; title: string }> {
+    const target = new URL(url);
+    if (!['http:', 'https:'].includes(target.protocol))
+      throw new Error('Unsupported URL');
+    if (/\.pdf$/i.test(target.pathname)) return readPdfSource(url);
     await this.initBrowser();
 
     if (!this.browser) throw new Error('Browser not initialized');
 
     const context = await this.browser.newContext({
+      acceptDownloads: false,
       userAgent:
         'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36',
     });
@@ -95,12 +101,10 @@ class Scraper {
         title,
       };
     } catch (err) {
-      console.log(`Error scraping ${url}:`, err);
-
-      return {
-        title: 'Failed to scrape',
-        content: `# ${url}\n\nError scraping content.`,
-      };
+      // Download endpoints can have opaque paths or redirect to a PDF.
+      if (err instanceof Error && err.message.includes('Download is starting'))
+        return readPdfSource(url);
+      throw err;
     } finally {
       this.userCount--;
 
