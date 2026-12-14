@@ -1,0 +1,25 @@
+{
+  "name": "@vane/pdf",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "license": "MIT",
+  "description": "Server-side, page-aware PDF extraction for research and uploads",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test:offline": "node --experimental-strip-types --test tests/*.test.mjs"
+  },
+  "dependencies": {
+    "pdfjs-dist": "5.6.205"
+  },
+  "optionalDependencies": {
+    "@napi-rs/canvas": "^0.1.87"
+  },
+  "devDependencies": {
+    "@types/node": "^24.8.1",
+    "jspdf": "^4.2.1"
+  }
+}

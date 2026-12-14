@@ -1,0 +1,90 @@
+import { applyPatch } from 'rfc6902';
+import type { Message } from '@/components/ChatWindow';
+import type { Block } from '@/lib/types';
+
+export function answerText(blocks: Block[]) {
+  return blocks
+    .flatMap((b) => (b.type === 'text' ? [b.data] : []))
+    .join('\n\n');
+}
+
+export function completedHistory(messages: Message[]) {
+  const history: [string, string][] = [];
+  for (const message of messages) {
+    if (message.status !== 'completed') continue;
+    const text = answerText(message.responseBlocks);
+    if (text.trim())
+      history.push(['human', message.query], ['assistant', text]);
+  }
+  return history;
+}
+
+// /api/chat and /api/reconnect both carry UTF-8, newline-delimited JSON.
+// Keep the snapshot local so messageEnd cannot outrun React state updates.
+export async function readChatStream(
+  response: Response,
+  initial: Block[],
+  onBlocks: (blocks: Block[]) => void,
+  onResearchComplete: () => void,
+) {
+  if (
+    !response.ok &&
+    response.headers.get('content-type')?.includes('application/json')
+  ) {
+    const result = await response.json().catch(() => null);
+    if (typeof result?.message === 'string' && result.message.trim())
+      throw new Error(result.message.slice(0, 500));
+  }
+  if (!response.ok || !response.body)
+    throw new Error(
+      response.status === 404
+        ? '会话已过期，请刷新查看已保存的回答。'
+        : '无法接收回答，请检查服务和模型配置。',
+    );
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let blocks = initial;
+  let pending = '';
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      pending += decoder.decode(value, { stream: !done });
+      const lines = pending.split('\n');
+      pending = done ? '' : lines.pop()!;
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        const event = JSON.parse(line);
+        if (event.type === 'error')
+          throw new Error(event.data || '生成失败，请重试。');
+        if (event.type === 'messageEnd') {
+          if (!answerText(blocks).trim())
+            throw new Error('未收到回答正文，请重试。');
+          return blocks;
+        }
+        if (event.type === 'researchComplete') {
+          onResearchComplete();
+          continue;
+        }
+        if (event.type === 'block') {
+          const index = blocks.findIndex((b) => b.id === event.block.id);
+          blocks = blocks.slice();
+          blocks[index === -1 ? blocks.length : index] = event.block;
+        } else if (event.type === 'updateBlock') {
+          const index = blocks.findIndex((b) => b.id === event.blockId);
+          if (index === -1) throw new Error('回答片段缺失，请刷新后重试。');
+          const next = structuredClone(blocks[index]);
+          if (applyPatch(next, event.patch).some(Boolean))
+            throw new Error('回答片段损坏，请刷新后重试。');
+          blocks = blocks.slice();
+          blocks[index] = next;
+        } else continue;
+        onBlocks(blocks);
+      }
+      if (done) throw new Error('回答传输中断，请刷新后尝试恢复。');
+    }
+  } finally {
+    // Cleanup of an interrupted HTTP transport must not hold the input open.
+    void reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
+}

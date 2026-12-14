@@ -61,19 +61,20 @@ Once updated, go to http://localhost:3000 and verify the latest changes. Your se
 2. Install any new dependencies:
 
    ```bash
-   npm i
+   pnpm install --frozen-lockfile
+   pnpm setup:browser
    ```
 
 3. Rebuild the application:
 
    ```bash
-   npm run build
+   pnpm build
    ```
 
 4. Restart the application:
 
    ```bash
-   npm run start
+   pnpm start
    ```
 
 5. Go to http://localhost:3000 and verify the latest changes. Your settings are preserved automatically.

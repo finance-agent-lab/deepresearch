@@ -40,3 +40,6 @@ db.sqlite
 /searxng
 
 certificates
+# App-local runtime output if Next is started outside the workspace launcher
+/apps/web/data/
+*.tsbuildinfo

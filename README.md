@@ -19,9 +19,9 @@ Want to know more about its architecture and how it works? You can read it [here
 
 ## ✨ Features
 
-🤖 **Support for all major AI providers** - Connect to OpenAI-compatible APIs, Anthropic Claude, Google Gemini, Groq, and more. Mix and match models based on your needs.
+🤖 **Official OpenAI models** handle planning, evidence review, generation and opt-in image reading. Local SQLite FTS5 indexes support retrieval without embedding requests.
 
-⚡ **Smart search modes** - Choose Speed Mode when you need quick answers, Balanced Mode for everyday searches, or Quality Mode for deep research.
+⚡ **Search modes** include Speed, Balanced, Quality and an explicit Deep Research mode that plans sections, revisits gaps and checks the completed report.
 
 🧭 **Pick your sources** - Search the web, discussions, or academic papers. More sources and integrations are in progress.
 
@@ -62,13 +62,27 @@ We'd like to thank the following partners for their generous support:
   </tr>
 </table>
 
+## 工作区结构
+
+项目使用 pnpm workspaces，共用根目录的依赖锁文件。日常命令在仓库根目录运行。
+
+| 目录 | 职责 |
+| --- | --- |
+| [apps/web](apps/web) | Next.js、API、检索与写作、上传和导出，使用 `@vane/pdf` 处理下载与上传的 PDF |
+| [packages/pdf](packages/pdf) | 独立的 Node.js 解析包，包含原生文本、财务表格列对齐、跨页表头、图表检测、视觉回调与本地 OCR |
+| [scripts](scripts) | 本地搜索安装、开发启动与真实报告记录工具 |
+| `data/` | 原有配置、SQLite、上传索引与测试记录，默认仍在根目录，已排除版本控制 |
+
+`pnpm --filter @vane/pdf test:offline` 单独检查解析包。`pnpm --filter @vane/web typecheck` 检查应用。新增工作区放在 `apps/*` 或 `packages/*`，内部依赖使用 `workspace:*`。
+
 ## 使用 pnpm 本地开发
 
-本项目使用 Node.js 24 和 pnpm 11 开发。macOS 和 Linux 可通过 Git、uv 安装独立的 SearXNG 实例。
+本项目使用 Node.js 24 和 pnpm 11 开发。macOS 和 Linux 可通过 Git 和 uv 安装独立的 SearXNG 实例。没有 uv 时，可使用支持 venv 的 Python 3.12 或 3.13。
 
 ```sh
 pnpm i
 pnpm setup:search
+pnpm setup:browser
 pnpm dev
 ```
 
@@ -76,14 +90,87 @@ pnpm dev
 
 首次打开页面可点「搜索」测试真实网页检索和来源分布图。该测试不调用模型。金融图表库使用示例数据。
 
-线上分析可选用以下任一配置方式。
+### OpenAI 配置与检索
 
-- 在首页选择 [DeepSeek](https://api-docs.deepseek.com/quick_start/pricing/)、[通义千问](https://help.aliyun.com/zh/model-studio/base-url) 或自定义 OpenAI 兼容接口。检查地址和模型 ID，输入对应的 API Key 并点击「验证并进入」。验证会发送一条简短模型请求，成功后凭据以明文保存在本机的 `data/config.json`，请保管好此文件。
-- 复制 `.env.example` 为 `.env.local`，填写 `OPENAI_BASE_URL`、`OPENAI_CHAT_MODEL`、`OPENAI_API_KEY`，重启开发服务。通过此方式配置的密钥只从服务端环境读取，不会复制到配置文件。Base URL 不含 `/chat/completions`。
+- 根目录的 [`.env`](.env) 随 Git 提交，保存官方接口、模型和等待上限。请把 `OPENAI_API_KEY` 写进本机的 `.env.local`，或通过运行环境注入，重启后生效。进程环境优先于 `.env.local`，后者优先于 `.env`。可选覆盖项见[示例配置](.env.example)。聊天默认使用 `gpt-6.2-sol`。模型须对当前账号开放，并支持工具调用、流式输出和严格 JSON。可在首页验证聊天连接，界面保存的密钥会写入本机 `data/config.json`，请限制访问。
+- 仅连接 `https://api.openai.com/v1`。清单中过去的第三方服务不会被激活，失效的选择须重新确认。移除所有向量模型配置。建库在本地完成，纯文本上传不调用模型。提问、所选候选片段及相关历史会发送给 OpenAI。公开搜索使用独立的 SearXNG，用户在问题中写入的敏感信息无法保证被自动剔除。
+- 附件采用 [SAG2 的多跳检索思路](https://arxiv.org/abs/2610.22588)。SQLite FTS5 和 BM25 召回候选，所选 OpenAI 模型区分支持、冲突、中间线索及无关片段。仅允许用在已核对引文里出现的词查下一轮。返回原文和文件位置，保留待核标记。未连接 JEV，未复现论文基准。网页按 BM25、引擎顺位和来源多样性排序，必须实际读到正文才能引用。
+- 查询失败、证据不足、模型拒答或断流均不会触发换模。结构或引文出错时允许同一模型进行一次针对性纠正。检索可继续查找其他原文。校验仍不通过时终止并保留错误，失败稿无法导出。
 
-选择支持流式输出、工具调用和 JSON 输出的模型。如果同一个服务支持向量接口，可填 `OPENAI_EMBEDDING_MODEL`。第三方服务未配置向量模型时使用关键词和搜索引擎排名，免下载。线上模型会收到问题及检索到的相关内容。请勿将开发服务暴露在公网。
+### 调研与报告
 
-运行 `pnpm test:charts` 检查图表解析和数据校验。开发服务启动后，运行 `pnpm test:search` 检查实际联网检索。`pnpm test:search --with-model` 还会使用首个可用聊天模型发起联网分析请求，可能产生服务商费用。
+可以直接输入「写一份中国储能行业深度研报，限定到某年年末，按产品口径比较两家上市公司的分部收入、毛利与回款，给出市场规模情景测算和反证」。如只使用附件，可关闭网页来源并写明「仅基于上传文件」。检索范围不会改变模型服务的部署位置，使用线上模型时相关摘录仍会发给该模型。
+
+首页和追问框可选择「深度研究」，也可在 `/api/chat`、`/api/search` 传入 `deepResearch: true`。它按 Quality 预算强制走研报流程，普通模式仍会识别明确的研报请求。每条消息保存研究模式。仅附件请求不触发公开搜索，混合任务中原文只在关闭外部检索后进入最终覆盖审计。
+
+| 模式 | 一般 Agent 最多轮数 | 每批研报原文目标数 | 研报缺口补查上限 | 附件单次多跳上限 |
+| --- | ---: | ---: | ---: | ---: |
+| Speed | 2 | 3 | 1 | 2 |
+| Balanced | 4 | 5 | 1 | 3 |
+| Quality | 6 | 6 | 3 | 4 |
+
+每批至多 3 条查询。章节覆盖检查核对原文位置和逐字引文，仍有材料缺口时应说明限制。没有可用原文时停止。检查覆盖部分数值、单位、时间、引文和结构，仍应人工复核因果关系和事实含义。深度模式、续写与纠正会增加调用量。
+
+情景测算要求原文或附件中可定位到同一年份、金额和单位。数量与单价的增速按乘法合成，也可直接假设金额增速。程序计算逐年结果、复合增速和逐一变动 1 个百分点的敏感性。引用匹配只说明文本中出现相应数值，不能证明统计口径、归因或假设正确。PDF 附实际引用的来源清单。
+
+### 慢网页、模型和长报告
+
+[环境变量示例](.env.example) 列出所有等待上限，单位为毫秒。留空用默认值，设置后重启服务。无效配置会报错。
+
+| 操作 | 默认等待 | 环境变量 |
+| --- | --- | --- |
+| 单页下载 | 90 秒 | `VANE_PAGE_TIMEOUT_MS` |
+| 动态页面渲染 | 45 秒 | `VANE_RENDER_TIMEOUT_MS` |
+| 单次 SearXNG 查询 | 60 秒 | `VANE_SEARCH_TIMEOUT_MS` |
+| 单次 OpenAI 对话或工具调用 | 10 分钟 | `VANE_MODEL_TIMEOUT_MS` |
+| 单张图像识别 | 3 分钟 | `VANE_VISION_TIMEOUT_MS` |
+| 单份网页 PDF 解析 | 10 分钟 | `VANE_WEB_PDF_TIMEOUT_MS` |
+| 单份上传 PDF 解析 | 20 分钟 | `VANE_UPLOAD_PDF_TIMEOUT_MS` |
+| 验收脚本及报告脚本中的整次请求 | 2 小时 | `VANE_REPORT_TIMEOUT_MS` |
+
+本机 SearXNG 的单引擎默认等待 12 秒，服务端允许的最大值为 30 秒。外部实例和托管网关也可能有独立时限。网页下载超时会记录并排除该页，搜索服务整体失败或模型调用失败时终止。PDF 未读完的部分标记为不完整。普通交互不会在两小时后强制截断报告，生成期间的重连记录按活动刷新。延长等待不会自动增加重试。
+
+写作前，模型选择来源与片段的编号，服务端从原文取回文字和物理页码。模型不能改写这些引文。逐章要求引注时另做章节核验。对于给定明确总字数区间或上限的纯文字报告，会按剩余篇幅分配各部分并检查总长度，含标题、标点和引注、忽略空白。含计算预测的报告单独插入测算表，不强制这一字数检查。
+
+### 图片与图表识别
+
+在项目根目录的 `.env.local` 设置服务端 `OPENAI_API_KEY` 和 `OPENAI_CHAT_MODEL`，`OPENAI_BASE_URL` 留空或填 `https://api.openai.com/v1`。视觉识别默认沿用该聊天模型，也可以用 `OPENAI_VISION_MODEL` 指定支持图像输入及结构化输出的模型。仅浏览器内配置的服务商不会被自动用于传图。重启应用生效。
+
+- 上传时每批勾选「本批启用 OpenAI 视觉识别」。PNG、JPEG、静态 WebP 会先校验格式、纠正方向、移除元数据并缩至最长边 2048 像素。PDF 优先读原文和表格，再处理扫描、损坏、混合图文和矢量图表候选页。识别会发送**整页**，包括图表之外的文字。未勾选时不发送图像。应用不启用本地 OCR 模型。
+- 每批最多 8 个文件、合计 64 MiB、每张图片 12 MiB 且不超过 2400 万像素。每批最多发起 12 次视觉请求。纯视觉资料无法识别时返回错误，PDF 的可读正文仍保留。结果写入本地附件索引，查询时会将候选摘录发送给所选 OpenAI 模型。
+- 公开网页识别默认关闭。服务端设置 `VANE_WEB_VISION=1` 后，每次调研最多 4 次视觉请求，支持公开图片链接、PDF 和正文中有明确图表说明的同源配图（每页至多 2 张）。图像及页数筛选可能漏掉小图、动态画布、跨域配图或低分辨率标签。开启前请确认材料允许外发，并限制实例访问权限，视觉请求会计费。
+- 同一批或同一次调研内，内容相同的 PNG 只调用一次。视觉转录保留物理页码、图例、单位、原始数字和无法确认的部分，单独标记待核。阅读时核对原件。未确认的数值不能作为自动计算基数或实绩图表的核验依据。更换识别方式后需重新上传才能更新转录内容。
+
+视觉端到端复验使用合成图、扫描表和混合 PDF。在隔离的本机测试实例开启运行记录，客户端设置同一 `OPENAI_CHAT_MODEL` 和可选的 `VANE_TEST_URL`、`VANE_TEST_OUTPUT`（结果目录），执行 `pnpm test:vision --live`。命令会上传合成样本、调用真实视觉与报告模型、检查引用和 PDF 导出，产生费用。离线检查使用 `pnpm test:offline`。
+
+### PDF 与部署
+
+工作区在根目录读取 `.env.local`。可设置绝对路径 `DATA_DIR` 指定 `data/` 的父目录。旧版附件首次检索时会在原 JSON 旁创建独立 SQLite 索引，只取原文、页码和识别方式，不修改历史文件。缺失或损坏的原文需要重新上传。应用不使用 PDF 子包的可选本地 OCR。
+
+`pnpm build` 输出 `apps/web/.next/standalone`。部署时复制整个目录并执行 `node apps/web/server.js`，设置 `DATA_DIR`、`HOSTNAME`、`PORT` 及模型环境变量。目标主机需有与构建版本匹配的 Playwright Chromium。仓库内可直接执行 `pnpm start`。不要把本机密钥或数据目录复制进镜像。
+
+### 验证
+
+`pnpm verify` 依次执行类型检查、Lint、离线回归、生产构建和隔离服务验收。先完成 Chromium 安装。生产测试以专用子进程拦截 OpenAI 网络请求，不需要密钥。推送、PR 与手动触发的 [GitHub Actions](.github/workflows/research.yml) 使用同一命令。
+
+`pnpm verify:live` 是**付费**验收。先构建生产包并启动 SearXNG，配置官方账号和可选的 `SEARXNG_API_URL`。脚本在独立目录启动临时应用，核对官方账号模型清单，验证真实搜索、跨文件多跳取证、联网回答、三章深度研究、混合 PDF、图片追问及导出。如果 Node 无法直连 OpenAI 而浏览器已使用系统代理，可以在启动进程前配置可信的 `HTTPS_PROXY`、`NODE_USE_ENV_PROXY=1` 和 `NO_PROXY=127.0.0.1,localhost,::1`，保持官方 API 地址不变。用电量检查依据[国家能源局发布的 2024 年度统计](https://www.nea.gov.cn/20250120/4f7f249bac714e7693adecac996d742f/c.html)。结果写到 `data/evaluations/acceptance-*/acceptance.json`。检查失败返回非零退出码，记录与输入只保存在本机，CI 不运行付费验证。
+
+`pnpm test:search` 单测已启动实例的联网检索。`pnpm test:search --with-model` 和 `pnpm test:report --live` 会调用真实环境模型，客户端和服务端须指定相同的 `OPENAI_CHAT_MODEL`。
+
+### 保存调研运行记录
+
+在本机服务端设定 `VANE_TRACE=1` 并重启后，上传、聊天和搜索请求会将运行编号放在响应头 `X-Vane-Trace-Id`。上传记录仅含运行信息、文件编号、识别状态和用量，不记录图片字节或文件名。记录默认关闭。启用后会保存该实例的所有有效聊天和搜索请求，建议使用独立的 `DATA_DIR`。在同一项目目录执行以下命令，客户端须与服务端使用相同的 `DATA_DIR` 和 `OPENAI_CHAT_MODEL`。
+
+```sh
+pnpm trace:report ./prompt.md
+pnpm trace:review ./data/traces/运行编号
+```
+
+第一条会使用指定的环境模型发起真实 Quality 研报请求并导出 PDF。请只传入问题正文，切勿把含密钥的笔记直接传入。第二条仅复查已有文件，使用时将路径替换为首条命令打印的真实目录。复查脚本针对 2026–2030 年 AI 与电力研报的目录和情景设计，不作为通用评分。
+
+`data/traces/<运行编号>/` 中的 `run.json` 记录状态、耗时、模型调用次数及服务商实际返回的用量。`events.jsonl` 按时间记录查询、候选排名、页面解析文本、证据、模型请求与可见回复、分章草稿、数字核对、重写和异常。`request.json` 和 `prompt.md` 保存输入，`sources.json`、`blocks.json` 与 `answer.md` 保存过程区块、最终资料与正文。命令行成功生成后另有 `client.json`、`report.pdf` 和 `review.md`、`review.json`。缺失的用量不做估算。若进程异常终止，状态可能保持 running，可从最后一条事件开始排查。
+
+记录会过滤常见凭据、请求头和向量，仍含提问、对话、网页及附件内容。请在调试后关闭开关，按需删除对应的本地目录。不要公开上传原始运行记录。
 
 ## Installation
 
@@ -153,19 +240,20 @@ If you prefer to build from source or need more control:
 3. Install dependencies:
 
    ```bash
-   npm i
+   pnpm install --frozen-lockfile
+   pnpm setup:browser
    ```
 
 4. Build the application:
 
    ```bash
-   npm run build
+   pnpm build
    ```
 
 5. Start the application:
 
    ```bash
-   npm run start
+   pnpm start
    ```
 
 6. Open your browser and navigate to http://localhost:3000 to complete the setup and configure your settings (API keys, models, SearxNG URL, etc.) in the setup screen.
@@ -176,32 +264,7 @@ See the [installation documentation](https://github.com/ItzCrazyKns/Vane/tree/ma
 
 ### Troubleshooting
 
-#### Local OpenAI-API-Compliant Servers
-
-If Vane tells you that you haven't configured any chat model providers, ensure that:
-
-1. Your server is running on `0.0.0.0` (not `127.0.0.1`) and on the same port you put in the API URL.
-2. You have specified the correct model name loaded by your local LLM server.
-3. You have specified the correct API key, or if one is not defined, you have put _something_ in the API key field and not left it empty.
-
-#### Lemonade Connection Errors
-
-If you're encountering a Lemonade connection error, it is likely due to the backend being unable to connect to Lemonade's API. To fix this issue you can:
-
-1. **Check your Lemonade API URL:** Ensure that the API URL is correctly set in the settings menu.
-2. **Update API URL Based on OS:**
-
-   - **Windows:** Use `http://host.docker.internal:8000`
-   - **Mac:** Use `http://host.docker.internal:8000`
-   - **Linux:** Use `http://<private_ip_of_host>:8000`
-
-   Adjust the port number if you're using a different one.
-
-3. **Ensure Lemonade Server is Running:**
-
-   - Make sure your Lemonade server is running and accessible on the configured port (default is 8000).
-   - Verify that Lemonade is configured to accept connections from all interfaces (`0.0.0.0`), not just localhost (`127.0.0.1`).
-   - Ensure that the port (default is 8000) is not blocked by your firewall.
+Verify that the configured OpenAI account has access to the exact model ID. When an old connection is unavailable, select an official OpenAI connection in Settings. For web research, check that the SearXNG endpoint returns JSON and that original pages are readable.
 
 ## Using as a Search Engine
 

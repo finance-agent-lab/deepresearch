@@ -1,38 +1,34 @@
-FROM node:24.5.0-slim AS builder
-
-RUN apt-get update && apt-get install -y python3 python3-pip sqlite3 && rm -rf /var/lib/apt/lists/*
-
+# syntax=docker/dockerfile:1
+FROM node:24-trixie-slim AS dependencies
 WORKDIR /home/vane
+RUN npm install --global pnpm@11.14.0
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
+COPY apps/web/package.json ./apps/web/
+COPY packages/pdf/package.json ./packages/pdf/
+RUN pnpm install --frozen-lockfile
 
-COPY package.json yarn.lock ./
-RUN yarn install --frozen-lockfile --network-timeout 600000
+FROM dependencies AS builder
+ENV NEXT_TELEMETRY_DISABLED=1
+COPY tsconfig.base.json ./
+COPY apps/web ./apps/web
+COPY packages/pdf ./packages/pdf
+RUN pnpm build && test -f apps/web/.next/standalone/apps/web/server.js
 
-COPY tsconfig.json next.config.mjs next-env.d.ts postcss.config.js drizzle.config.ts tailwind.config.ts ./
-COPY src ./src
-COPY public ./public
-COPY drizzle ./drizzle
-
-RUN mkdir -p /home/vane/data
-RUN yarn build
-
-FROM node:24.5.0-slim
-
-RUN apt-get update && apt-get install -y python3 python3-pip sqlite3 && rm -rf /var/lib/apt/lists/*
-
+FROM node:24-trixie-slim AS runtime
 WORKDIR /home/vane
+ENV NODE_ENV=production NEXT_TELEMETRY_DISABLED=1 \
+    DATA_DIR=/home/vane HOSTNAME=0.0.0.0 PORT=3000 \
+    PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
+# Install Chromium with the lockfile's CLI without shipping the build dependencies.
+RUN --mount=type=bind,from=dependencies,source=/home/vane,target=/workspace \
+    apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates fonts-noto-cjk tini \
+    && node /workspace/apps/web/node_modules/playwright/cli.js install --with-deps --only-shell chromium \
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /home/vane/data /home/vane/uploads
 
-COPY --from=builder /home/vane/public ./public
-COPY --from=builder /home/vane/.next/static ./public/_next/static
-
-COPY --from=builder /home/vane/.next/standalone ./
-COPY --from=builder /home/vane/data ./data
-COPY drizzle ./drizzle
-
-RUN mkdir /home/vane/uploads
-
-RUN yarn add playwright
-RUN yarn playwright install --with-deps --only-shell chromium
+COPY --from=builder /home/vane/apps/web/.next/standalone/ ./
 
 EXPOSE 3000
-
-CMD ["node", "server.js"]
+ENTRYPOINT ["tini", "-g", "--"]
+CMD ["node", "apps/web/server.js"]

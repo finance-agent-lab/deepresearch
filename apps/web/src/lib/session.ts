@@ -1,0 +1,132 @@
+import { timeouts } from './config/timeouts.ts';
+import { applyPatch } from 'rfc6902';
+import type { Block } from './types';
+
+type Listener = (event: string, data: any) => void;
+
+// Route handlers may be bundled separately. Share the per-process registry
+// between chat and reconnect in production as well as development.
+const registry = globalThis as typeof globalThis & {
+  _sessionManagerSessions?: Map<string, SessionManager>;
+};
+const sessions = (registry._sessionManagerSessions ??= new Map<
+  string,
+  SessionManager
+>());
+
+class SessionManager {
+  readonly id: string;
+  private blocks = new Map<string, Block>();
+  private listeners = new Set<Listener>();
+  private researchBoundary?: number;
+  private terminal?: { event: string; data: any };
+  private expiry: NodeJS.Timeout;
+
+  constructor(id?: string) {
+    this.id = id ?? crypto.randomUUID();
+    this.expiry = this.expireAfter(Math.max(30 * 60 * 1000, timeouts().report));
+  }
+
+  private expireAfter(ms: number) {
+    return setTimeout(() => sessions.delete(this.id), ms).unref();
+  }
+
+  static getSession(id: string) {
+    return sessions.get(id);
+  }
+
+  static getAllSessions() {
+    return Array.from(sessions.values());
+  }
+
+  static createSession() {
+    const session = new SessionManager();
+    sessions.set(session.id, session);
+    return session;
+  }
+
+  removeAllListeners() {
+    this.listeners.clear();
+  }
+
+  emit(event: string, data: any) {
+    if (this.terminal) return;
+    this.expiry.refresh();
+    if (event === 'data' && data.type === 'researchComplete')
+      this.researchBoundary = this.blocks.size;
+    if (event === 'end' || event === 'error') this.terminal = { event, data };
+    // A terminal listener may clear all listeners. Finish this broadcast first.
+    for (const listener of [...this.listeners]) listener(event, data);
+    if (this.terminal) {
+      this.removeAllListeners();
+      clearTimeout(this.expiry);
+      this.expiry = this.expireAfter(30 * 60 * 1000);
+    }
+  }
+
+  emitBlock(block: Block) {
+    if (this.terminal) return;
+    this.blocks.set(block.id, block);
+    this.emit('data', { type: 'block', block });
+  }
+
+  getBlock(blockId: string) {
+    return this.blocks.get(blockId);
+  }
+
+  updateBlock(blockId: string, patch: any[]) {
+    const block = this.blocks.get(blockId);
+    if (!block || this.terminal) return;
+    applyPatch(block, patch);
+    this.emit('data', { type: 'updateBlock', blockId, patch });
+  }
+
+  getAllBlocks() {
+    return Array.from(this.blocks.values());
+  }
+
+  async streamText(stream: AsyncIterable<{ contentChunk: string }>) {
+    const id = crypto.randomUUID();
+    let text = '';
+    let sent = 0;
+    let last = 0;
+    const flush = () => {
+      if (sent === text.length || (!sent && !text.trim())) return;
+      if (!sent) this.emitBlock({ id, type: 'text', data: text });
+      else
+        this.updateBlock(id, [{ op: 'replace', path: '/data', value: text }]);
+      last = Date.now();
+      sent = text.length;
+    };
+    try {
+      for await (const { contentChunk } of stream) {
+        if (!contentChunk) continue;
+        text += contentChunk;
+        // Keep the existing replace protocol but coalesce rapid token bursts.
+        if (!sent || Date.now() - last >= 120 || text.length - sent >= 4096)
+          flush();
+      }
+    } finally {
+      // Include the tail even when the provider fails mid-answer.
+      flush();
+    }
+    if (!sent) throw new Error('Empty model response');
+  }
+
+  subscribe(listener: Listener): () => void {
+    // Replay one current snapshot per block, never all historical full-text
+    // replacements. Preserve the research marker's position before the answer.
+    const blocks = this.getAllBlocks();
+    for (let i = 0; i <= blocks.length; i++) {
+      if (this.researchBoundary === i)
+        listener('data', { type: 'researchComplete' });
+      if (i < blocks.length)
+        listener('data', { type: 'block', block: blocks[i] });
+    }
+    if (this.terminal) listener(this.terminal.event, this.terminal.data);
+    else this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+}
+
+export default SessionManager;

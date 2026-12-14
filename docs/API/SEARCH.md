@@ -28,7 +28,7 @@ compares plotted values against those results when provided. This check does
 not establish that the model chose the correct units, dates or interpretation.
 Charts based entirely on user-provided data can omit this field.
 
-See the [chart catalog](../../src/lib/charts/catalog.ts) for supported combinations,
+See the [chart catalog](../../apps/web/src/lib/charts/catalog.ts) for supported combinations,
 selection rules and sample options. The chat renderer accepts `echart` and
 `echarts` and builds the final configuration from a bounded set of data fields.
 Do not evaluate generated code or pass unrestricted options to a renderer.
@@ -43,7 +43,7 @@ Before making search requests, you'll need to get the available providers and th
 
 **Full URL**: `http://localhost:3000/api/providers`
 
-Returns a list of all active providers with their available chat and embedding models.
+Returns a list of active OpenAI connections with their available chat models.
 
 **Response Example:**
 
@@ -51,22 +51,12 @@ Returns a list of all active providers with their available chat and embedding m
 {
   "providers": [
     {
-      "id": "550e8400-e29b-41d4-a716-446655440000",
-      "name": "OpenAI",
+      "id": "env-openai",
+      "name": "OpenAI (.env)",
       "chatModels": [
         {
-          "name": "GPT 4 Omni Mini",
-          "key": "gpt-4o-mini"
-        },
-        {
-          "name": "GPT 4 Omni",
-          "key": "gpt-4o"
-        }
-      ],
-      "embeddingModels": [
-        {
-          "name": "Text Embedding 3 Large",
-          "key": "text-embedding-3-large"
+          "name": "gpt-6.2-sol",
+          "key": "gpt-6.2-sol"
         }
       ]
     }
@@ -86,20 +76,17 @@ Use the `id` field as the `providerId` and the `key` field from the models array
 
 ### Request
 
-The API accepts a JSON object in the request body, where you define the enabled search `sources`, chat models, embedding models, and your query.
+The API accepts a JSON object in the request body, where you define the enabled search `sources`, a configured chat model, and your query.
 
 #### Request Body Structure
 
 ```json
 {
   "chatModel": {
-    "providerId": "550e8400-e29b-41d4-a716-446655440000",
-    "key": "gpt-4o-mini"
+    "providerId": "env-openai",
+    "key": "gpt-6.2-sol"
   },
-  "embeddingModel": {
-    "providerId": "550e8400-e29b-41d4-a716-446655440000",
-    "key": "text-embedding-3-large"
-  },
+  "deepResearch": false,
   "optimizationMode": "speed",
   "sources": ["web"],
   "query": "What is Vane",
@@ -112,19 +99,12 @@ The API accepts a JSON object in the request body, where you define the enabled 
 }
 ```
 
-**Note**: The `providerId` must be a valid UUID obtained from the `/api/providers` endpoint. The example above uses a sample UUID for demonstration.
+Use the exact `providerId` and chat model key returned by `/api/providers`. Environment-based connections use `env-openai`. The server accepts only official OpenAI connections. Remove the legacy `embeddingModel` field before sending a request. Supplying it returns HTTP 400.
 
 ### Request Parameters
 
-- **`chatModel`** (object, required): Defines the chat model to be used for the query. To get available providers and models, send a GET request to `http://localhost:3000/api/providers`.
-
-  - `providerId` (string): The UUID of the provider. You can get this from the `/api/providers` endpoint response.
-  - `key` (string): The model key/identifier (e.g., `gpt-4o-mini`, `llama3.1:latest`). Use the `key` value from the provider's `chatModels` array, not the display name.
-
-- **`embeddingModel`** (object, required): Defines the embedding model for similarity-based searching. To get available providers and models, send a GET request to `http://localhost:3000/api/providers`.
-
-  - `providerId` (string): The UUID of the embedding provider. You can get this from the `/api/providers` endpoint response.
-  - `key` (string): The embedding model key (e.g., `text-embedding-3-large`, `nomic-embed-text`). Use the `key` value from the provider's `embeddingModels` array, not the display name.
+- **`chatModel`** requires the configured `providerId` and model `key`.
+- **`deepResearch`** defaults to false. Set it to true for a multi-step report with Quality budgets, an explicit outline, evidence checks and review. The report flow also activates automatically for report requests. Provide at least one enabled source. Attachment-only questions use `/api/chat` and selected file IDs.
 
 - **`sources`** (array, required): Which search sources to enable. Available values:
 
@@ -182,7 +162,7 @@ The response from the API includes both the final message and the sources used t
 
 #### Streaming Response (stream: true)
 
-When streaming is enabled, the API returns a stream of newline-delimited JSON objects using Server-Sent Events (SSE). Each line contains a complete, valid JSON object. The response has `Content-Type: text/event-stream`.
+The streaming response is newline-delimited JSON with content type `application/x-ndjson`. Only a terminal `done` means success. A terminal `error` carries a safe failure message in `data`. Discard partial text on error or unexpected EOF.
 
 Example of streamed response objects:
 
@@ -206,7 +186,7 @@ Clients should process each line as a separate JSON object. The different messag
 
 - **`message`** (string): The search result, generated based on the query and enabled `sources`.
 - **`sources`** (array): A list of sources that were used to generate the search result. Each source includes:
-  - `content`: A snippet of the relevant content from the source.
+  - `content`: An excerpt read from the underlying source. Search snippets are for discovery only.
   - `metadata`: Metadata about the source, including:
     - `title`: The title of the webpage.
     - `url`: The URL of the webpage.
@@ -216,4 +196,4 @@ Clients should process each line as a separate JSON object. The different messag
 If an error occurs during the search process, the API will return an appropriate error message with an HTTP status code.
 
 - **400**: If the request is malformed or missing required fields (e.g., no `sources` or `query`).
-- **500**: If an internal server error occurs during the search.
+- **502** when an upstream request fails, evidence is unavailable or verification fails before streaming begins.

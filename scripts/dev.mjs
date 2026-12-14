@@ -13,7 +13,10 @@ import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { parseEnv } from 'node:util';
 
-const require = createRequire(import.meta.url);
+const root = resolve(import.meta.dirname, '..');
+const web = join(root, 'apps/web');
+process.chdir(root);
+const require = createRequire(join(web, 'package.json'));
 const home = resolve(
   process.env.VANE_SEARCH_HOME || join(homedir(), '.local/share/vane'),
 );
@@ -90,7 +93,10 @@ async function ensureSearch() {
     mkdirSync(etc, { recursive: true, mode: 0o700 });
     const settings = join(etc, 'settings.yml');
     copyFileSync('scripts/searxng.local.yml', settings);
-    copyFileSync('searxng/limiter.toml', join(etc, 'limiter.toml'));
+    copyFileSync(
+      join(home, 'searxng/searx/limiter.toml'),
+      join(etc, 'limiter.toml'),
+    );
     const secret = join(etc, 'secret');
     if (!existsSync(secret))
       writeFileSync(secret, randomBytes(32).toString('hex'), {
@@ -138,11 +144,17 @@ try {
       !args.some((arg) => ['--turbo', '--turbopack', '--webpack'].includes(arg))
     )
       args.push('--webpack');
-    run(process.execPath, [
-      require.resolve('next/dist/bin/next'),
-      'dev',
-      ...args,
-    ]);
+    run(
+      process.execPath,
+      [
+        '--import',
+        './scripts/env.mjs',
+        require.resolve('next/dist/bin/next'),
+        'dev',
+        ...args,
+      ],
+      { cwd: web },
+    );
   }
 } catch (error) {
   console.error(error.message);

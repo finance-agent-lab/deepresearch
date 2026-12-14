@@ -1,77 +1,52 @@
-FROM node:24.5.0-slim AS builder
-
-RUN apt-get update && apt-get install -y python3 python3-pip sqlite3 && rm -rf /var/lib/apt/lists/*
-
+# syntax=docker/dockerfile:1
+FROM node:24-trixie-slim AS dependencies
 WORKDIR /home/vane
+RUN npm install --global pnpm@11.14.0
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
+COPY apps/web/package.json ./apps/web/
+COPY packages/pdf/package.json ./packages/pdf/
+RUN pnpm install --frozen-lockfile
 
-COPY package.json yarn.lock ./
-RUN yarn install --frozen-lockfile --network-timeout 600000
+FROM dependencies AS builder
+ENV NEXT_TELEMETRY_DISABLED=1
+COPY tsconfig.base.json ./
+COPY apps/web ./apps/web
+COPY packages/pdf ./packages/pdf
+RUN pnpm build && test -f apps/web/.next/standalone/apps/web/server.js
 
-COPY tsconfig.json next.config.mjs next-env.d.ts postcss.config.js drizzle.config.ts tailwind.config.ts ./
-COPY src ./src
-COPY public ./public
-COPY drizzle ./drizzle
+# Trixie's Python 3.13 supports the same checkout and requirements as pnpm setup:search.
+FROM node:24-trixie-slim AS search
+ENV VANE_SEARCH_HOME=/opt/searxng
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates git python3-venv
+COPY scripts/setup-search.sh /tmp/setup-search.sh
+RUN sh /tmp/setup-search.sh \
+    && cd /opt/searxng/searxng \
+    && ../venv/bin/python -m pip install --no-cache-dir waitress==3.0.2 \
+    && ../venv/bin/python searx/version.py freeze \
+    && rm -rf .git
 
-RUN mkdir -p /home/vane/data
-RUN yarn build
-
-FROM node:24.5.0-slim
-
-RUN apt-get update && apt-get install -y \
-    python3-dev python3-babel python3-venv python-is-python3 \
-    uwsgi uwsgi-plugin-python3 \
-    git build-essential libxslt-dev zlib1g-dev libffi-dev libssl-dev \
-    curl sudo \
-    && rm -rf /var/lib/apt/lists/*
-
+FROM node:24-trixie-slim AS runtime
 WORKDIR /home/vane
+ENV NODE_ENV=production NEXT_TELEMETRY_DISABLED=1 \
+    DATA_DIR=/home/vane HOSTNAME=0.0.0.0 PORT=3000 \
+    PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
+# Install Chromium with the lockfile's CLI without shipping the build dependencies.
+RUN --mount=type=bind,from=dependencies,source=/home/vane,target=/workspace \
+    apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates fonts-noto-cjk tini curl gosu python3 \
+    && node /workspace/apps/web/node_modules/playwright/cli.js install --with-deps --only-shell chromium \
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /home/vane/data /home/vane/uploads
 
-COPY --from=builder /home/vane/public ./public
-COPY --from=builder /home/vane/.next/static ./public/_next/static
-COPY --from=builder /home/vane/.next/standalone ./
-COPY --from=builder /home/vane/data ./data
-COPY drizzle ./drizzle
+COPY --from=builder /home/vane/apps/web/.next/standalone/ ./
 
-RUN mkdir /home/vane/uploads
-
-RUN yarn add playwright
-RUN yarn playwright install --with-deps --only-shell chromium
-
-RUN useradd --shell /bin/bash --system \
-    --home-dir "/usr/local/searxng" \
-    --comment 'Privacy-respecting metasearch engine' \
-    searxng
-
-RUN mkdir "/usr/local/searxng"
-RUN mkdir -p /etc/searxng
-RUN chown -R "searxng:searxng" "/usr/local/searxng"
-
-COPY searxng/settings.yml /etc/searxng/settings.yml
-COPY searxng/limiter.toml /etc/searxng/limiter.toml
-COPY searxng/uwsgi.ini /etc/searxng/uwsgi.ini
-RUN chown -R searxng:searxng /etc/searxng
-
-USER searxng
-
-RUN git clone "https://github.com/searxng/searxng" \
-                   "/usr/local/searxng/searxng-src"
-
-RUN python3 -m venv "/usr/local/searxng/searx-pyenv"
-RUN "/usr/local/searxng/searx-pyenv/bin/pip" install --upgrade pip setuptools wheel pyyaml msgspec typing_extensions
-RUN cd "/usr/local/searxng/searxng-src" && \
-    "/usr/local/searxng/searx-pyenv/bin/pip" install --use-pep517 --no-build-isolation -e .
-
-USER root
-
-WORKDIR /home/vane
-COPY entrypoint.sh ./entrypoint.sh
-RUN chmod +x ./entrypoint.sh
-RUN sed -i 's/\r$//' ./entrypoint.sh || true
-
-RUN echo "searxng ALL=(ALL) NOPASSWD: ALL" >> /etc/sudoers
-
-EXPOSE 3000 8080
-
-ENV SEARXNG_API_URL=http://localhost:8080
-
+RUN useradd --system --user-group --create-home --home-dir /var/lib/searxng searxng
+COPY --from=search /opt/searxng/ /opt/searxng/
+COPY --from=search /opt/searxng/searxng/searx/limiter.toml /etc/searxng/limiter.toml
+COPY scripts/searxng.local.yml /etc/searxng/settings.yml
+COPY --chmod=755 entrypoint.sh ./
+ENV SEARXNG_API_URL=http://127.0.0.1:8080
+EXPOSE 3000
+ENTRYPOINT ["tini", "-g", "--"]
 CMD ["/home/vane/entrypoint.sh"]
