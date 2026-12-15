@@ -24,7 +24,7 @@ export default function AnswerMarkdown({
     forceWrapper: true,
     renderRule(next, node, renderChildren, state) {
       if (node.type === RuleType.codeInline) {
-        return `\`${node.text}\``;
+        return <code key={state.key}>{node.text}</code>;
       }
 
       if (node.type === RuleType.codeBlock) {
@@ -77,8 +77,8 @@ export default function AnswerMarkdown({
   return (
     <Markdown
       className={cn(
-        'prose prose-h1:mb-3 prose-h2:mb-2 prose-h2:mt-6 prose-h2:font-[800] prose-h3:mt-4 prose-h3:mb-1.5 prose-h3:font-[600] dark:prose-invert prose-p:leading-relaxed prose-pre:p-0 font-[400]',
-        'max-w-none break-words text-black dark:text-white',
+        'prose prose-neutral dark:prose-invert prose-headings:font-semibold prose-headings:tracking-tight prose-h1:mb-4 prose-h1:text-2xl prose-h2:mb-2 prose-h2:mt-7 prose-h2:text-xl prose-h3:mt-5 prose-h3:mb-2 prose-h3:text-lg prose-p:my-3 prose-pre:p-0 prose-li:my-1 prose-a:text-blue-600 dark:prose-a:text-blue-400',
+        'block max-w-none text-[15px] leading-[1.85] text-neutral-800 [overflow-wrap:anywhere] dark:text-neutral-200 sm:text-base [&_:not(pre)>code]:rounded [&_:not(pre)>code]:bg-black/5 [&_:not(pre)>code]:px-1 dark:[&_:not(pre)>code]:bg-white/10 prose-code:before:content-none prose-code:after:content-none',
       )}
       options={markdownOverrides}
     >

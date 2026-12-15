@@ -37,6 +37,8 @@ export type TextBlock = {
   id: string;
   type: 'text';
   data: string;
+  /** Total server generation time. Older answers have no timing metadata. */
+  durationMs?: number;
 };
 
 // Keep the audit separate from the answer, PDF, voice and follow-up history.
@@ -103,13 +105,14 @@ export type UploadSearchResultsResearchBlock = {
   results: Chunk[];
 };
 
-export type ResearchBlockSubStep =
+export type ResearchBlockSubStep = { elapsedMs?: number } & (
   | ReasoningResearchBlock
   | SearchingResearchBlock
   | SearchResultsResearchBlock
   | ReadingResearchBlock
   | UploadSearchingResearchBlock
-  | UploadSearchResultsResearchBlock;
+  | UploadSearchResultsResearchBlock
+);
 
 export type ResearchBlock = {
   id: string;

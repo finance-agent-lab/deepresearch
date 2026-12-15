@@ -66,7 +66,7 @@ const WeatherWidget = () => {
             measureUnit: localStorage.getItem('measureUnit') ?? 'Metric',
           }),
         });
-        if (!response.ok) throw new Error('Weather unavailable');
+        if (!response.ok) throw new Error('暂时无法获取当地天气');
         const weather = await response.json();
         if (!Number.isFinite(weather.temperature) || !weather.icon)
           throw new Error('Missing weather data');
@@ -105,7 +105,7 @@ const WeatherWidget = () => {
         </>
       ) : !data ? (
         <p className="text-xs text-black/60 dark:text-white/60">
-          Weather unavailable
+          暂时无法获取当地天气
         </p>
       ) : (
         <>
@@ -136,9 +136,9 @@ const WeatherWidget = () => {
               {data.condition}
             </span>
             <div className="flex flex-row justify-between w-full mt-auto pt-2 border-t border-light-200/50 dark:border-dark-200/50 text-xs text-black/50 dark:text-white/50 font-medium">
-              <span>Humidity {data.humidity}%</span>
+              <span>湿度 {data.humidity}%</span>
               <span className="font-semibold text-black/70 dark:text-white/70">
-                Now
+                现在
               </span>
             </div>
           </div>

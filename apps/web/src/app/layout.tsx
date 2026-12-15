@@ -3,7 +3,6 @@ export const dynamic = 'force-dynamic';
 import type { Metadata } from 'next';
 import localFont from 'next/font/local';
 import './globals.css';
-import { cn } from '@/lib/utils';
 import Sidebar from '@/components/Sidebar';
 import { Toaster } from 'sonner';
 import ThemeProvider from '@/components/theme/Provider';
@@ -16,6 +15,7 @@ const montserrat = localFont({
   src: './fonts/montserrat-latin.woff2',
   weight: '100 900',
   display: 'swap',
+  variable: '--font-montserrat',
   fallback: ['Arial', 'sans-serif'],
 });
 
@@ -33,8 +33,8 @@ export default function RootLayout({
   const configSections = configManager.getUIConfigSections();
 
   return (
-    <html className="h-full" lang="en" suppressHydrationWarning>
-      <body className={cn('h-full antialiased', montserrat.className)}>
+    <html className="h-full" lang="zh-CN" suppressHydrationWarning>
+      <body className={`${montserrat.variable} h-full font-sans antialiased`}>
         <ThemeProvider>
           {setupComplete ? (
             <ChatProvider>

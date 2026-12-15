@@ -51,16 +51,12 @@ const scrapeURLAction: ResearchAction<typeof schema> = {
       skipped: urls.filter((_, i) => !sources[i]),
       results,
     });
-    const block = config.session.getBlock(config.researchBlockId);
-    if (results.length && block?.type === 'research') {
-      block.data.subSteps.push({
+    if (results.length) {
+      config.session.recordResearchStep(config.researchBlockId, {
         id: crypto.randomUUID(),
         type: 'reading',
         reading: results.map(({ metadata }) => ({ metadata, content: '' })),
       });
-      config.session.updateBlock(block.id, [
-        { op: 'replace', path: '/data/subSteps', value: block.data.subSteps },
-      ]);
     }
     return { type: 'search_results', results };
   },

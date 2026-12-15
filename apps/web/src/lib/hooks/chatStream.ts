@@ -3,6 +3,12 @@ import type { Message } from '@/components/ChatWindow';
 import type { Block } from '@/lib/types';
 import type { ReportProgress } from '../agents/search/types';
 
+export type ReportStep = ReportProgress & { elapsedMs?: number };
+
+export function answerDuration(blocks: Block[]) {
+  return blocks.find((block) => block.type === 'text')?.durationMs;
+}
+
 export function answerText(blocks: Block[]) {
   return blocks
     .flatMap((b) => (b.type === 'text' ? [b.data] : []))
@@ -27,7 +33,7 @@ export async function readChatStream(
   initial: Block[],
   onBlocks: (blocks: Block[]) => void,
   onResearchComplete: () => void,
-  onReportProgress?: (progress: ReportProgress) => void,
+  onReportProgress?: (progress: ReportStep, history: ReportStep[]) => void,
 ) {
   if (
     !response.ok &&
@@ -46,6 +52,8 @@ export async function readChatStream(
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let blocks = initial;
+  // Progress is local to this connection. Never turn it into answer blocks.
+  let reportHistory: ReportStep[] = [];
   let pending = '';
   try {
     while (true) {
@@ -68,7 +76,25 @@ export async function readChatStream(
           continue;
         }
         if (event.type === 'progress') {
-          onReportProgress?.(event.data);
+          const { stage, group, total } = event.data;
+          const previous = reportHistory.at(-1);
+          if (
+            previous &&
+            previous.stage === stage &&
+            previous.group === group &&
+            previous.total === total
+          )
+            continue;
+          const step = {
+            stage,
+            ...(group !== undefined && { group }),
+            total,
+            ...(Number.isFinite(event.elapsedMs) && {
+              elapsedMs: event.elapsedMs,
+            }),
+          };
+          reportHistory = [...reportHistory, step];
+          onReportProgress?.(step, reportHistory);
           continue;
         }
         if (event.type === 'block') {

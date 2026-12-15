@@ -2,17 +2,17 @@ import type { Config } from 'tailwindcss';
 import type { DefaultColors } from 'tailwindcss/types/generated/colors';
 
 const themeDark = (colors: DefaultColors) => ({
-  50: '#0d1117',
-  100: '#161b22',
-  200: '#21262d',
-  300: '#30363d',
+  50: '#1e1e20',
+  100: '#29292c',
+  200: '#38383c',
+  300: '#4a4a50',
 });
 
 const themeLight = (colors: DefaultColors) => ({
   50: '#ffffff',
-  100: '#f6f8fa',
-  200: '#e8edf1',
-  300: '#d0d7de',
+  100: '#f7f7f8',
+  200: '#e8e8eb',
+  300: '#d1d1d5',
 });
 
 const config: Config = {

@@ -2,6 +2,7 @@ import { Dialog, DialogPanel } from '@headlessui/react';
 import { ChartCandlestick, X } from 'lucide-react';
 import dynamic from 'next/dynamic';
 import { useState } from 'react';
+import { control, ControlHint } from './controls';
 
 const ChartGallery = dynamic(() => import('../ChartGallery'));
 
@@ -13,19 +14,22 @@ export default function ChartPicker({
   const [open, setOpen] = useState(false);
   return (
     <>
-      <button
-        type="button"
-        title="金融图表库"
-        aria-label="金融图表库"
-        onClick={() => setOpen(true)}
-        className="p-2 text-black/50 dark:text-white/50 hover:text-sky-500 rounded-xl hover:bg-light-200 dark:hover:bg-dark-200"
-      >
-        <ChartCandlestick size={18} />
-      </button>
+      <ControlHint label="金融图表库">
+        <button
+          type="button"
+          aria-label="金融图表库"
+          aria-haspopup="dialog"
+          onClick={() => setOpen(true)}
+          className={control}
+        >
+          <ChartCandlestick size={18} />
+          <span className="hidden sm:inline">图表</span>
+        </button>
+      </ControlHint>
       <Dialog
         open={open}
         onClose={() => setOpen(false)}
-        className="relative z-50"
+        className="relative z-[70]"
         aria-label="金融图表库"
       >
         <div className="fixed inset-0 bg-black/50" aria-hidden="true" />

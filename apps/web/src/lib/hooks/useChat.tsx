@@ -26,7 +26,12 @@ import {
   type ResearchMode,
 } from './researchMode';
 import { isResearchReport, sourcePolicy } from '../prompts/search/report';
-import { answerText, completedHistory, readChatStream } from './chatStream';
+import {
+  answerDuration,
+  answerText,
+  completedHistory,
+  readChatStream,
+} from './chatStream';
 import { Widget } from '@/components/ChatWindow';
 import { restoreChatFile, type UploadedFile } from './uploadBatch';
 
@@ -46,7 +51,6 @@ const completedSections = new WeakMap<Message, Section>();
 type ChatContext = {
   messages: Message[];
   sections: Section[];
-  chatHistory: [string, string][];
   files: File[];
   sources: string[];
   chatId: string | undefined;
@@ -54,12 +58,10 @@ type ChatContext = {
   isMessagesLoaded: boolean;
   loading: boolean;
   notFound: boolean;
-  messageAppeared: boolean;
   isReady: boolean;
   hasError: boolean;
   chatModelProvider: ChatModelProvider;
   researchEnded: boolean;
-  setResearchEnded: (ended: boolean) => void;
   setOptimizationMode: (mode: ResearchMode) => void;
   setSources: (sources: string[]) => void;
   setFiles: (files: File[]) => void;
@@ -145,7 +147,10 @@ const loadMessages = async (
   const data = await res.json();
   if (signal.aborted) return;
 
-  const messages = data.messages as Message[];
+  const messages = (data.messages as Message[]).map((message) => ({
+    ...message,
+    durationMs: answerDuration(message.responseBlocks),
+  }));
 
   setMessages(messages);
 
@@ -165,7 +170,6 @@ const loadMessages = async (
 };
 
 export const chatContext = createContext<ChatContext>({
-  chatHistory: [],
   chatId: '',
   files: [],
   sources: [],
@@ -173,7 +177,6 @@ export const chatContext = createContext<ChatContext>({
   isMessagesLoaded: false,
   isReady: false,
   loading: false,
-  messageAppeared: false,
   messages: [],
   sections: [],
   notFound: false,
@@ -186,7 +189,6 @@ export const chatContext = createContext<ChatContext>({
   setSources: () => {},
   setOptimizationMode: () => {},
   setChatModelProvider: () => {},
-  setResearchEnded: () => {},
 });
 
 function newSession(route?: string) {
@@ -230,7 +232,6 @@ function ChatSession({
   const initialMessage = useSearchParams()?.get('q') ?? null;
 
   const [loading, setLoading] = useState(false);
-  const [messageAppeared, setMessageAppeared] = useState(false);
 
   const [researchEnded, setResearchEnded] = useState(false);
 
@@ -343,7 +344,6 @@ function ChatSession({
     activeRequest.current = controller;
     setLoading(true);
     setResearchEnded(false);
-    setMessageAppeared(false);
     const { messageId, backendId, query } = message;
     const update = (changes: Partial<Message>) => {
       setMessages((prev) =>
@@ -362,21 +362,13 @@ function ChatSession({
         (responseBlocks) => {
           if (controller.signal.aborted) return;
           update({ responseBlocks });
-          if (
-            responseBlocks.some(
-              (b) =>
-                b.type === 'text' || (b.type === 'source' && b.data.length),
-            )
-          )
-            setMessageAppeared(true);
         },
         () => {
           if (!controller.signal.aborted) setResearchEnded(true);
         },
-        (reportProgress) => {
+        (reportProgress, reportHistory) => {
           if (controller.signal.aborted) return;
-          update({ reportProgress });
-          setMessageAppeared(true);
+          update({ reportProgress, reportHistory });
         },
       );
       if (controller.signal.aborted) return;
@@ -389,6 +381,7 @@ function ChatSession({
       update({
         status: 'completed',
         responseBlocks: blocks,
+        durationMs: answerDuration(blocks),
         reportProgress: undefined,
       });
 
@@ -407,8 +400,11 @@ function ChatSession({
         return;
       if (getAutoMediaSearch()) {
         setTimeout(() => {
-          document.getElementById(`search-images-${messageId}`)?.click();
-          document.getElementById(`search-videos-${messageId}`)?.click();
+          for (const kind of ['images', 'videos']) {
+            document
+              .getElementById(`search-${kind}-${messageId}`)
+              ?.dispatchEvent(new Event('vane:prefetch-media'));
+          }
         }, 200);
       }
       if (!blocks.some((b) => b.type === 'suggestion')) {
@@ -435,7 +431,15 @@ function ChatSession({
         !(error instanceof SyntaxError || error instanceof TypeError)
           ? error.message
           : '回答传输失败，请检查连接或刷新后重试。';
-      update({ status: 'error', errorMessage, reportProgress: undefined });
+      update({
+        status: 'error',
+        errorMessage,
+        durationMs: Math.max(
+          0,
+          Date.now() - new Date(message.createdAt).getTime(),
+        ),
+        reportProgress: undefined,
+      });
       toast.error(errorMessage);
     } finally {
       if (activeRequest.current === controller) {
@@ -608,11 +612,10 @@ function ChatSession({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isConfigReady, isReady, initialMessage, newChatCreated]);
 
-  const visibleHistory = useMemo(() => completedHistory(messages), [messages]);
   if (pendingModels)
     return (
       <main className="flex min-h-dvh items-center justify-center bg-light-primary dark:bg-dark-primary px-4">
-        <div className="mx-auto w-full max-w-md rounded-xl border border-light-200 dark:border-dark-200 p-6 text-slate-900 dark:text-slate-100">
+        <div className="mx-auto my-16 w-full max-w-md rounded-3xl border border-light-200 p-6 shadow-sm dark:border-dark-200 sm:p-8">
           <ChooseModels providers={pendingModels} />
         </div>
       </main>
@@ -622,7 +625,6 @@ function ChatSession({
       value={{
         messages,
         sections,
-        chatHistory: visibleHistory,
         files,
         sources,
         chatId,
@@ -630,7 +632,6 @@ function ChatSession({
         isMessagesLoaded,
         isReady,
         loading,
-        messageAppeared,
         notFound,
         optimizationMode,
         setFiles,
@@ -641,7 +642,6 @@ function ChatSession({
         setChatModelProvider,
         chatModelProvider,
         researchEnded,
-        setResearchEnded,
       }}
     >
       {children}

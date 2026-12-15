@@ -1,6 +1,6 @@
 import { timeouts } from './config/timeouts.ts';
 import { applyPatch } from 'rfc6902';
-import type { Block } from './types';
+import type { Block, ResearchBlockSubStep } from './types';
 import type { ReportProgress } from './agents/search/types';
 
 type Listener = (event: string, data: any) => void;
@@ -17,9 +17,14 @@ const sessions = (registry._sessionManagerSessions ??= new Map<
 
 class SessionManager {
   readonly id: string;
+  readonly startedAt = Date.now();
   private blocks = new Map<string, Block>();
   private listeners = new Set<Listener>();
-  private progress?: ReportProgress;
+  private progress?: {
+    type: 'progress';
+    data: ReportProgress;
+    elapsedMs: number;
+  };
   private researchBoundary?: number;
   private terminal?: { event: string; data: any };
   private expiry: NodeJS.Timeout;
@@ -51,6 +56,10 @@ class SessionManager {
     this.listeners.clear();
   }
 
+  private get elapsedMs() {
+    return Math.max(0, Date.now() - this.startedAt);
+  }
+
   emit(event: string, data: any) {
     if (this.terminal) return;
     this.expiry.refresh();
@@ -73,8 +82,12 @@ class SessionManager {
   // responseBlocks or forward draft contents, review notes or internal paths.
   reportProgress({ stage, group, total }: ReportProgress) {
     if (this.terminal) return;
-    this.progress = { stage, ...(group !== undefined && { group }), total };
-    this.emit('data', { type: 'progress', data: this.progress });
+    this.progress = {
+      type: 'progress',
+      data: { stage, ...(group !== undefined && { group }), total },
+      elapsedMs: this.elapsedMs,
+    };
+    this.emit('data', this.progress);
   }
 
   emitBlock(block: Block) {
@@ -85,6 +98,19 @@ class SessionManager {
 
   getBlock(blockId: string) {
     return this.blocks.get(blockId);
+  }
+
+  // Use the same timestamped append for the live stream and saved snapshot.
+  // Sending the entire list on each update would repeat every earlier result.
+  recordResearchStep(blockId: string, step: ResearchBlockSubStep) {
+    if (this.getBlock(blockId)?.type !== 'research') return;
+    this.updateBlock(blockId, [
+      {
+        op: 'add',
+        path: '/data/subSteps/-',
+        value: { ...step, elapsedMs: this.elapsedMs },
+      },
+    ]);
   }
 
   updateBlock(blockId: string, patch: any[]) {
@@ -132,6 +158,9 @@ class SessionManager {
       flush();
     }
     if (!sent) throw new Error('Empty model response');
+    this.updateBlock(id, [
+      { op: 'add', path: '/durationMs', value: this.elapsedMs },
+    ]);
     // Only publish a completed review. Reconnect and SQLite replay this block.
     if (review)
       this.emitBlock({
@@ -168,8 +197,7 @@ class SessionManager {
       if (i < blocks.length)
         listener('data', { type: 'block', block: blocks[i] });
     }
-    if (this.progress)
-      listener('data', { type: 'progress', data: this.progress });
+    if (this.progress) listener('data', this.progress);
     if (this.terminal) listener(this.terminal.event, this.terminal.data);
     else this.listeners.add(listener);
     return () => this.listeners.delete(listener);

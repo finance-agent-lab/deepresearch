@@ -1,4 +1,4 @@
-import { Dialog, DialogPanel } from '@headlessui/react';
+import { Dialog, DialogPanel, DialogTitle } from '@headlessui/react';
 import {
   ArrowLeft,
   BrainCog,
@@ -22,23 +22,23 @@ import Personalization from './Sections/Personalization';
 const sections = [
   {
     key: 'preferences',
-    name: 'Preferences',
-    description: 'Customize your application preferences.',
+    name: '偏好设置',
+    description: '调整外观、媒体搜索和首页内容。',
     icon: Sliders,
     component: Preferences,
     dataAdd: 'preferences',
   },
   {
     key: 'personalization',
-    name: 'Personalization',
-    description: 'Customize the behavior and tone of the model.',
+    name: '个性化',
+    description: '设置模型的回答偏好。',
     icon: ToggleRight,
     component: Personalization,
     dataAdd: 'personalization',
   },
   {
     key: 'models',
-    name: 'Models',
+    name: '模型',
     description: '管理用于问答和研究的 OpenAI 模型。',
     icon: BrainCog,
     component: Models,
@@ -46,8 +46,8 @@ const sections = [
   },
   {
     key: 'search',
-    name: 'Search',
-    description: 'Manage search settings.',
+    name: '搜索',
+    description: '配置网页检索服务。',
     icon: Search,
     component: SearchSection,
     dataAdd: 'search',
@@ -110,7 +110,8 @@ const SettingsDialogue = ({
         transition={{ duration: 0.1 }}
         className="fixed inset-0 flex w-screen items-center justify-center p-4 bg-black/30 backdrop-blur-sm h-screen"
       >
-        <DialogPanel className="space-y-4 border border-light-200 dark:border-dark-200 bg-light-primary dark:bg-dark-primary backdrop-blur-lg rounded-xl h-[calc(100vh-2%)] w-[calc(100vw-2%)] md:h-[calc(100vh-7%)] md:w-[calc(100vw-7%)] lg:h-[calc(100vh-20%)] lg:w-[calc(100vw-30%)] overflow-hidden flex flex-col">
+        <DialogPanel className=" border border-light-200 dark:border-dark-200 bg-light-primary dark:bg-dark-primary backdrop-blur-lg rounded-2xl h-[min(92dvh,720px)] w-full max-w-4xl shadow-xl overflow-hidden flex flex-col">
+          <DialogTitle className="sr-only">设置</DialogTitle>
           {isLoading ? (
             <div className="flex items-center justify-center h-full w-full">
               <Loader />
@@ -121,7 +122,7 @@ const SettingsDialogue = ({
             </p>
           ) : (
             <div className="flex flex-1 inset-0 h-full overflow-hidden">
-              <div className="hidden lg:flex flex-col justify-between w-[240px] border-r border-white-200 dark:border-dark-200 h-full px-3 pt-3 overflow-y-auto">
+              <div className="hidden lg:flex flex-col justify-between w-[240px] border-r border-light-200 dark:border-dark-200 h-full px-3 pt-3 overflow-y-auto">
                 <div className="flex flex-col">
                   <button
                     onClick={() => setIsOpen(false)}
@@ -132,7 +133,7 @@ const SettingsDialogue = ({
                       className="text-black/50 dark:text-white/50 group-hover:text-black/70 group-hover:dark:text-white/70"
                     />
                     <p className="text-black/50 dark:text-white/50 group-hover:text-black/70 group-hover:dark:text-white/70 text-[14px]">
-                      Back
+                      返回
                     </p>
                   </button>
 
@@ -156,7 +157,7 @@ const SettingsDialogue = ({
                 </div>
                 <div className="flex flex-col space-y-1 py-[18px] px-2">
                   <p className="text-xs text-black/70 dark:text-white/70">
-                    Version: {process.env.NEXT_PUBLIC_VERSION}
+                    版本 {process.env.NEXT_PUBLIC_VERSION}
                   </p>
                   <a
                     href="https://github.com/itzcrazykns/vane"
@@ -173,7 +174,8 @@ const SettingsDialogue = ({
                 <div className="flex flex-row lg:hidden w-full justify-between px-[20px] my-4 flex-shrink-0">
                   <button
                     onClick={() => setIsOpen(false)}
-                    className="group flex flex-row items-center hover:bg-light-200 hover:dark:bg-dark-200 rounded-lg mr-[40%]"
+                    className="group flex flex-row items-center hover:bg-light-200 hover:dark:bg-dark-200 rounded-lg mr-4"
+                    aria-label="关闭设置"
                   >
                     <ArrowLeft
                       size={18}

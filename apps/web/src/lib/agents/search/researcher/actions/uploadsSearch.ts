@@ -31,25 +31,12 @@ const uploadsSearchAction: ResearchAction<typeof schema> = {
       ),
     ].slice(0, 3);
 
-    const researchBlock = additionalConfig.session.getBlock(
-      additionalConfig.researchBlockId,
-    );
-
-    if (researchBlock && researchBlock.type === 'research') {
-      researchBlock.data.subSteps.push({
-        id: crypto.randomUUID(),
-        type: 'upload_searching',
-        queries,
-      });
-
-      additionalConfig.session.updateBlock(additionalConfig.researchBlockId, [
-        {
-          op: 'replace',
-          path: '/data/subSteps',
-          value: researchBlock.data.subSteps,
-        },
-      ]);
-    }
+    const { session, researchBlockId } = additionalConfig;
+    session.recordResearchStep(researchBlockId, {
+      id: crypto.randomUUID(),
+      type: 'upload_searching',
+      queries,
+    });
 
     const uploadStore = new UploadStore({
       llm: additionalConfig.llm,
@@ -61,21 +48,11 @@ const uploadsSearchAction: ResearchAction<typeof schema> = {
     const results = await uploadStore.query(queries, 10);
     const filteredSearchResults = uploadedEvidence(results);
 
-    if (researchBlock && researchBlock.type === 'research') {
-      researchBlock.data.subSteps.push({
-        id: crypto.randomUUID(),
-        type: 'upload_search_results',
-        results: filteredSearchResults,
-      });
-
-      additionalConfig.session.updateBlock(additionalConfig.researchBlockId, [
-        {
-          op: 'replace',
-          path: '/data/subSteps',
-          value: researchBlock.data.subSteps,
-        },
-      ]);
-    }
+    session.recordResearchStep(researchBlockId, {
+      id: crypto.randomUUID(),
+      type: 'upload_search_results',
+      results: filteredSearchResults,
+    });
 
     return {
       type: 'search_results',

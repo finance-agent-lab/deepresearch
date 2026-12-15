@@ -1,10 +1,8 @@
-import QuickConnect from './QuickConnect';
-import ChooseModels from './ChooseModels';
-import type { MinimalProvider } from '@/lib/models/types';
 import { useEffect, useState } from 'react';
-import dynamic from 'next/dynamic';
-
-const ChartGallery = dynamic(() => import('../ChartGallery'));
+import { LoaderCircle } from 'lucide-react';
+import type { MinimalProvider } from '@/lib/models/types';
+import QuickConnect from './QuickConnect';
+import ChooseModels, { SetupHeader } from './ChooseModels';
 
 export default function SetupConfig() {
   const [providers, setProviders] = useState<MinimalProvider[]>();
@@ -22,26 +20,42 @@ export default function SetupConfig() {
       });
     return () => controller.abort();
   }, []);
+
+  if (!providers && !error)
+    return (
+      <div
+        role="status"
+        className="flex items-center gap-2 text-sm text-neutral-500 dark:text-neutral-400"
+      >
+        <LoaderCircle size={18} className="motion-safe:animate-spin" />
+        正在读取配置…
+      </div>
+    );
+
   return (
-    <div className="mx-auto w-full max-w-4xl px-4 py-8 text-slate-900 dark:text-slate-100">
-      <div className="rounded-xl border border-light-200 bg-light-primary p-5 shadow-sm dark:border-dark-200 dark:bg-dark-primary sm:p-8">
-        <header className="mb-6 border-b border-light-200 pb-5 dark:border-dark-200">
-          <h1 className="font-medium">Vane · 连接 OpenAI</h1>
-          <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
-            问答和研究仅使用 OpenAI
-            官方接口。旧版第三方连接已停用，原始配置仍保留在本机。
-          </p>
-        </header>
+    <div className="w-full px-4 py-16">
+      <div className="mx-auto w-full max-w-md rounded-3xl border border-light-200 p-6 shadow-sm dark:border-dark-200 sm:p-8">
         {error ? (
-          <p role="alert">配置读取失败，请检查服务并刷新页面。</p>
-        ) : !providers ? (
-          <p role="status">正在读取配置…</p>
-        ) : providers.length ? (
+          <>
+            <SetupHeader title="无法读取配置">
+              <span role="alert">请检查 Vane 服务是否正常运行，然后重试。</span>
+            </SetupHeader>
+            <button
+              type="button"
+              onClick={() => window.location.reload()}
+              className="w-full rounded-xl bg-neutral-900 px-4 py-3 text-sm font-medium text-white dark:bg-white dark:text-neutral-900"
+            >
+              重新加载
+            </button>
+          </>
+        ) : providers?.length ? (
           <ChooseModels providers={providers} setup />
         ) : (
           <>
+            <SetupHeader title="欢迎使用 Vane">
+              连接 OpenAI，开始提问和研究。
+            </SetupHeader>
             <QuickConnect />
-            <ChartGallery />
           </>
         )}
       </div>

@@ -20,7 +20,7 @@ export default function Citation({
   const hint = [ref.title, ref.host, ref.detail].filter(Boolean).join(' · ');
   const label = `${id}${ref.kind === '搜索摘要' ? ' 摘要' : ''}`;
   const style =
-    'bg-light-secondary dark:bg-dark-secondary px-1 rounded ml-1 no-underline text-xs text-black/70 dark:text-white/70 relative';
+    'ml-1 rounded-md bg-blue-500/10 px-1.5 py-0.5 align-[1px] text-xs font-medium text-blue-700 no-underline hover:bg-blue-500/20 dark:text-blue-300';
 
   return ref.href ? (
     <a
