@@ -2,7 +2,8 @@
 
 import { getMeasurementUnit } from '@/lib/config/clientRegistry';
 import { Wind, Droplets, Gauge } from 'lucide-react';
-import { useMemo, useEffect, useState } from 'react';
+import Image from 'next/image';
+import { useCallback, useMemo, useEffect, useState } from 'react';
 
 type WeatherWidgetProps = {
   location: string;
@@ -232,10 +233,13 @@ const Weather = ({
   const tempUnitLabel = isImperial ? '°F' : '°C';
   const windUnitLabel = isImperial ? 'mph' : 'km/h';
 
-  const formatTemp = (celsius: number) => {
-    if (!Number.isFinite(celsius)) return 0;
-    return Math.round(isImperial ? (celsius * 9) / 5 + 32 : celsius);
-  };
+  const formatTemp = useCallback(
+    (celsius: number) => {
+      if (!Number.isFinite(celsius)) return 0;
+      return Math.round(isImperial ? (celsius * 9) / 5 + 32 : celsius);
+    },
+    [isImperial],
+  );
 
   const formatWind = (speedKmh: number) => {
     if (!Number.isFinite(speedKmh)) return 0;
@@ -273,7 +277,7 @@ const Weather = ({
 
     return daily.time.slice(1, 7).map((time, idx) => {
       const date = new Date(time);
-      const dayName = date.toLocaleDateString('en-US', { weekday: 'short' });
+      const dayName = date.toLocaleDateString('zh-CN', { weekday: 'short' });
       const isDay = true;
       const weatherCode = daily.weather_code[idx + 1];
       const info = getWeatherInfo(weatherCode, isDay, isDarkMode);
@@ -286,7 +290,7 @@ const Weather = ({
         precipitation: daily.precipitation_probability_max[idx + 1] || 0,
       };
     });
-  }, [daily, isDarkMode, isImperial]);
+  }, [daily, isDarkMode, formatTemp]);
 
   if (!current || !daily || !daily.time || daily.time.length === 0) {
     return (
@@ -310,7 +314,10 @@ const Weather = ({
       <div className="relative p-4 text-gray-800 dark:text-white">
         <div className="flex items-start justify-between mb-3">
           <div className="flex items-center gap-3">
-            <img
+            <Image
+              unoptimized
+              width={64}
+              height={64}
               src={`/weather-ico/${weatherInfo.icon}`}
               alt={weatherInfo.description}
               className="w-16 h-16 drop-shadow-lg"
@@ -346,14 +353,17 @@ const Weather = ({
           </p>
         </div>
 
-        <div className="grid grid-cols-6 gap-2 mb-3 pb-3 border-b border-gray-800/20 dark:border-white/20">
+        <div className="grid grid-cols-3 sm:grid-cols-6 gap-2 mb-3 pb-3 border-b border-gray-800/20 dark:border-white/20">
           {forecast.map((day, idx) => (
             <div
               key={idx}
               className="flex flex-col items-center bg-gray-800/10 dark:bg-white/10 backdrop-blur-sm rounded-md p-2"
             >
               <p className="text-xs font-medium mb-1">{day.day}</p>
-              <img
+              <Image
+                unoptimized
+                width={32}
+                height={32}
                 src={`/weather-ico/${day.icon}`}
                 alt=""
                 className="w-8 h-8 mb-1"

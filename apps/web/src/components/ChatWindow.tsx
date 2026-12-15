@@ -1,14 +1,12 @@
 'use client';
 
-import Navbar from './Navbar';
 import Chat from './Chat';
 import EmptyChat from './EmptyChat';
 import NextError from 'next/error';
 import { useChat } from '@/lib/hooks/useChat';
-import SettingsButtonMobile from './Settings/SettingsButtonMobile';
 import { Block } from '@/lib/types';
 import type { ResearchMode } from '@/lib/hooks/researchMode';
-import type { ReportProgress } from '@/lib/agents/search/types';
+import type { ReportStep } from '@/lib/hooks/chatStream';
 import Loader from './ui/Loader';
 
 export interface BaseMessage {
@@ -22,7 +20,9 @@ export interface Message extends BaseMessage {
   query: string;
   responseBlocks: Block[];
   status: 'answering' | 'completed' | 'error';
-  reportProgress?: ReportProgress;
+  reportProgress?: ReportStep;
+  reportHistory?: ReportStep[];
+  durationMs?: number;
   optimizationMode?: ResearchMode | null;
   errorMessage?: string | null;
 }
@@ -43,39 +43,25 @@ const ChatWindow = () => {
 
   if (hasError) {
     return (
-      <div className="relative">
-        <div className="absolute w-full flex flex-row items-center justify-end mr-5 mt-5">
-          <SettingsButtonMobile />
-        </div>
-        <div className="flex flex-col items-center justify-center min-h-screen">
-          <p className="dark:text-white/70 text-black/70 text-sm">
-            Failed to connect to the server. Please try again later.
-          </p>
-        </div>
+      <div className="m-auto space-y-4 p-5 text-center text-sm">
+        <p role="alert">无法连接服务，请检查网络或模型配置。</p>
+        <button
+          className="rounded-xl bg-light-secondary px-4 py-2 dark:bg-dark-secondary"
+          onClick={() => window.location.reload()}
+        >
+          重新加载
+        </button>
       </div>
     );
   }
-
-  return isReady ? (
-    notFound ? (
-      <NextError statusCode={404} />
-    ) : (
-      <div>
-        {messages.length > 0 ? (
-          <>
-            <Navbar />
-            <Chat />
-          </>
-        ) : (
-          <EmptyChat />
-        )}
+  if (!isReady)
+    return (
+      <div className="m-auto">
+        <Loader />
       </div>
-    )
-  ) : (
-    <div className="flex items-center justify-center min-h-screen w-full">
-      <Loader />
-    </div>
-  );
+    );
+  if (notFound) return <NextError statusCode={404} />;
+  return messages.length ? <Chat /> : <EmptyChat />;
 };
 
 export default ChatWindow;

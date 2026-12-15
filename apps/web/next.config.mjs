@@ -6,6 +6,8 @@ const root = path.resolve(import.meta.dirname, '../..');
 /** @type {import('next').NextConfig} */
 const nextConfig = {
   output: 'standalone',
+  // Keep the mobile attachment control and desktop settings accessible.
+  devIndicators: false,
   outputFileTracingRoot: root,
   transpilePackages: ['@vane/pdf'],
   images: {

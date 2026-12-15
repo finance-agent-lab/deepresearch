@@ -10,19 +10,18 @@ import {
 } from '@headlessui/react';
 import { Fragment, useState } from 'react';
 import { toast } from 'sonner';
-import { Chat } from '@/app/library/page';
+import { useChatList } from '@/lib/hooks/chatList';
+import { useRouter } from 'next/navigation';
 
 const DeleteChat = ({
   chatId,
-  chats,
-  setChats,
   redirect = false,
 }: {
   chatId: string;
-  chats: Chat[];
-  setChats: (chats: Chat[]) => void;
   redirect?: boolean;
 }) => {
+  const router = useRouter();
+  const { chats, setChats } = useChatList();
   const [confirmationDialogOpen, setConfirmationDialogOpen] = useState(false);
   const [loading, setLoading] = useState(false);
 
@@ -37,7 +36,7 @@ const DeleteChat = ({
       });
 
       if (res.status != 200) {
-        throw new Error('Failed to delete chat');
+        throw new Error('删除对话失败，请稍后重试。');
       }
 
       const newChats = chats.filter((chat) => chat.id !== chatId);
@@ -45,7 +44,7 @@ const DeleteChat = ({
       setChats(newChats);
 
       if (redirect) {
-        window.location.href = '/';
+        router.replace('/');
       }
     } catch (err: any) {
       toast.error(err.message);
@@ -61,7 +60,9 @@ const DeleteChat = ({
         onClick={() => {
           setConfirmationDialogOpen(true);
         }}
-        className="bg-transparent text-red-400 hover:scale-105 transition duration-200"
+        aria-label="删除对话"
+        title="删除对话"
+        className="icon-button hover:text-red-600 dark:hover:text-red-400"
       >
         <Trash size={17} />
       </button>
@@ -89,10 +90,10 @@ const DeleteChat = ({
               >
                 <DialogPanel className="w-full max-w-md transform rounded-2xl bg-light-secondary dark:bg-dark-secondary border border-light-200 dark:border-dark-200 p-6 text-left align-middle shadow-xl transition-all">
                   <DialogTitle className="text-lg font-medium leading-6 dark:text-white">
-                    Delete Confirmation
+                    删除对话？
                   </DialogTitle>
-                  <Description className="text-sm dark:text-white/70 text-black/70">
-                    Are you sure you want to delete this chat?
+                  <Description className="text-sm mt-2 dark:text-white/70 text-black/70">
+                    该对话中的所有问答都将被删除，无法撤销。
                   </Description>
                   <div className="flex flex-row items-end justify-end space-x-4 mt-6">
                     <button
@@ -103,13 +104,14 @@ const DeleteChat = ({
                       }}
                       className="text-black/50 dark:text-white/50 text-sm hover:text-black/70 hover:dark:text-white/70 transition duration-200"
                     >
-                      Cancel
+                      取消
                     </button>
                     <button
+                      disabled={loading}
                       onClick={handleDelete}
-                      className="text-red-400 text-sm hover:text-red-500 transition duration200"
+                      className="rounded-lg bg-red-600 px-4 py-2 text-sm text-white hover:bg-red-700 disabled:opacity-60"
                     >
-                      Delete
+                      {loading ? '删除中…' : '删除'}
                     </button>
                   </div>
                 </DialogPanel>

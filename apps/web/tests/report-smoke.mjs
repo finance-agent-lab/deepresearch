@@ -336,6 +336,14 @@ try {
         .filter({ hasText: '正在撰写报告' });
       await status.waitFor();
       assert.match(await status.textContent(), /第 1 组，共 1 组/);
+      const timeline = page.getByRole('list', { name: '执行时间线' });
+      await timeline.waitFor();
+      assert.match(await timeline.innerText(), /撰写报告/);
+      await page
+        .getByRole('button', { name: /正在撰写报告.*收起执行时间线/ })
+        .click();
+      await timeline.waitFor({ state: 'hidden' });
+      assert.ok(await status.isVisible());
       assert.equal(
         await page
           .locator('button', { hasText: /导出 Markdown|导出研报 PDF/ })
@@ -437,6 +445,29 @@ try {
     const browser = await chromium.launch({ headless: true });
     try {
       const page = await offlinePage(browser, ids.chatId);
+      // Restored conversations start compact. Keyboard users can reopen
+      // research steps without needing an active connection to the model.
+      const traceButton = page.getByRole('button', { name: /研究完成.*用时/ });
+      await traceButton.waitFor();
+      assert.equal(await traceButton.getAttribute('aria-expanded'), 'false');
+      await traceButton.press('Enter');
+      const timeline = page.getByRole('list', { name: '执行时间线' });
+      await timeline.waitFor();
+      const query = timeline.getByRole('button', { name: /检索附件/ });
+      await query.click();
+      assert.equal(await query.getAttribute('aria-expanded'), 'true');
+      assert.match(await timeline.innerText(), /完成回答/);
+      assert.ok(
+        await timeline.evaluate((el) => el.scrollWidth <= el.clientWidth),
+      );
+      await traceButton.click();
+      await timeline.waitFor({ state: 'hidden' });
+      await page.getByRole('button', { name: '1 个来源' }).click();
+      const dialog = page.getByRole('dialog', { name: '检索资料与摘录' });
+      await dialog.getByRole('heading', { name: '检索资料与摘录' }).waitFor();
+      assert.match(await dialog.innerText(), /样本.txt/);
+      await page.keyboard.press('Escape');
+      await dialog.waitFor({ state: 'detached' });
       const button = page.getByRole('button', {
         name: '导出 Markdown',
         exact: true,

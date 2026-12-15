@@ -1,108 +1,96 @@
 'use client';
 
-import { Fragment, useEffect, useRef, useState } from 'react';
+import { useCallback, useLayoutEffect, useRef, useState } from 'react';
+import { ArrowDown } from 'lucide-react';
 import MessageInput from './MessageInput';
 import MessageBox from './MessageBox';
-import MessageBoxLoading from './MessageBoxLoading';
 import { useChat } from '@/lib/hooks/useChat';
 
-const Chat = () => {
-  const { sections, loading, messageAppeared, messages } = useChat();
+export default function Chat() {
+  const { sections, messages } = useChat();
+  const viewport = useRef<HTMLDivElement>(null);
+  const following = useRef(true);
+  const [showJump, setShowJump] = useState(false);
+  const last = messages.at(-1)!;
 
-  const [dividerWidth, setDividerWidth] = useState(0);
-  const dividerRef = useRef<HTMLDivElement | null>(null);
-  const messageEnd = useRef<HTMLDivElement | null>(null);
-  const lastScrolledRef = useRef<number>(0);
+  function measure() {
+    const el = viewport.current;
+    if (!el) return;
+    const remaining = el.scrollHeight - el.scrollTop - el.clientHeight;
+    following.current = remaining < 48;
+    setShowJump(!following.current);
+  }
 
-  useEffect(() => {
-    const updateDividerWidth = () => {
-      if (dividerRef.current) {
-        setDividerWidth(dividerRef.current.offsetWidth);
+  const jump = useCallback(() => {
+    const el = viewport.current!;
+    el.scrollTop = el.scrollHeight;
+    measure();
+  }, []);
+
+  const title = messages[0].query;
+  useLayoutEffect(() => {
+    document.title = title.slice(0, 50) + ' - Vane';
+  }, [title]);
+
+  useLayoutEffect(() => {
+    // Open saved conversations at the latest question. A new request or a
+    // rewrite should re-enable following even if the reader was higher up.
+    document
+      .getElementById('turn-' + last.messageId)
+      ?.scrollIntoView({ block: 'start' });
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(viewport.current!);
+    observer.observe(viewport.current!.firstElementChild!);
+    return () => observer.disconnect();
+  }, [last.backendId, last.messageId]);
+
+  const wasAnswering = useRef(false);
+  useLayoutEffect(() => {
+    // Reviewed reports arrive all at once. Leave the reader at the heading.
+    if (following.current) {
+      if (last.status === 'answering') jump();
+      else if (wasAnswering.current && last.reportHistory?.length) {
+        document
+          .getElementById('turn-' + last.messageId)
+          ?.scrollIntoView({ block: 'start' });
       }
-    };
-
-    updateDividerWidth();
-
-    const resizeObserver = new ResizeObserver(() => {
-      updateDividerWidth();
-    });
-
-    const currentRef = dividerRef.current;
-    if (currentRef) {
-      resizeObserver.observe(currentRef);
     }
-
-    window.addEventListener('resize', updateDividerWidth);
-
-    return () => {
-      if (currentRef) {
-        resizeObserver.unobserve(currentRef);
-      }
-      resizeObserver.disconnect();
-      window.removeEventListener('resize', updateDividerWidth);
-    };
-  }, [sections.length]);
-
-  useEffect(() => {
-    const scroll = () => {
-      messageEnd.current?.scrollIntoView({ behavior: 'auto' });
-    };
-
-    if (messages.length === 1) {
-      document.title = `${messages[0].query.substring(0, 30)} - Vane`;
-    }
-
-    if (sections.length > lastScrolledRef.current) {
-      scroll();
-      lastScrolledRef.current = sections.length;
-    }
-  }, [messages, sections.length]);
+    wasAnswering.current = last.status === 'answering';
+  }, [jump, last]);
 
   return (
-    <div className="flex flex-col space-y-6 pt-8 pb-44 lg:pb-28 sm:mx-4 md:mx-8">
-      {sections.map((section, i) => {
-        const isLast = i === sections.length - 1;
-
-        return (
-          <Fragment key={section.message.messageId}>
+    <>
+      <div
+        ref={viewport}
+        onScroll={measure}
+        className="min-h-0 flex-1 overflow-y-auto overscroll-y-contain [overflow-anchor:none]"
+      >
+        <div className="conversation-column space-y-12 pb-6 pt-4 sm:pt-7">
+          {sections.map((section, i) => (
             <MessageBox
+              key={section.message.backendId}
               section={section}
               sectionIndex={i}
-              dividerRef={isLast ? dividerRef : undefined}
-              isLast={isLast}
+              isLast={i === sections.length - 1}
             />
-            {!isLast && (
-              <div className="h-px w-full bg-light-secondary dark:bg-dark-secondary" />
-            )}
-          </Fragment>
-        );
-      })}
-      {loading && !messageAppeared && <MessageBoxLoading />}
-      <div ref={messageEnd} className="h-0" />
-      {dividerWidth > 0 && (
-        <div
-          className="fixed z-40 bottom-24 lg:bottom-6"
-          style={{ width: dividerWidth }}
-        >
-          <div
-            className="pointer-events-none absolute -bottom-6 left-0 right-0 h-[calc(100%+24px+24px)] dark:hidden"
-            style={{
-              background:
-                'linear-gradient(to top, #ffffff 0%, #ffffff 35%, rgba(255,255,255,0.95) 45%, rgba(255,255,255,0.85) 55%, rgba(255,255,255,0.7) 65%, rgba(255,255,255,0.5) 75%, rgba(255,255,255,0.3) 85%, rgba(255,255,255,0.1) 92%, transparent 100%)',
-            }}
-          />
-          <div
-            className="pointer-events-none absolute -bottom-6 left-0 right-0 h-[calc(100%+24px+24px)] hidden dark:block"
-            style={{
-              background:
-                'linear-gradient(to top, #0d1117 0%, #0d1117 35%, rgba(13,17,23,0.95) 45%, rgba(13,17,23,0.85) 55%, rgba(13,17,23,0.7) 65%, rgba(13,17,23,0.5) 75%, rgba(13,17,23,0.3) 85%, rgba(13,17,23,0.1) 92%, transparent 100%)',
-            }}
-          />
-          <MessageInput />
+          ))}
         </div>
-      )}
-    </div>
+      </div>
+      <div className="conversation-column relative shrink-0 pb-[max(14px,env(safe-area-inset-bottom))] pt-2 sm:pb-6">
+        {showJump && (
+          <button
+            type="button"
+            className="absolute -top-11 right-4 z-10 flex size-9 sm:right-7 items-center justify-center rounded-full border border-light-200 bg-light-primary shadow-md hover:bg-light-secondary dark:border-dark-300 dark:bg-dark-secondary"
+            onClick={jump}
+            aria-label="跳到最新消息"
+            title="跳到最新消息"
+          >
+            <ArrowDown size={17} />
+          </button>
+        )}
+        <MessageInput />
+      </div>
+    </>
   );
-};
-
-export default Chat;
+}

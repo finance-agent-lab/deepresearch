@@ -61,7 +61,7 @@ const SettingsSelect = ({
       }
     } catch (error) {
       console.error('Error saving config:', error);
-      toast.error('Failed to save configuration.');
+      toast.error('保存设置失败。');
     } finally {
       setTimeout(() => setLoading(false), 150);
     }
@@ -79,6 +79,7 @@ const SettingsSelect = ({
           </p>
         </div>
         <Select
+          aria-label={field.name}
           value={value}
           onChange={(event) => handleSave(event.target.value)}
           options={field.options.map((option) => ({
@@ -133,7 +134,7 @@ const SettingsInput = ({
       }
     } catch (error) {
       console.error('Error saving config:', error);
-      toast.error('Failed to save configuration.');
+      toast.error('保存设置失败。');
     } finally {
       setTimeout(() => setLoading(false), 150);
     }
@@ -152,6 +153,7 @@ const SettingsInput = ({
         </div>
         <div className="relative">
           <input
+            aria-label={field.name}
             value={value ?? field.default ?? ''}
             onChange={(event) => setValue(event.target.value)}
             onBlur={(event) => handleSave(event.target.value)}
@@ -210,7 +212,7 @@ const SettingsTextarea = ({
       }
     } catch (error) {
       console.error('Error saving config:', error);
-      toast.error('Failed to save configuration.');
+      toast.error('保存设置失败。');
     } finally {
       setTimeout(() => setLoading(false), 150);
     }
@@ -229,6 +231,7 @@ const SettingsTextarea = ({
         </div>
         <div className="relative">
           <textarea
+            aria-label={field.name}
             value={value ?? field.default ?? ''}
             onChange={(event) => setValue(event.target.value)}
             onBlur={(event) => handleSave(event.target.value)}
@@ -287,7 +290,7 @@ const SettingsSwitch = ({
       }
     } catch (error) {
       console.error('Error saving config:', error);
-      toast.error('Failed to save configuration.');
+      toast.error('保存设置失败。');
     } finally {
       setTimeout(() => setLoading(false), 150);
     }
@@ -307,6 +310,7 @@ const SettingsSwitch = ({
           </p>
         </div>
         <Switch
+          aria-label={field.name}
           checked={isChecked}
           onChange={handleSave}
           disabled={loading}

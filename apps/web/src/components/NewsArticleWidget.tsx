@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import Image from 'next/image';
 
 interface Article {
   title: string;
@@ -10,7 +11,6 @@ interface Article {
 const NewsArticleWidget = () => {
   const [article, setArticle] = useState<Article | null>(null);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState(false);
 
   useEffect(() => {
     fetch('/api/discover?mode=preview')
@@ -21,7 +21,6 @@ const NewsArticleWidget = () => {
         setLoading(false);
       })
       .catch(() => {
-        setError(true);
         setLoading(false);
       });
   }, []);
@@ -36,15 +35,16 @@ const NewsArticleWidget = () => {
             <div className="h-3 w-1/2 rounded bg-light-200 dark:bg-dark-200" />
           </div>
         </div>
-      ) : error ? (
-        <div className="w-full text-xs text-red-400">Could not load news.</div>
       ) : article ? (
         <a
-          href={`/?q=Summary: ${article.url}`}
+          href={`/?q=${encodeURIComponent('总结这篇文章 ' + article.url)}`}
           className="flex flex-row items-stretch w-full h-full relative overflow-hidden group"
         >
           <div className="relative w-24 min-w-24 max-w-24 h-full overflow-hidden">
-            <img
+            <Image
+              unoptimized
+              width={96}
+              height={96}
               className="object-cover w-full h-full bg-light-200 dark:bg-dark-200 group-hover:scale-110 transition-transform duration-300"
               src={
                 new URL(article.thumbnail).origin +
@@ -63,7 +63,11 @@ const NewsArticleWidget = () => {
             </p>
           </div>
         </a>
-      ) : null}
+      ) : (
+        <p className="m-auto text-xs text-neutral-500 dark:text-neutral-400">
+          暂无可用资讯
+        </p>
+      )}
     </div>
   );
 };

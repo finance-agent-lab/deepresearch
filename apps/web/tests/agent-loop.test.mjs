@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { registerHooks } from 'node:module';
+import SessionManager from '../src/lib/session.ts';
 
 const mocks = {
   '@/lib/uploads/store':
@@ -143,10 +144,14 @@ test('attachment search uses the selected model and never exposes stored passage
       }));
     },
   );
-  const { searchResults } = await gatherEvidence(
-    { ...session, getBlock() {} },
-    input,
+  const activeSession = new SessionManager();
+  const { searchResults } = await gatherEvidence(activeSession, input);
+  const steps = activeSession.getAllBlocks()[0].data.subSteps;
+  assert.deepEqual(
+    steps.map((step) => step.type),
+    ['upload_searching', 'upload_search_results'],
   );
+  assert.ok(steps[1].elapsedMs >= steps[0].elapsedMs);
   assert.equal(lookup.mock.callCount(), 1);
   assert.deepEqual(
     searchResults.searchFindings.map((s) => s.metadata.evidenceRole),

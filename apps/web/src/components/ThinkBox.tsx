@@ -19,15 +19,16 @@ const ThinkBox = ({ content, thinkingEnded }: ThinkBoxProps) => {
   return (
     <div className="my-4 bg-light-secondary/50 dark:bg-dark-secondary/50 rounded-xl border border-light-200 dark:border-dark-200 overflow-hidden">
       <button
+        aria-expanded={isExpanded}
         onClick={() => setChoice({ thinkingEnded, expanded: !isExpanded })}
         className="w-full flex items-center justify-between px-4 py-1 text-black/90 dark:text-white/90 hover:bg-light-200 dark:hover:bg-dark-200 transition duration-200"
       >
         <div className="flex items-center space-x-2">
           <BrainCircuit
             size={20}
-            className="text-[#9C27B0] dark:text-[#CE93D8]"
+            className="text-neutral-500 dark:text-neutral-400"
           />
-          <p className="font-medium text-sm">Thinking Process</p>
+          <p className="font-medium text-sm">思考过程</p>
         </div>
         {isExpanded ? (
           <ChevronUp size={18} className="text-black/70 dark:text-white/70" />

@@ -8,6 +8,7 @@ import { and, eq, gt } from 'drizzle-orm';
 
 class SearchAgent {
   async searchAsync(session: SessionManager, input: SearchAgentInput) {
+    const createdAt = new Date(session.startedAt).toISOString();
     const optimizationMode = input.config.deepResearch
       ? ('deepResearch' as const)
       : input.config.mode;
@@ -25,7 +26,7 @@ class SearchAgent {
         backendId: session.id,
         query: input.followUp,
         optimizationMode,
-        createdAt: new Date().toISOString(),
+        createdAt,
         status: 'answering',
         responseBlocks: [],
       });
@@ -39,6 +40,7 @@ class SearchAgent {
       await db
         .update(messages)
         .set({
+          createdAt,
           status: 'answering',
           query: input.followUp,
           optimizationMode,

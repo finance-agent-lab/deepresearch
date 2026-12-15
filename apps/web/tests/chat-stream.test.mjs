@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import SessionManager from '../src/lib/session.ts';
 import {
+  answerDuration,
   answerText,
   completedHistory,
   readChatStream,
@@ -12,7 +13,7 @@ async function* tokens(...values) {
 }
 
 test('active reconnect gets one latest progress snapshot, never a draft or historical heartbeat', async (t) => {
-  t.mock.timers.enable({ apis: ['setInterval'] });
+  t.mock.timers.enable({ apis: ['setInterval', 'Date'] });
   const session = SessionManager.createSession();
   const live = [];
   const detach = session.subscribeStream((_, data) => live.push(data));
@@ -38,7 +39,11 @@ test('active reconnect gets one latest progress snapshot, never a draft or histo
   assert.equal(live.length, 3);
   assert.deepEqual(replay, [
     { type: 'researchComplete' },
-    { type: 'progress', data: { stage: 'rewrite', group: 2, total: 2 } },
+    {
+      type: 'progress',
+      data: { stage: 'rewrite', group: 2, total: 2 },
+      elapsedMs: 20_000,
+    },
     { type: 'heartbeat' },
   ]);
   session.reportProgress({ stage: 'review', total: 2 });
@@ -62,6 +67,100 @@ test('active reconnect gets one latest progress snapshot, never a draft or histo
   session.subscribeStream((event, data) => final.push(data.type || event));
   t.mock.timers.tick(40_000);
   assert.deepEqual(final, ['researchComplete', 'block', 'end']);
+});
+
+test('timeline appends once, preserving server timings across streaming, storage and reconnect', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'] });
+  const session = new SessionManager();
+  const frames = [];
+  session.subscribe((event, data) => {
+    frames.push(
+      JSON.stringify(event === 'end' ? { type: 'messageEnd' } : data),
+    );
+  });
+  session.emitBlock({ id: 'r', type: 'research', data: { subSteps: [] } });
+  t.mock.timers.tick(120);
+  session.recordResearchStep('r', {
+    id: 's',
+    type: 'searching',
+    searching: ['q'],
+  });
+  t.mock.timers.tick(800);
+  session.recordResearchStep('r', {
+    id: 'f',
+    type: 'search_results',
+    reading: [],
+  });
+  session.emit('data', { type: 'researchComplete' });
+  t.mock.timers.tick(3_500);
+  await session.streamText(tokens('正文'));
+  session.emit('end', {});
+
+  const snapshots = [];
+  const live = await readChatStream(
+    new Response(frames.join('\n')),
+    [],
+    (blocks) => snapshots.push(blocks),
+    () => {},
+  );
+  assert.equal(snapshots[0][0].data.subSteps.length, 0);
+  assert.equal(snapshots[1][0].data.subSteps.length, 1);
+  assert.deepEqual(
+    live[0].data.subSteps.map((step) => step.elapsedMs),
+    [120, 920],
+  );
+  assert.equal(answerDuration(live), 4_420);
+  assert.equal(
+    answerDuration([{ id: 'old', type: 'text', data: '旧回答' }]),
+    undefined,
+  );
+  assert.deepEqual(JSON.parse(JSON.stringify(session.getAllBlocks())), live);
+  const replay = [];
+  session.subscribe((_, event) => {
+    if (event.type === 'block') replay.push(event.block);
+  });
+  assert.deepEqual(replay, live);
+});
+
+test('report timeline retains ordered stages and groups without duplicates, private fields or mutation', async () => {
+  const updates = [
+    { stage: 'draft', group: 1, total: 2, draft: 'private' },
+    { stage: 'draft', group: 1, total: 2 },
+    { stage: 'rewrite', group: 1, total: 2 },
+    { stage: 'draft', group: 2, total: 2 },
+    { stage: 'review', total: 2 },
+  ];
+  const frames = [
+    ...updates.map((data, elapsedMs) => ({
+      type: 'progress',
+      data,
+      elapsedMs,
+    })),
+    { type: 'block', block: { id: 'a', type: 'text', data: '完成' } },
+    { type: 'messageEnd' },
+  ];
+  const history = [];
+  const blocks = await readChatStream(
+    new Response(frames.map((frame) => JSON.stringify(frame)).join('\n')),
+    [],
+    () => {},
+    () => {},
+    (step, steps) => {
+      assert.equal(step, steps.at(-1));
+      history.push(steps);
+    },
+  );
+  assert.deepEqual(
+    history.map((steps) => steps.length),
+    [1, 2, 3, 4],
+  );
+  assert.deepEqual(history.at(-1), [
+    { stage: 'draft', group: 1, total: 2, elapsedMs: 0 },
+    { stage: 'rewrite', group: 1, total: 2, elapsedMs: 2 },
+    { stage: 'draft', group: 2, total: 2, elapsedMs: 3 },
+    { stage: 'review', total: 2, elapsedMs: 4 },
+  ]);
+  assert.deepEqual(blocks, [{ id: 'a', type: 'text', data: '完成' }]);
 });
 
 test('reconnect snapshots contain one current block each and a single terminal event', async () => {

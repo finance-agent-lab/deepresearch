@@ -1,5 +1,6 @@
 'use client';
 
+import Image from 'next/image';
 import { Clock, ArrowUpRight, ArrowDownRight, Minus } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import {
@@ -293,9 +294,12 @@ const Stock = (props: StockWidgetProps) => {
       <div className="p-4 space-y-4">
         <div className="flex items-start justify-between gap-4 pb-4 border-b border-light-200 dark:border-dark-200">
           <div className="flex-1">
-            <div className="flex items-center gap-2 mb-1">
+            <div className="flex flex-wrap items-center gap-2 mb-1">
               {props.website && (
-                <img
+                <Image
+                  unoptimized
+                  width={32}
+                  height={32}
                   src={`https://logo.clearbit.com/${new URL(props.website).hostname}`}
                   alt={`${props.symbol} logo`}
                   className="w-8 h-8 rounded-lg"

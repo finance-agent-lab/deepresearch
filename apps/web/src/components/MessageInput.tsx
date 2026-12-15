@@ -1,120 +1,177 @@
-import { cn } from '@/lib/utils';
-import { ArrowUp } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
+import {
+  forwardRef,
+  useEffect,
+  useImperativeHandle,
+  useRef,
+  useState,
+} from 'react';
+import { ArrowUp, LoaderCircle, Paperclip, X } from 'lucide-react';
+import { TooltipProvider } from '@radix-ui/react-tooltip';
 import TextareaAutosize from 'react-textarea-autosize';
+import { cn } from '@/lib/utils';
+import { useChat } from '@/lib/hooks/useChat';
 import Attach from './MessageInputActions/Attach';
+import ChartPicker from './MessageInputActions/ChartPicker';
+import ModelSelector from './MessageInputActions/ChatModelSelector';
 import Optimization from './MessageInputActions/Optimization';
 import Sources from './MessageInputActions/Sources';
-import ChartPicker from './MessageInputActions/ChartPicker';
-import { useChat } from '@/lib/hooks/useChat';
+import { ControlHint } from './MessageInputActions/controls';
 
-const MessageInput = () => {
-  const { loading, sendMessage, optimizationMode } = useChat();
+export interface MessageInputHandle {
+  insertPrompt: (text: string) => void;
+}
 
-  const [message, setValue] = useState('');
-  const [mode, setMode] = useState<'multi' | 'single'>('single');
-  const setMessage = (value: string) => {
-    setValue(value);
-    if (!value) setMode('single');
-  };
+const MessageInput = forwardRef<MessageInputHandle, { initial?: boolean }>(
+  function MessageInput({ initial = false }, ref) {
+    const { loading, sendMessage, optimizationMode, files, setFiles } =
+      useChat();
+    const [message, setMessage] = useState('');
+    const input = useRef<HTMLTextAreaElement>(null);
+    const deep = optimizationMode === 'deepResearch';
+    const sendLabel = loading ? '正在生成回答' : '发送消息';
 
-  const inputRef = useRef<HTMLTextAreaElement | null>(null);
-
-  useEffect(() => {
-    const handleKeyDown = (e: KeyboardEvent) => {
-      const activeElement = document.activeElement;
-
-      const isInputFocused =
-        activeElement?.tagName === 'INPUT' ||
-        activeElement?.tagName === 'TEXTAREA' ||
-        activeElement?.hasAttribute('contenteditable');
-
-      if (e.key === '/' && !isInputFocused) {
-        e.preventDefault();
-        inputRef.current?.focus();
-      }
+    const insertPrompt = (text: string) => {
+      setMessage((draft) => (draft.trim() ? draft + '\n' + text : text));
+      input.current?.focus();
     };
+    useImperativeHandle(ref, () => ({ insertPrompt }));
 
-    document.addEventListener('keydown', handleKeyDown);
-
-    return () => {
-      document.removeEventListener('keydown', handleKeyDown);
-    };
-  }, []);
-
-  const attachments = (
-    <div className="flex items-center">
-      <Optimization compact />
-      <Sources compact />
-      <Attach compact />
-      <ChartPicker
-        onChoose={(question) => {
-          setMessage(message ? message + '\n' + question : question);
-          inputRef.current?.focus();
-        }}
-      />
-    </div>
-  );
-
-  return (
-    <form
-      onSubmit={(e) => {
-        e.preventDefault();
-        if (!loading && sendMessage(message)) setMessage('');
-      }}
-      onKeyDown={(e) => {
+    useEffect(() => {
+      const focusInput = (event: KeyboardEvent) => {
         if (
-          e.target === inputRef.current &&
-          e.key === 'Enter' &&
-          !e.shiftKey &&
-          !loading &&
-          !e.nativeEvent.isComposing
-        ) {
-          e.preventDefault();
-          if (sendMessage(message)) setMessage('');
-        }
-      }}
-      className={cn(
-        'relative bg-light-secondary dark:bg-dark-secondary p-4 flex items-center overflow-visible border border-light-200 dark:border-dark-200 shadow-sm shadow-light-200/10 dark:shadow-black/20 transition-all duration-200 focus-within:border-light-300 dark:focus-within:border-dark-300',
-        mode === 'multi' ? 'flex-col rounded-2xl' : 'flex-row rounded-full',
-      )}
-    >
-      {mode === 'single' && attachments}
-      <TextareaAutosize
-        ref={inputRef}
-        value={message}
-        onChange={(e) => setMessage(e.target.value)}
-        onHeightChange={(height, props) => {
-          if (message && height > props.rowHeight) setMode('multi');
+          event.key !== '/' ||
+          event.isComposing ||
+          event.defaultPrevented ||
+          event.altKey ||
+          event.metaKey ||
+          event.ctrlKey ||
+          document.activeElement?.closest(
+            'input, textarea, select, [contenteditable], [role="dialog"], [role="listbox"]',
+          )
+        )
+          return;
+        event.preventDefault();
+        input.current?.focus();
+      };
+      if (initial && window.matchMedia('(pointer: fine)').matches) {
+        input.current?.focus({ preventScroll: true });
+      }
+      document.addEventListener('keydown', focusInput);
+      return () => document.removeEventListener('keydown', focusInput);
+    }, [initial]);
+
+    const submit = () => {
+      if (!loading && sendMessage(message)) setMessage('');
+    };
+
+    return (
+      <form
+        onSubmit={(event) => {
+          event.preventDefault();
+          submit();
         }}
-        className="min-w-0 transition bg-transparent dark:placeholder:text-white/50 placeholder:text-sm text-sm dark:text-white resize-none focus:outline-none w-full px-2 max-h-24 lg:max-h-36 xl:max-h-48 flex-grow flex-shrink"
-        placeholder={
-          optimizationMode === 'deepResearch'
-            ? '追问并生成深度报告…'
-            : 'Ask a follow-up'
-        }
-      />
-      {mode === 'single' && (
-        <button
-          disabled={message.trim().length === 0 || loading}
-          className="bg-[#24A0ED] text-white disabled:text-black/50 dark:disabled:text-white/50 hover:bg-opacity-85 transition duration-100 disabled:bg-[#e0e0dc79] dark:disabled:bg-[#ececec21] rounded-full p-2"
-        >
-          <ArrowUp className="bg-background" size={17} />
-        </button>
-      )}
-      {mode === 'multi' && (
-        <div className="flex flex-row items-center justify-between w-full pt-2">
-          {attachments}
-          <button
-            disabled={message.trim().length === 0 || loading}
-            className="bg-[#24A0ED] text-white disabled:text-black/50 dark:disabled:text-white/50 hover:bg-opacity-85 transition duration-100 disabled:bg-[#e0e0dc79] dark:disabled:bg-[#ececec21] rounded-full p-2"
+        className={cn(
+          'w-full rounded-[24px] border border-black/[.13] bg-light-primary p-2.5 shadow-[0_2px_5px_rgba(0,0,0,.04),0_6px_24px_rgba(0,0,0,.035)] transition-[border-color,box-shadow] focus-within:border-black/25 dark:border-white/15 dark:bg-dark-secondary dark:shadow-black/15 dark:focus-within:border-white/30 sm:p-3',
+          initial ? 'pt-4 sm:pt-5' : 'pt-3.5 sm:pt-4',
+        )}
+      >
+        {files.length > 0 && (
+          <ul
+            aria-label="对话附件"
+            className="mb-2 flex gap-1.5 overflow-x-auto px-1 pb-1"
           >
-            <ArrowUp className="bg-background" size={17} />
-          </button>
-        </div>
-      )}
-    </form>
-  );
-};
+            {files.map((file) => (
+              <li
+                key={file.fileId}
+                className="flex max-w-[75%] shrink-0 items-center gap-1 rounded-xl bg-light-secondary pl-2.5 text-xs text-neutral-700 dark:bg-white/10 dark:text-neutral-200 sm:max-w-52"
+              >
+                <Paperclip size={14} className="shrink-0" />
+                <span title={file.fileName} className="truncate">
+                  {file.fileName}
+                </span>
+                <button
+                  type="button"
+                  aria-label={`移除附件 ${file.fileName}`}
+                  onClick={() =>
+                    setFiles(
+                      files.filter((item) => item.fileId !== file.fileId),
+                    )
+                  }
+                  className="rounded-full p-2 hover:bg-black/5 dark:hover:bg-white/10"
+                >
+                  <X size={14} />
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
+        <TextareaAutosize
+          ref={input}
+          value={message}
+          minRows={initial ? 2 : 1}
+          maxRows={8}
+          aria-label={initial ? '输入问题' : '输入追问'}
+          aria-keyshortcuts="/"
+          placeholder={
+            deep
+              ? '输入研究主题、范围和报告要求…'
+              : initial
+                ? '输入问题，或添加文档和图片…'
+                : '继续提问…'
+          }
+          className="block max-h-[30dvh] w-full resize-none bg-transparent px-2 text-base leading-6 text-neutral-900 outline-none placeholder:text-neutral-500 dark:text-neutral-100 dark:placeholder:text-neutral-400"
+          onChange={(event) => setMessage(event.target.value)}
+          onKeyDown={(event) => {
+            if (
+              event.key !== 'Enter' ||
+              event.shiftKey ||
+              event.nativeEvent.isComposing ||
+              event.nativeEvent.keyCode === 229
+            )
+              return;
+            event.preventDefault();
+            submit();
+          }}
+        />
+        {deep && initial && (
+          <p className="mt-2 px-2 text-xs leading-5 text-neutral-500 dark:text-neutral-400">
+            深度研究会多轮检索、核对证据并撰写报告，需要更多时间和模型调用。
+          </p>
+        )}
+        <TooltipProvider delayDuration={350}>
+          <div
+            className={cn(
+              'flex items-center gap-0.5 sm:gap-1',
+              initial ? 'mt-5' : 'mt-3.5',
+            )}
+          >
+            <Attach />
+            <Optimization initial={initial} />
+            <Sources initial={initial} />
+            <ChartPicker onChoose={insertPrompt} />
+            <ModelSelector initial={initial} />
+            <ControlHint label="发送（Enter），换行（Shift + Enter）">
+              <button
+                type="submit"
+                aria-label={sendLabel}
+                disabled={!message.trim() || loading}
+                className="ml-1 flex size-9 shrink-0 items-center justify-center rounded-full bg-neutral-900 text-white transition-colors enabled:hover:bg-neutral-700 disabled:cursor-default disabled:bg-neutral-300 dark:bg-white dark:text-neutral-900 dark:enabled:hover:bg-neutral-200 dark:disabled:bg-neutral-600 dark:disabled:text-neutral-300"
+              >
+                {loading ? (
+                  <LoaderCircle
+                    size={18}
+                    className="motion-safe:animate-spin"
+                  />
+                ) : (
+                  <ArrowUp size={20} strokeWidth={2.3} />
+                )}
+              </button>
+            </ControlHint>
+          </div>
+        </TooltipProvider>
+      </form>
+    );
+  },
+);
 
 export default MessageInput;

@@ -1,5 +1,6 @@
-import { Check, ClipboardList } from 'lucide-react';
+import { Check, CopyIcon } from 'lucide-react';
 import { useState } from 'react';
+import { toast } from 'sonner';
 import type { Section } from '@/lib/hooks/useChat';
 import { sourceReference } from '@/lib/utils/answerMarkdown';
 
@@ -8,7 +9,9 @@ const Copy = ({ section }: { section: Section }) => {
 
   return (
     <button
-      onClick={() => {
+      title={copied ? '已复制' : '复制回答'}
+      aria-label={copied ? '已复制' : '复制回答'}
+      onClick={async () => {
         const sources = section.message.responseBlocks.flatMap((b) =>
           b.type === 'source' ? b.data : [],
         );
@@ -29,14 +32,19 @@ const Copy = ({ section }: { section: Section }) => {
             : ''
         }`;
 
-        navigator.clipboard.writeText(contentToCopy);
+        try {
+          await navigator.clipboard.writeText(contentToCopy);
+        } catch {
+          toast.error('无法写入剪贴板，请手动复制。');
+          return;
+        }
 
         setCopied(true);
         setTimeout(() => setCopied(false), 1000);
       }}
-      className="p-2 text-black/70 dark:text-white/70 rounded-full hover:bg-light-secondary dark:hover:bg-dark-secondary transition duration-200 hover:text-black dark:hover:text-white"
+      className="icon-button size-8"
     >
-      {copied ? <Check size={16} /> : <ClipboardList size={16} />}
+      {copied ? <Check size={16} /> : <CopyIcon size={16} />}
     </button>
   );
 };

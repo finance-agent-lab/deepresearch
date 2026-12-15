@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { registerHooks } from 'node:module';
 import { addAbortSignal, PassThrough } from 'node:stream';
 import { timeouts } from '../src/lib/config/timeouts.ts';
+import SessionManager from '../src/lib/session.ts';
 import {
   mixSources,
   rankSnippets,
@@ -195,11 +196,14 @@ function input() {
     type: 'research',
     data: { subSteps: [] },
   };
+  const session = new SessionManager();
+  session.emitBlock(researchBlock);
   return {
     mode: 'speed',
     report: true,
     queries: ['a', 'b'],
-    session: { updateBlock() {}, getBlock: () => researchBlock },
+    session,
+    researchBlockId: researchBlock.id,
     researchBlock,
   };
 }

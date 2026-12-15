@@ -1,210 +1,153 @@
-'use client';
-
-import { Cpu, Loader2, Search } from 'lucide-react';
-import { cn } from '@/lib/utils';
+import { Check, ChevronDown, Cpu, LoaderCircle, Search } from 'lucide-react';
 import { Popover, PopoverButton, PopoverPanel } from '@headlessui/react';
-import { useEffect, useMemo, useState } from 'react';
-import { MinimalProvider } from '@/lib/models/types';
+import { useEffect, useState } from 'react';
+import type { MinimalProvider } from '@/lib/models/types';
 import { useChat } from '@/lib/hooks/useChat';
-import { AnimatePresence, motion } from 'motion/react';
+import { cn } from '@/lib/utils';
+import { control, menu } from './controls';
 
-const ModelSelector = () => {
-  const [providers, setProviders] = useState<MinimalProvider[]>([]);
-  const [isLoading, setIsLoading] = useState(true);
-  const [searchQuery, setSearchQuery] = useState('');
-
-  const { setChatModelProvider, chatModelProvider } = useChat();
-
-  useEffect(() => {
-    const loadProviders = async () => {
-      try {
-        setIsLoading(true);
-        const res = await fetch('/api/providers');
-
-        if (!res.ok) {
-          throw new Error('Failed to fetch providers');
-        }
-
-        const data: { providers: MinimalProvider[] } = await res.json();
-        setProviders(data.providers);
-      } catch (error) {
-        console.error('Error loading providers:', error);
-      } finally {
-        setIsLoading(false);
-      }
-    };
-
-    loadProviders();
-    window.addEventListener('vane:models', loadProviders);
-    return () => window.removeEventListener('vane:models', loadProviders);
-  }, []);
-
-  const orderedProviders = useMemo(() => {
-    if (!chatModelProvider?.providerId) return providers;
-
-    const currentProviderIndex = providers.findIndex(
-      (p) => p.id === chatModelProvider.providerId,
-    );
-
-    if (currentProviderIndex === -1) {
-      return providers;
-    }
-
-    const selectedProvider = providers[currentProviderIndex];
-    const remainingProviders = providers.filter(
-      (_, index) => index !== currentProviderIndex,
-    );
-
-    return [selectedProvider, ...remainingProviders];
-  }, [providers, chatModelProvider]);
-
-  const handleModelSelect = (providerId: string, modelKey: string) => {
-    setChatModelProvider({ providerId, key: modelKey });
-    localStorage.setItem('chatModelProviderId', providerId);
-    localStorage.setItem('chatModelKey', modelKey);
-  };
-
-  const filteredProviders = orderedProviders
-    .map((provider) => ({
-      ...provider,
-      chatModels: provider.chatModels.filter(
-        (model) =>
-          model.name.toLowerCase().includes(searchQuery.toLowerCase()) ||
-          model.key.toLowerCase().includes(searchQuery.toLowerCase()) ||
-          provider.name.toLowerCase().includes(searchQuery.toLowerCase()),
-      ),
-    }))
-    .filter((provider) => provider.chatModels.length > 0);
+export default function ModelSelector({ initial }: { initial: boolean }) {
+  const { chatModelProvider } = useChat();
 
   return (
-    <Popover className="relative w-full max-w-[15rem] md:max-w-md lg:max-w-lg">
-      {({ open }) => (
-        <>
-          <PopoverButton
-            aria-label={'选择 OpenAI 聊天模型，当前为 ' + chatModelProvider.key}
-            title={'OpenAI · ' + chatModelProvider.key}
-            type="button"
-            className="active:border-none hover:bg-light-200  hover:dark:bg-dark-200 p-2 rounded-lg focus:outline-none headless-open:text-black dark:headless-open:text-white text-black/50 dark:text-white/50 active:scale-95 transition duration-200 hover:text-black dark:hover:text-white"
-          >
-            <Cpu size={16} className="text-sky-500" />
-          </PopoverButton>
-          <AnimatePresence>
-            {open && (
-              <PopoverPanel
-                className="absolute z-10 w-[230px] sm:w-[270px] md:w-[300px] right-0"
-                static
-              >
-                <motion.div
-                  initial={{ opacity: 0, scale: 0.9 }}
-                  animate={{ opacity: 1, scale: 1 }}
-                  exit={{ opacity: 0, scale: 0.9 }}
-                  transition={{ duration: 0.1, ease: 'easeOut' }}
-                  className="origin-top-right bg-light-primary dark:bg-dark-primary max-h-[300px] sm:max-w-none border rounded-lg border-light-200 dark:border-dark-200 w-full flex flex-col shadow-lg overflow-hidden"
-                >
-                  <div className="p-2 border-b border-light-200 dark:border-dark-200">
-                    <div className="relative">
-                      <Search
-                        size={16}
-                        className="absolute left-3 top-1/2 -translate-y-1/2 text-black/40 dark:text-white/40"
-                      />
-                      <input
-                        type="text"
-                        placeholder="搜索 OpenAI 模型…"
-                        value={searchQuery}
-                        onChange={(e) => setSearchQuery(e.target.value)}
-                        className="w-full pl-8 pr-3 py-2 bg-light-secondary dark:bg-dark-secondary rounded-lg placeholder:text-xs placeholder:-translate-y-[1.5px] text-xs text-black dark:text-white placeholder:text-black/40 dark:placeholder:text-white/40 focus:outline-none border border-transparent transition duration-200"
-                      />
-                    </div>
-                  </div>
-
-                  <div className="max-h-[320px] overflow-y-auto">
-                    {isLoading ? (
-                      <div className="flex items-center justify-center py-16">
-                        <Loader2
-                          className="animate-spin text-black/40 dark:text-white/40"
-                          size={24}
-                        />
-                      </div>
-                    ) : filteredProviders.length === 0 ? (
-                      <div className="text-center py-16 px-4 text-black/60 dark:text-white/60 text-sm">
-                        {searchQuery
-                          ? '未找到匹配的模型'
-                          : '尚未配置 OpenAI 聊天模型'}
-                      </div>
-                    ) : (
-                      <div className="flex flex-col">
-                        {filteredProviders.map((provider, providerIndex) => (
-                          <div key={provider.id}>
-                            <div className="px-4 py-2.5 sticky top-0 bg-light-primary dark:bg-dark-primary border-b border-light-200/50 dark:border-dark-200/50">
-                              <p className="text-xs text-black/50 dark:text-white/50 uppercase tracking-wider">
-                                {provider.name}
-                              </p>
-                            </div>
-
-                            <div className="flex flex-col px-2 py-2 space-y-0.5">
-                              {provider.chatModels.map((model) => (
-                                <button
-                                  key={model.key}
-                                  onClick={() =>
-                                    handleModelSelect(provider.id, model.key)
-                                  }
-                                  type="button"
-                                  className={cn(
-                                    'px-3 py-2 flex items-center justify-between text-start duration-200 cursor-pointer transition rounded-lg group',
-                                    chatModelProvider?.providerId ===
-                                      provider.id &&
-                                      chatModelProvider?.key === model.key
-                                      ? 'bg-light-secondary dark:bg-dark-secondary'
-                                      : 'hover:bg-light-secondary dark:hover:bg-dark-secondary',
-                                  )}
-                                >
-                                  <div className="flex items-center space-x-2.5 min-w-0 flex-1">
-                                    <Cpu
-                                      size={15}
-                                      className={cn(
-                                        'shrink-0',
-                                        chatModelProvider?.providerId ===
-                                          provider.id &&
-                                          chatModelProvider?.key === model.key
-                                          ? 'text-sky-500'
-                                          : 'text-black/50 dark:text-white/50 group-hover:text-black/70 group-hover:dark:text-white/70',
-                                      )}
-                                    />
-                                    <p
-                                      className={cn(
-                                        'text-xs truncate',
-                                        chatModelProvider?.providerId ===
-                                          provider.id &&
-                                          chatModelProvider?.key === model.key
-                                          ? 'text-sky-500 font-medium'
-                                          : 'text-black/70 dark:text-white/70 group-hover:text-black dark:group-hover:text-white',
-                                      )}
-                                    >
-                                      {model.name === model.key
-                                        ? model.key
-                                        : model.name + ' · ' + model.key}
-                                    </p>
-                                  </div>
-                                </button>
-                              ))}
-                            </div>
-
-                            {providerIndex < filteredProviders.length - 1 && (
-                              <div className="h-px bg-light-200 dark:bg-dark-200" />
-                            )}
-                          </div>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                </motion.div>
-              </PopoverPanel>
-            )}
-          </AnimatePresence>
-        </>
-      )}
+    <Popover className="ml-auto flex min-w-0 max-w-52">
+      <PopoverButton
+        aria-label={'选择 OpenAI 聊天模型，当前为 ' + chatModelProvider.key}
+        title={'OpenAI · ' + chatModelProvider.key}
+        type="button"
+        className={cn(control, 'group min-w-0 shrink gap-1')}
+      >
+        <Cpu size={16} className="shrink-0 min-[360px]:hidden" />
+        <span className="hidden truncate min-[360px]:inline">
+          {chatModelProvider.key}
+        </span>
+        <ChevronDown
+          size={13}
+          className="shrink-0 opacity-75 transition-transform group-data-[open]:rotate-180 motion-reduce:transition-none"
+        />
+      </PopoverButton>
+      <PopoverPanel
+        transition
+        focus
+        anchor={{ to: initial ? 'bottom end' : 'top end', gap: 8, padding: 12 }}
+        className={cn(menu, 'w-72')}
+      >
+        <ModelOptions />
+      </PopoverPanel>
     </Popover>
   );
-};
+}
 
-export default ModelSelector;
+// Fetch only when opened. A conversation can be resumed without another model request.
+function ModelOptions() {
+  const { setChatModelProvider, chatModelProvider } = useChat();
+  const [providers, setProviders] = useState<MinimalProvider[]>();
+  const [error, setError] = useState(false);
+  const [query, setQuery] = useState('');
+
+  useEffect(() => {
+    const controller = new AbortController();
+    const loadProviders = async () => {
+      try {
+        const res = await fetch('/api/providers', {
+          signal: controller.signal,
+        });
+        if (!res.ok) throw new Error();
+        const data: { providers: MinimalProvider[] } = await res.json();
+        setProviders(data.providers);
+      } catch {
+        if (!controller.signal.aborted) setError(true);
+      }
+    };
+    void loadProviders();
+    return () => controller.abort();
+  }, []);
+
+  const needle = query.trim().toLowerCase();
+  const matches = providers
+    ?.map((provider) => ({
+      ...provider,
+      chatModels: provider.chatModels.filter((model) =>
+        [provider.name, model.name, model.key].some((value) =>
+          value.toLowerCase().includes(needle),
+        ),
+      ),
+    }))
+    .filter((provider) => provider.chatModels.length);
+
+  return (
+    <>
+      <label className="flex items-center gap-2 border-b border-black/5 px-2.5 dark:border-white/10">
+        <Search size={16} className="shrink-0 text-neutral-500" />
+        <input
+          type="search"
+          aria-label="搜索 OpenAI 模型"
+          placeholder="搜索模型…"
+          value={query}
+          onChange={(event) => setQuery(event.target.value)}
+          className="min-w-0 flex-1 bg-transparent py-2.5 text-sm outline-none placeholder:text-neutral-500 dark:placeholder:text-neutral-400"
+        />
+      </label>
+      <div className="max-h-64 overflow-y-auto overscroll-contain">
+        {error ? (
+          <p role="alert" className="p-5 text-center text-sm">
+            读取模型失败，请重新打开。
+          </p>
+        ) : !matches ? (
+          <div role="status" className="flex justify-center p-5">
+            <LoaderCircle size={18} className="motion-safe:animate-spin" />
+            <span className="sr-only">正在读取模型</span>
+          </div>
+        ) : !matches.length ? (
+          <p role="status" className="p-5 text-center text-sm">
+            {needle ? '未找到匹配的模型' : '尚未配置 OpenAI 聊天模型'}
+          </p>
+        ) : (
+          matches.map(({ id, name, chatModels }) => (
+            <div key={id}>
+              <p
+                className="truncate px-2.5 py-2 text-xs text-neutral-500 dark:text-neutral-400"
+                title={name}
+              >
+                {name}
+              </p>
+              {chatModels.map((model) => {
+                const selected =
+                  id === chatModelProvider.providerId &&
+                  model.key === chatModelProvider.key;
+                return (
+                  <PopoverButton
+                    key={model.key}
+                    type="button"
+                    aria-pressed={selected}
+                    onClick={() => {
+                      setChatModelProvider({ providerId: id, key: model.key });
+                      localStorage.setItem('chatModelProviderId', id);
+                      localStorage.setItem('chatModelKey', model.key);
+                    }}
+                    className="flex w-full items-center gap-2 rounded-xl p-2.5 text-left hover:bg-black/5 focus-visible:bg-black/5 dark:hover:bg-white/10 dark:focus-visible:bg-white/10"
+                  >
+                    <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">
+                      {model.name}
+                      {model.key !== model.name && (
+                        <span className="block text-xs text-neutral-500 dark:text-neutral-400">
+                          {model.key}
+                        </span>
+                      )}
+                    </span>
+                    {selected && (
+                      <Check
+                        size={16}
+                        className="text-blue-600 dark:text-blue-400"
+                      />
+                    )}
+                  </PopoverButton>
+                );
+              })}
+            </div>
+          ))
+        )}
+      </div>
+    </>
+  );
+}

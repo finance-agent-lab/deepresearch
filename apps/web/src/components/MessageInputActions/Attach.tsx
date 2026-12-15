@@ -1,7 +1,7 @@
 'use client';
 
 import { Dialog, DialogPanel, DialogTitle } from '@headlessui/react';
-import { LoaderCircle, Paperclip, Plus, X } from 'lucide-react';
+import { LoaderCircle, Plus, X } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { useChat } from '@/lib/hooks/useChat';
 import {
@@ -13,27 +13,25 @@ import {
   visualNotice,
 } from '@/lib/hooks/uploadBatch';
 
-export default function Attach({ compact = false }: { compact?: boolean }) {
+import { control, ControlHint } from './controls';
+
+export default function Attach() {
   const { files } = useChat();
   const [open, setOpen] = useState(false);
   const title = files.length ? `管理附件（${files.length}）` : '添加文档或图片';
   return (
     <>
-      <button
-        type="button"
-        title={title}
-        aria-label={title}
-        aria-haspopup="dialog"
-        onClick={() => setOpen(true)}
-        className={`relative rounded-lg hover:bg-light-200 dark:hover:bg-dark-200 hover:text-sky-500 ${compact ? 'p-1' : 'p-2'} ${files.length ? 'text-sky-500' : 'text-black/50 dark:text-white/50'}`}
-      >
-        <Paperclip size={compact ? 20 : 16} />
-        {files.length > 0 && (
-          <span className="absolute -top-1 -right-1 min-w-4 rounded-full bg-sky-600 text-[10px] text-white">
-            {files.length}
-          </span>
-        )}
-      </button>
+      <ControlHint label={title}>
+        <button
+          type="button"
+          aria-label={title}
+          aria-haspopup="dialog"
+          onClick={() => setOpen(true)}
+          className={control}
+        >
+          <Plus size={20} />
+        </button>
+      </ControlHint>
       {open && <AttachmentDialog close={() => setOpen(false)} />}
     </>
   );
@@ -107,7 +105,7 @@ ${batch.failures.join('\n')}`);
   };
 
   return (
-    <Dialog open onClose={close} className="relative z-50">
+    <Dialog open onClose={close} className="relative z-[70]">
       <div className="fixed inset-0 bg-black/40" aria-hidden="true" />
       <div className="fixed inset-0 flex items-center justify-center p-3">
         <DialogPanel className="max-h-[90dvh] w-full max-w-md overflow-y-auto rounded-2xl bg-light-primary p-5 text-sm text-black dark:bg-dark-primary dark:text-white shadow-xl">

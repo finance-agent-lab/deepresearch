@@ -54,14 +54,7 @@ async function search(query: string, input: SearchInput, batchId: string) {
 export async function executeSearch(input: SearchInput): Promise<Chunk[]> {
   const { researchBlock, report, mode } = input;
   function record(step: ResearchBlockSubStep) {
-    researchBlock.data.subSteps.push(step);
-    input.session.updateBlock(researchBlock.id, [
-      {
-        op: 'replace',
-        path: '/data/subSteps',
-        value: researchBlock.data.subSteps,
-      },
-    ]);
+    input.session.recordResearchStep(researchBlock.id, step);
   }
 
   const queries = [
