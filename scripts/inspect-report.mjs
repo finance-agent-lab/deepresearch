@@ -2,6 +2,7 @@
 // node scripts/inspect-report.mjs <run-directory>
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { scanCitations } from '../apps/web/src/lib/utils/citations.ts';
 import { parseChart } from '../apps/web/src/components/MessageRenderer/EChart/parse.ts';
 
 const dir = process.argv[2];
@@ -29,10 +30,7 @@ const filing = (source) =>
     source.metadata.title,
   );
 const lookup = (id) => sources[id - 1];
-const refs = (text) =>
-  [
-    ...text.matchAll(/(?<![!\\])\[(\d+(?:[ \t]*[,，、][ \t]*\d+)*)\](?!\()/g),
-  ].flatMap((m) => m[1].split(/[,，、]/).map(Number));
+const refs = (text) => scanCitations(text).flatMap(({ ids }) => ids);
 
 const years = [2026, 2027, 2028, 2029, 2030];
 const scenarios = ['悲观', '基准', '乐观'];

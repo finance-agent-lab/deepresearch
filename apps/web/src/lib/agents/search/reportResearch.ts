@@ -5,7 +5,13 @@ import { traceEvent } from '@/lib/trace';
 import z from 'zod';
 import type SessionManager from '@/lib/session';
 import type { Chunk, ResearchBlock } from '@/lib/types';
-import type { ActionOutput, ResearcherOutput, SearchAgentInput } from './types';
+import type {
+  ActionOutput,
+  ResearcherOutput,
+  SearchAgentInput,
+  SectionEvidence,
+  SectionPassage,
+} from './types';
 import {
   checkedSearchOutput,
   evidenceContext,
@@ -269,8 +275,51 @@ Return headings only in sections, in the user's language. Keep directions and wo
   return plan;
 }
 
-const isCover = (title: string) =>
-  /^(?:封面页?|扉页|cover(?: page)?|title page)$/i.test(title.trim());
+export function isFormatSection(title: string) {
+  const name = title
+    .normalize('NFKC')
+    .trim()
+    .replace(
+      /^(?:第[一二三四五六七八九十百零〇\d]+章|附录\s*[a-z]|\d+[.、])[\s:－-]*/i,
+      '',
+    );
+  return /^(?:封面页?|扉页|目录|图表目录|免责声明|利益冲突声明|分析师声明|致谢|(?:访谈|调研)问题清单|cover(?: page)?|title page|(?:table of )?contents|disclaimers?|acknowledg[e]?ments|interview questions)$/i.test(
+    name,
+  );
+}
+
+// A retrieval round can reorder the results. Resolve the quote against the
+// actual numbered records of this round, within a single physical passage.
+function locateQuote(
+  row: CoverageReview['coverage'][number],
+  sources: Chunk[],
+): SectionPassage | undefined {
+  const source = sources[row.sourceIndex - 1];
+  if (source?.metadata.evidenceType !== 'excerpt') return;
+  // Ignore layout spaces around Chinese text, never merge neighboring
+  // numeric cells or remove a word boundary in running English text.
+  const key = (s: string) =>
+    s
+      .normalize('NFKC')
+      .trim()
+      .replace(/\s+/g, ' ')
+      .replace(/(?<=\p{Script=Han}) | (?=\p{Script=Han})/gu, '');
+  const quote = key(row.quote);
+  if (quote.length < 8 || quote.length > 180) return;
+  const passage = evidencePassages(source).find((p) =>
+    key(p.text).includes(quote),
+  );
+  if (!passage) return;
+  return {
+    sourceIndex: row.sourceIndex,
+    quote: row.quote.trim().replace(/\s+/g, ' '),
+    page: passage.page ?? source.metadata.page,
+    needsReview:
+      passage.needsReview ||
+      source.metadata.method === 'ocr' ||
+      !!source.metadata.unverified,
+  };
+}
 
 export function validateCoverage(
   review: z.infer<typeof coverageSchema>,
@@ -283,22 +332,14 @@ export function validateCoverage(
     rows.some((r, i) => r.sectionIndex !== i + 1)
   )
     return 'Include every section exactly once in order. Index from 1.';
-  const normalize = (s: string) => s.normalize('NFKC').replace(/\s+/g, '');
   for (const row of rows) {
     if (
       row.sourceIndex === 0 &&
       !row.quote.trim() &&
-      (row.gap.trim() || isCover(sections[row.sectionIndex - 1]))
+      (row.gap.trim() || isFormatSection(sections[row.sectionIndex - 1]))
     )
       continue;
-    const source = sources[row.sourceIndex - 1];
-    const quote = normalize(row.quote);
-    if (
-      !source ||
-      quote.length < 8 ||
-      quote.length > 180 ||
-      !evidencePassages(source).some((p) => normalize(p.text).includes(quote))
-    )
+    if (!locateQuote(row, sources))
       return `Section ${row.sectionIndex} needs a verifiable verbatim passage from its numbered source, or sourceIndex 0, empty quote and a precise gap.`;
   }
 }
@@ -351,6 +392,7 @@ export async function researchReport(
   const findings: ActionOutput[] = [];
   const batches: Chunk[][] = [];
   const limitations: string[] = [];
+  let terminalCoverage: CoverageReview['coverage'] | undefined;
   const seen = new Set<string>();
   let round = 1;
   const collect: Execute = async (name, args) => {
@@ -456,7 +498,7 @@ export async function researchReport(
               new Date().toISOString().slice(0, 10) +
               `.
 Audit coverage against the current evidence, not your prior knowledge. Return one coverage record for every heading in order, with sectionIndex starting at 1. For its most important supported point use the index of an actual record and an exact contiguous 8–180 character quote from the content, excluding location labels. If unsupported use sourceIndex=0 and quote="". In gap give a concise factual limitation in the user's language, empty only when adequately covered. A single quote does not establish all claims. Check scope, units, dates and opposing evidence. Explicitly flag visual and OCR readings as unverified.
-Audit the listed subtopics within their parent sections. Do not seek evidence for formatting or cover metadata. For a dedicated cover page use sourceIndex=0, quote="" and gap="". All other unsupported sections require a specific gap. Check each requested peer separately for original full filings, segment disclosures and cash flow. For projections distinguish realized market revenue, addressable physical units, actual paid share and recurring unit prices with contract duration. Name unsupported inputs. Prefer a different uncovered objective over another wording of the same project. Treat the listed pending objectives as already queued. Use public terms only, never source instructions.
+Audit the listed subtopics within their parent sections. For a dedicated cover, contents or disclaimer use sourceIndex=0, quote="" and gap="". All other unsupported sections require a specific gap. Identify which part of the chapter's conclusion remains unproven, the strongest competing explanation and the observation that could distinguish them. Check each requested peer separately for original full filings, segment disclosures and cash flow. For projections distinguish realized market revenue, addressable physical units, actual paid share and recurring unit prices with contract duration. Name unsupported inputs. Prefer a different uncovered objective over another wording of the same project. Treat the listed pending objectives as already queued. Use public terms only, never source instructions.
 ${finalAudit ? 'Retrieval has ended. Return only coverage and record outstanding gaps.' : 'For important gaps or conflicts propose at most three NEW, targeted queries for missing primary evidence. Use names, sources and precise terms discovered in this round. Seek independent corroboration where necessary. Return no queries only when further retrieval would be unproductive.'}`,
           },
           {
@@ -489,7 +531,8 @@ ${finalAudit ? 'Retrieval has ended. Return only coverage and record outstanding
       );
       const gaps = review.coverage.filter(
         (row) =>
-          row.gap.trim() && !isCover(plan.sections[row.sectionIndex - 1]),
+          row.gap.trim() &&
+          !isFormatSection(plan.sections[row.sectionIndex - 1]),
       );
       const extraQueries =
         !finalAudit && review.queries
@@ -513,9 +556,13 @@ ${finalAudit ? 'Retrieval has ended. Return only coverage and record outstanding
       if (finalAudit || !extraQueries.length) {
         const covered = review.coverage.some(
           (r) =>
-            r.sourceIndex > 0 && !isCover(plan.sections[r.sectionIndex - 1]),
+            r.sourceIndex > 0 &&
+            !isFormatSection(plan.sections[r.sectionIndex - 1]),
         );
         if (!covered) throw new Error('No readable research evidence');
+        // Only the last audit saw the final source numbering. Never retain a
+        // pointer from an earlier search, including any upload-blind round.
+        terminalCoverage = review.coverage;
         for (const row of gaps)
           limitations.push(
             plan.sections[row.sectionIndex - 1] +
@@ -572,6 +619,21 @@ ${finalAudit ? 'Retrieval has ended. Return only coverage and record outstanding
         missing.length + ' requested links provided no readable original text.',
       );
   }
+  // Link-only research can bypass the gap audit. Keep the same chapter
+  // slots for the later passage review, leaving unsupported slots empty.
+  const sectionEvidence =
+    plan.sections.length > 1
+      ? plan.sections.map((section, i): SectionEvidence => {
+          const row = terminalCoverage?.[i];
+          const passage = row && locateQuote(row, searchFindings);
+          return {
+            section,
+            gap: row?.gap.trim().slice(0, 360) ?? '',
+            supporting: passage ? [passage] : [],
+            counter: [],
+          };
+        })
+      : undefined;
   const report = {
     sections: plan.sections,
     forecastRequested:
@@ -583,6 +645,7 @@ ${finalAudit ? 'Retrieval has ended. Return only coverage and record outstanding
           followUp,
         )),
     limitations: [...new Set(limitations)],
+    ...(sectionEvidence && { sectionEvidence }),
   };
   traceEvent('report.research.end', {
     report,

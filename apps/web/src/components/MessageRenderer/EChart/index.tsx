@@ -11,7 +11,7 @@ import {
 } from 'lucide-react';
 import type { Chunk } from '@/lib/types';
 import { cn } from '@/lib/utils';
-import { sourceReference } from '@/lib/utils/answerMarkdown';
+import Citation from '../Citation';
 import CodeBlock from '../CodeBlock';
 import {
   chartDisclosure,
@@ -285,25 +285,9 @@ function EChart({
       {data.sourceIndices && (
         <div className="mt-3 flex flex-wrap items-center gap-1.5 border-t border-light-200 dark:border-dark-200 pt-3 text-xs text-slate-500 dark:text-slate-400">
           数据来源
-          {Array.from(new Set(data.sourceIndices)).map((id) => {
-            const ref = sourceReference(sources[id - 1]);
-            return ref?.href ? (
-              <a
-                key={id}
-                className="rounded bg-light-100 dark:bg-dark-200 px-2 py-1 hover:text-sky-500"
-                href={ref.href}
-                title={ref.title + ' · ' + ref.detail}
-                target="_blank"
-                rel="noopener noreferrer"
-              >
-                [{id}] {ref.kind}
-              </a>
-            ) : (
-              <span key={id}>
-                [{id}] {ref?.title || '来源待核'}
-              </span>
-            );
-          })}
+          {Array.from(new Set(data.sourceIndices)).map((id) => (
+            <Citation key={id} sources={sources} sourceid={String(id)} chart />
+          ))}
         </div>
       )}
     </figure>

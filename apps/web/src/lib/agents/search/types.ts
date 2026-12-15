@@ -83,6 +83,20 @@ export type ResearcherInput = {
   config: SearchAgentConfig;
 };
 
+export type SectionPassage = {
+  sourceIndex: number;
+  quote: string;
+  page?: number;
+  needsReview?: boolean;
+};
+
+export type SectionEvidence = {
+  section: string;
+  gap: string;
+  supporting: SectionPassage[];
+  counter: SectionPassage[];
+};
+
 export type ResearcherOutput = {
   findings: ActionOutput[];
   searchFindings: Chunk[];
@@ -90,6 +104,7 @@ export type ResearcherOutput = {
     sections: string[];
     forecastRequested: boolean;
     limitations: string[];
+    sectionEvidence?: SectionEvidence[];
   };
 };
 

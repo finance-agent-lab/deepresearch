@@ -1,6 +1,7 @@
 'use client';
 
 import Markdown, { MarkdownToJSX, RuleType } from 'markdown-to-jsx';
+import { TooltipProvider } from '@radix-ui/react-tooltip';
 import { cn } from '@/lib/utils';
 import type { Chunk } from '@/lib/types';
 import ReportMath from './ReportMath';
@@ -58,8 +59,13 @@ export default function AnswerMarkdown({
         ),
       },
       citation: {
-        component: ({ sourceid }) => (
-          <Citation sourceid={sourceid} sources={sources} />
+        component: ({ sourceid, page, multipage }) => (
+          <Citation
+            sourceid={sourceid}
+            sources={sources}
+            page={page}
+            multipage={multipage === 'yes'}
+          />
         ),
       },
       table: {
@@ -75,14 +81,16 @@ export default function AnswerMarkdown({
   };
 
   return (
-    <Markdown
-      className={cn(
-        'prose prose-neutral dark:prose-invert prose-headings:font-semibold prose-headings:tracking-tight prose-h1:mb-4 prose-h1:text-2xl prose-h2:mb-2 prose-h2:mt-7 prose-h2:text-xl prose-h3:mt-5 prose-h3:mb-2 prose-h3:text-lg prose-p:my-3 prose-pre:p-0 prose-li:my-1 prose-a:text-blue-600 dark:prose-a:text-blue-400',
-        'block max-w-none text-[15px] leading-[1.85] text-neutral-800 [overflow-wrap:anywhere] dark:text-neutral-200 sm:text-base [&_:not(pre)>code]:rounded [&_:not(pre)>code]:bg-black/5 [&_:not(pre)>code]:px-1 dark:[&_:not(pre)>code]:bg-white/10 prose-code:before:content-none prose-code:after:content-none',
-      )}
-      options={markdownOverrides}
-    >
-      {children}
-    </Markdown>
+    <TooltipProvider delayDuration={250}>
+      <Markdown
+        className={cn(
+          'prose prose-neutral dark:prose-invert prose-headings:font-semibold prose-headings:tracking-tight prose-h1:mb-4 prose-h1:text-2xl prose-h2:mb-2 prose-h2:mt-7 prose-h2:text-xl prose-h3:mt-5 prose-h3:mb-2 prose-h3:text-lg prose-p:my-3 prose-pre:p-0 prose-li:my-1 prose-a:text-blue-600 dark:prose-a:text-blue-400',
+          'block max-w-none text-[15px] leading-[1.85] text-neutral-800 [overflow-wrap:anywhere] dark:text-neutral-200 sm:text-base [&_:not(pre)>code]:rounded [&_:not(pre)>code]:bg-black/5 [&_:not(pre)>code]:px-1 dark:[&_:not(pre)>code]:bg-white/10 prose-code:before:content-none prose-code:after:content-none',
+        )}
+        options={markdownOverrides}
+      >
+        {children}
+      </Markdown>
+    </TooltipProvider>
   );
 }

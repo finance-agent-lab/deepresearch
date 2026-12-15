@@ -1,6 +1,7 @@
 import { init } from 'echarts/core';
 import type { Chunk } from '@/lib/types';
-import { reportMarkdown } from '@/lib/utils/reportMarkdown';
+import { linkedCitation, reportMarkdown } from '@/lib/utils/reportMarkdown';
+import { markdownFences } from '@/lib/utils/citations';
 import { options } from '../MessageRenderer/EChart/engine';
 import {
   chartDisclosure,
@@ -35,38 +36,47 @@ const escapeLabel = (text: string) =>
 
 export function illustratedReport(text: string, sources: Chunk[]) {
   const definitions: string[] = [];
-  const body = reportMarkdown(text, sources).replace(
-    /^ {0,3}(`{3,}|~{3,})[ \t]*([^\n]*)\n([\s\S]*?)^ {0,3}\1[ \t]*$/gm,
-    (block, _marker, language: string, code: string) => {
-      if (!/^echarts?$/i.test(language.trim())) return block;
-      try {
-        const { data, scenario } = parseChart(code, sources);
-        if (!data) return block;
-        const png = renderPNG(data);
-        if (!png.startsWith('data:image/png;base64,iVBOR')) return block;
-        const n = definitions.length + 1;
-        const id = 'vane-figure-' + n;
-        const title = escapeLabel(
-          data.title?.text || data.series[0].name || '图表',
-        );
-        const note = escapeLabel(chartDisclosure(data, scenario));
-        const refs =
-          data.sourceIndices?.map((i) => '[' + i + ']').join('') ?? '';
-        definitions.push('[' + id + ']: ' + png);
-        return [
-          '**图 ' + n + '　' + title + '**',
-          '![' + title + '][' + id + ']',
-          note + (refs ? ' ' + refs : ''),
-          '<details><summary>查看图表原始数据与配置</summary>',
-          block,
-          '</details>',
-        ].join('\n\n');
-      } catch {
-        // Keep this chart's original data even if the canvas is unavailable.
-        return block;
-      }
-    },
-  );
+  function figure(block: string, code: string) {
+    try {
+      const { data, scenario } = parseChart(code, sources);
+      if (!data) return block;
+      const png = renderPNG(data);
+      if (!png.startsWith('data:image/png;base64,iVBOR')) return block;
+      const n = definitions.length + 1;
+      const id = 'vane-figure-' + n;
+      const title = escapeLabel(
+        data.title?.text || data.series[0].name || '图表',
+      );
+      const note = escapeLabel(chartDisclosure(data, scenario));
+      const refs = [...new Set(data.sourceIndices)]
+        .map((id) => linkedCitation(id, sources[id - 1]))
+        .join('');
+      definitions.push('[' + id + ']: ' + png);
+      return [
+        '**图 ' + n + '　' + title + '**',
+        '![' + title + '][' + id + ']',
+        note + (refs ? ' ' + refs : ''),
+        '<details><summary>查看图表原始数据与配置</summary>',
+        block,
+        '</details>',
+      ].join('\n\n');
+    } catch {
+      // Keep this chart's original data even if the canvas is unavailable.
+      return block;
+    }
+  }
+  const markdown = reportMarkdown(text, sources);
+  let body = '';
+  let cursor = 0;
+  for (const { index, end, language, closed, body: code } of markdownFences(
+    markdown,
+  )) {
+    if (language !== 'echart' || !closed) continue;
+    body +=
+      markdown.slice(cursor, index) + figure(markdown.slice(index, end), code);
+    cursor = end;
+  }
+  body += markdown.slice(cursor);
   return definitions.length
     ? body + '\n\n' + definitions.join('\n') + '\n'
     : body;
