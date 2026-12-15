@@ -1,9 +1,15 @@
 import { pdfNeedsReview } from './pdfEvidence.ts';
 import type { Chunk } from '../types';
+import {
+  inlineMathOrCode,
+  isShortMath,
+  markdownFences,
+  scanCitations,
+} from './citations.ts';
 
 // Resolve the same numbered record for reading, copying and PDF export.
-// Only the index goes through Markdown. URLs and titles stay out of its HTML.
-export function sourceReference(source: Chunk | undefined) {
+// Only validated numbers go into the citation tag. Resolve links from the source.
+export function sourceReference(source: Chunk | undefined, page?: number) {
   if (!source?.metadata) return;
   const { metadata, content } = source;
   const { url, fileName, publishedDate, evidenceType } = metadata;
@@ -19,9 +25,14 @@ export function sourceReference(source: Chunk | undefined) {
       return;
     }
   }
-  const title = String(
+  const original = String(
     (uploaded && fileName) || metadata.title || link?.hostname || '上传文件',
   ).replace(/\s+/g, ' ');
+  const title = uploaded
+    ? /^file_id:\/\//i.test(original) || original === metadata.fileId
+      ? '上传文件'
+      : original.split(/[\\/]/).pop() || '上传文件'
+    : original;
   const kind = uploaded
     ? '上传文件'
     : evidenceType === 'snippet'
@@ -31,13 +42,45 @@ export function sourceReference(source: Chunk | undefined) {
         : metadata.dailyPrices
           ? '行情记录'
           : '网页';
-  const pages = new Set<string>();
-  for (const marker of (content || '').matchAll(
-    /\[PDF\s*第\s*(\d+)\s*页\]/gi,
-  )) {
-    pages.add(marker[1]);
-    if (pages.size > 8) break;
+  const pages = new Set<number>();
+  const text = content || '';
+  const markers = [...text.matchAll(/\[PDF\s*第\s*(\d+)\s*页\]/gi)];
+  for (const marker of markers) {
+    const n = Number(marker[1]);
+    if (Number.isSafeInteger(n) && n > 0) pages.add(n);
   }
+  if (!pages.size && Number.isSafeInteger(metadata.page) && metadata.page > 0)
+    pages.add(metadata.page);
+  if (
+    page !== undefined &&
+    (!Number.isSafeInteger(page) || page <= 0 || !pages.has(page))
+  )
+    return;
+  const physical = page ?? (pages.size === 1 ? [...pages][0] : undefined);
+  // Changing URL.searchParams can invalidate a signed document URL. Leave
+  // application routes and named destinations untouched.
+  if (
+    link &&
+    physical &&
+    (!link.hash || /^#(?:page|zoom|view)=/i.test(link.hash))
+  ) {
+    link.hash = /(?:^#|&)page=\d+(?:&|$)/i.test(link.hash)
+      ? link.hash.replace(/([#&]page=)\d+/i, (_, key) => key + physical)
+      : 'page=' + physical + (link.hash ? '&' + link.hash.slice(1) : '');
+  }
+  const markerIndex = markers.findIndex((m) => Number(m[1]) === physical);
+  const excerpt = (
+    markerIndex < 0
+      ? text
+      : text.slice(
+          markers[markerIndex].index + markers[markerIndex][0].length,
+          markers[markerIndex + 1]?.index,
+        )
+  )
+    .replace(/^\s*\[(?:网页|文件) 第 \d+ [段块]\]/, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const location = text.match(/^\s*\[((?:网页|文件) 第 \d+ [段块])\]/)?.[1];
   const detail = [
     kind,
     metadata.pdfPartial && '部分页面未收录',
@@ -45,12 +88,49 @@ export function sourceReference(source: Chunk | undefined) {
       ? '视觉识别待核'
       : pdfNeedsReview(content) && '识别文字待核',
     typeof publishedDate === 'string' && publishedDate.slice(0, 10),
-    pages.size &&
-      `摘录页 ${[...pages].slice(0, 8).join('、')}${pages.size > 8 ? '…' : ''}`,
+    physical
+      ? '摘录页 ' + physical
+      : pages.size
+        ? `摘录页 ${[...pages].slice(0, 8).join('、')}${pages.size > 8 ? '…' : ''}`
+        : location,
   ]
     .filter(Boolean)
     .join(' · ');
-  return { title, kind, detail, href: link?.href, host: link?.hostname };
+  return {
+    title,
+    kind,
+    detail,
+    href: link?.href,
+    host: link?.hostname,
+    page: physical,
+    excerpt: excerpt.length > 220 ? excerpt.slice(0, 220) + '…' : excerpt,
+  };
+}
+
+// Collect distinct locations under the original number. A chart-only source
+// still appears, while repeated mentions of the same page get one entry.
+export function citationIndex() {
+  const cited = new Map<number, Set<number>>();
+  function remember(id: number, pages: number[] = []) {
+    const known = cited.get(id) ?? new Set<number>();
+    for (const page of pages) known.add(page);
+    cited.set(id, known);
+  }
+  function references(sources: Chunk[]) {
+    return sources.flatMap((source, i) => {
+      const pages = cited.get(i + 1);
+      if (!pages) return [];
+      const [first, ...rest] = pages;
+      return [
+        {
+          id: i + 1,
+          ref: sourceReference(source, first),
+          additionalPages: rest.map((page) => sourceReference(source, page)),
+        },
+      ];
+    });
+  }
+  return { remember, references };
 }
 
 // Only prose contains citations. In code, [1, 2] is data, even when split
@@ -65,7 +145,6 @@ export function prepareAnswerMarkdown(
   let markdown = '';
   let speech = '';
   let cursor = 0;
-  let fence: { marker: string; language: string; body: number } | undefined;
 
   const inferChart =
     !streaming &&
@@ -77,18 +156,37 @@ export function prepareAnswerMarkdown(
     ) &&
     !/^(?: {0,3}(?:`{3,}|~{3,})[ \t]*)?echarts?[ \t]*$/im.test(text);
   let afterChart = false;
-  function addProse(prose: string, beforeChart = false) {
-    const citations =
-      /`+[^`\n]*`+|(?<![!\\])\[(\d+(?:[ \t]*[,，、][ \t]*\d+)*)\](?!\()/g;
-    speech += prose.replace(citations, (match, ids) =>
-      ids && sources.length ? '' : match,
-    );
-    // Protect TeX before Markdown consumes backslashes or turns [n] into a citation.
-    const protectedText = prose.replace(
-      /`+[^\n`]*`+|\\\(([\s\S]{1,3000}?)\\\)|\\\[([\s\S]{1,3000}?)\\\]|\$\$([\s\S]{1,3000}?)\$\$|(?<![\\$])\$(?![\s$])([^$\n]{1,500}?)\$(?![\d$])/g,
+  // Scan the document before splitting on fences. Markdown reference links
+  // can be defined after a code block and must retain their original target.
+  const citations = sources.length ? scanCitations(text) : [];
+  let nextCitation = 0;
+  function addProse(end: number, beforeChart = false) {
+    let cited = '';
+    while (
+      nextCitation < citations.length &&
+      citations[nextCitation].index < end
+    ) {
+      const match = citations[nextCitation++];
+      const before = text.slice(cursor, match.index);
+      speech += before;
+      cited += before;
+      for (const id of match.ids) {
+        for (const page of match.pages.length ? match.pages : [undefined]) {
+          const attr = page === undefined ? '' : ` page="${page}"`;
+          const multi = match.pages.length > 1 ? ' multipage="yes"' : '';
+          cited += `<citation sourceid="${id}"${attr}${multi}>${id}</citation>`;
+        }
+      }
+      cursor = match.end;
+    }
+    const tail = text.slice(cursor, end);
+    speech += tail;
+    cited += tail;
+    // Protect TeX before Markdown consumes its backslashes.
+    const visual = cited.replace(
+      inlineMathOrCode,
       (match, inline, block, display, short) => {
-        if (match.startsWith('`') || (short && !/[a-zA-Z\\_^=]/.test(short)))
-          return match;
+        if (match.startsWith('`') || !isShortMath(short)) return match;
         const tex = inline ?? block ?? display ?? short;
         return (
           '<reportmath mode="' +
@@ -99,55 +197,28 @@ export function prepareAnswerMarkdown(
         );
       },
     );
-    const visual = protectedText.replace(
-      citations,
-      (match, ids: string | undefined) => {
-        if (!ids || !sources.length) return match;
-        return [...new Set(ids.split(/[,，、]/).map((id) => id.trim()))]
-          .map((id) => `<citation sourceid="${id}">${id}</citation>`)
-          .join('');
-      },
-    );
     const rendered = inferChart ? addScenarioChart(visual) : visual;
 
     markdown += foldAdjacentTables(rendered, afterChart, beforeChart);
   }
 
-  function addCode(end: number, after: number, closed: boolean) {
-    if (!fence) return;
-    let body = text.slice(fence.body, end);
-    // Some models put the language on the first line of a bare fence.
-    const standalone =
-      !fence.language && /^\s*echarts?[ \t]*(?:\n|$)/i.exec(body);
-    afterChart = /^echarts?$/i.test(fence.language) || !!standalone;
-    if (afterChart) {
-      if (standalone) body = body.slice(standalone[0].length);
+  for (const { index, end, language, body, closed } of markdownFences(text)) {
+    const chart = language === 'echart';
+    addProse(index, chart);
+    afterChart = chart;
+    if (chart) {
       markdown +=
         !closed && streaming
           ? '```echart-pending\n...\n```'
-          : `\`\`\`echart\n${body.trim()}\n\`\`\``;
+          : '```echart\n' + body.trim() + '\n```';
     } else {
-      const code = text.slice(cursor, after);
+      const code = text.slice(index, end);
       markdown += code;
       speech += code;
     }
-    cursor = after;
-    fence = undefined;
+    cursor = end;
   }
-
-  for (const line of text.matchAll(/^ {0,3}(`{3,}|~{3,})([^\n]*)$/gm)) {
-    const start = line.index!;
-    const after = start + line[0].length;
-    if (!fence) {
-      addProse(text.slice(cursor, start), /^echarts?$/i.test(line[2].trim()));
-      cursor = start;
-      fence = { marker: line[1], language: line[2].trim(), body: after + 1 };
-    } else if (line[1].startsWith(fence.marker) && !line[2].trim()) {
-      addCode(start, after, true);
-    }
-  }
-  if (fence) addCode(text.length, text.length, false);
-  else addProse(text.slice(cursor));
+  if (cursor < text.length) addProse(text.length);
   return { markdown, speech };
 }
 

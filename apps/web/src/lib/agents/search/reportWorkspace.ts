@@ -14,6 +14,8 @@ import {
 } from 'node:fs';
 import { join } from 'node:path';
 import { redactText } from '../../trace.ts';
+import type { Chunk } from '../../types';
+import { reportMarkdown } from '../../utils/reportMarkdown.ts';
 
 function check(condition: unknown): asserts condition {
   if (!condition) throw new Error('Report verification failed');
@@ -256,11 +258,7 @@ export function createReportWorkspace(groups: readonly Lines[]) {
       note('## 全文复核修订第 ' + group + ' 组', items('原问题', issuesBefore));
       saveGroup(group, final, 'revision-' + ++revisions);
     },
-    finish(
-      issues: Lines,
-      notes: Lines = [],
-      withSources: (body: string) => string = (body) => body,
-    ) {
+    finish(issues: Lines, notes: Lines = [], sources: Chunk[] = []) {
       check(status === 'running');
       try {
         check(parts.length === count);
@@ -276,8 +274,8 @@ export function createReportWorkspace(groups: readonly Lines[]) {
           checkpoint('failed');
           throw new Error('Report verification failed');
         }
-        const document = withSources(report);
-        check(document.startsWith(report));
+        // Only the trusted exporter may transform the verified body into links.
+        const document = reportMarkdown(report, sources);
         if (document !== report) write('report.md', document);
         finalReview = read('review.md');
         discardWorkingCopies();

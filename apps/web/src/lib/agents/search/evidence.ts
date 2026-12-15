@@ -1,5 +1,9 @@
 import { evidencePassages, pdfNeedsReview } from '../../utils/pdfEvidence.ts';
-import { isWebUrl, sourceKey } from './researcher/actions/search/evidence';
+import {
+  isWebUrl,
+  selectExcerpt,
+  sourceKey,
+} from './researcher/actions/search/evidence.ts';
 import type { ChatTurnMessage, Chunk } from '@/lib/types';
 import type { ActionOutput, SearchAgentConfig } from './types';
 
@@ -47,8 +51,70 @@ function clip(text: string, size: number) {
   if (text.length <= size) return text;
   const head = text.slice(0, size - 1);
   const boundary = Math.max(head.lastIndexOf('\n'), head.lastIndexOf('。'));
-  if (boundary >= size * 0.65) return head.slice(0, boundary + 1) + '…';
+  if (boundary >= size * 0.65) {
+    // A cut immediately after a new location must not leave an empty page.
+    return (
+      head
+        .slice(0, boundary + 1)
+        .replace(
+          /\n+\[(?:PDF 第 \d+ 页|文件 第 \d+ 块|网页 第 \d+ 段)\](?:\n\[(?:OCR|视觉识别|文字层损坏) 待核\])?\n$/,
+          '',
+        ) + '…'
+    );
+  }
   return head.replace(/(?:[+−-]?[\d,.，]+|[\uD800-\uDBFF])$/, '') + '…';
+}
+
+function fitEvidence({ content, metadata }: Chunk, size: number) {
+  if (content.length <= size) return content;
+  const { query, method, unverified } = metadata;
+  // Search already ranked these passages, then put them back in page order.
+  // A smaller budget needs a fresh ranking, not just the first few pages.
+  if (
+    typeof query === 'string' &&
+    query.trim() &&
+    (!method || method === 'native') &&
+    !unverified &&
+    !pdfNeedsReview(content) &&
+    /^\[PDF 第 [1-9]\d* 页\]\n/.test(content) &&
+    !/^\[(?:文件 第 \d+ 块|网页 第 \d+ 段)\]$/m.test(content)
+  ) {
+    const excerpt = selectExcerpt(content, query, size);
+    if (excerpt) return excerpt;
+  }
+  return clip(content, size);
+}
+
+// The same disclosure can be hosted by both the exchange and a news site.
+// When slots run out, prefer a new record over a mirror. Keep the original
+// URL and order of each selected record, including distinct local files.
+function evidencePool(ranked: Chunk[], limit: number) {
+  if (ranked.length <= limit) return ranked;
+  const seen = new Set<string>();
+  const filings = new Map<string, string[]>();
+  const mirrors = new Set<Chunk>();
+  for (const source of ranked) {
+    const { metadata, content } = source;
+    if (
+      !isWebUrl(metadata.url) ||
+      metadata.evidenceRole ||
+      metadata.unverified ||
+      pdfNeedsReview(content) ||
+      content.length < 60
+    )
+      continue;
+    if (seen.has(content)) mirrors.add(source);
+    seen.add(content);
+    if (!metadata.title || !content.startsWith('[PDF 第 ')) continue;
+    const earlier = filings.get(metadata.title) ?? [];
+    const prefix = content.replace(/…$/, '').trimEnd();
+    if (earlier.some((text) => text.startsWith(prefix))) mirrors.add(source);
+    earlier.push(content);
+    filings.set(metadata.title, earlier);
+  }
+  const spare = Math.max(0, limit - (ranked.length - mirrors.size));
+  const deferred = new Set([...mirrors].slice(spare));
+  return ranked.filter((record) => !deferred.has(record)).slice(0, limit);
 }
 
 // A document can have both native excerpts and unverified transcriptions.
@@ -140,7 +206,7 @@ export function selectEvidence(
   const budget = { speed: 14000, balanced: 28000, quality: 48000 }[mode];
   // Reserve space across rounds before distributing the rest. A long
   // early document must not push out a later filing or opposing result.
-  const pool = ranked.slice(0, limit);
+  const pool = evidencePool(ranked, limit);
   const reserve = Math.min(800, Math.floor(budget / Math.max(pool.length, 1)));
   const allocation = pool.map(({ content }) =>
     Math.min(reserve, content.length),
@@ -177,15 +243,16 @@ export function selectEvidence(
   }
   return pool.map((source, i) => ({
     ...source,
-    content: clip(source.content, allocation[i]),
+    content: fitEvidence(source, allocation[i]),
   }));
 }
 
 // JSON escaping keeps source text, including fake </result> markers, inside its record.
 export function evidenceContext(sources: Chunk[], length?: number) {
   return sources
-    .map(({ content, metadata: m }, i) =>
-      JSON.stringify({
+    .map((source, i) => {
+      const { content, metadata: m } = source;
+      return JSON.stringify({
         index: i + 1,
         title: m.title,
         url: m.url,
@@ -195,10 +262,10 @@ export function evidenceContext(sources: Chunk[], length?: number) {
           pdfNeedsReview(content) || m.method === 'vision' || undefined,
         evidenceType: m.evidenceType ?? 'other',
         retrievalRole: m.evidenceRole,
-        content: length ? clip(content, length) : content,
+        content: length ? fitEvidence(source, length) : content,
       })
         .replace(/</g, '\\u003c')
-        .replace(/>/g, '\\u003e'),
-    )
+        .replace(/>/g, '\\u003e');
+    })
     .join('\n');
 }

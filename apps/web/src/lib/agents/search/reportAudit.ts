@@ -7,13 +7,24 @@ import {
   energyKey,
 } from '../../utils/measurement.ts';
 import type { Chunk } from '@/lib/types';
+import { corroboratedFlows } from './annualFlows.ts';
 import { financialCells } from './financialTables.ts';
 import { evidencePassages } from '../../utils/pdfEvidence.ts';
+import {
+  withoutFences,
+  maskNonProse,
+  scanCitations,
+  replaceCitations,
+} from '../../utils/citations.ts';
+import {
+  claimContext,
+  compatibleScope,
+  commercialMetric,
+  financialWindow,
+  localScope,
+  type ClaimContext,
+} from './claimContext.ts';
 
-const citation =
-  /(?<![!\\])\[(\d+(?:[ \t]*[,，、][ \t]*\d+)*)\](?!\((?![ \t]*(?:PDF\b|第|p(?:age)?\.?\s*\d)))/gi;
-const citedPage =
-  /^[ \t]*[（(]?[ \t]*(?:PDF[ \t]*)?(?:物理[ \t]*)?(?:第[ \t]*(\d+)[ \t]*页|p(?:age)?\.?[ \t]*(\d+)\b)/i;
 const currencies: Record<string, string> = {
   元: 'cny',
   人民币: 'cny',
@@ -28,7 +39,7 @@ const currencies: Record<string, string> = {
 };
 export const normalize = (s: string) => s.normalize('NFKC').replace(/−/g, '-');
 const amountPattern = new RegExp(
-  String.raw`(人民币|美元|USD|CNY|RMB|EUR|HKD|GBP|JPY|US\$|\$)?[ \t]*([+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)[ \t]*(${scalePattern})?[ \t]*(美元|港元|港币|欧元|日元|英镑|人民币|元|吨|台|辆|件|个百分点|%|(?:USD|CNY|RMB|EUR|HKD|GBP|JPY)\b(?!\s*\d)|${electrical})?`,
+  String.raw`(人民币|美元|USD|CNY|RMB|EUR|HKD|GBP|JPY|US\$|\$)?[ \t]*([+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)[ \t]*(${scalePattern})?[ \t]*(美元|港元|港币|欧元|日元|英镑|人民币|元|吨|台|辆|件|座|家(?!庭)|户|架|个百分点|个(?![ \t]*(?:月|季度|小时|工作日|星期|年度))|%|(?:USD|CNY|RMB|EUR|HKD|GBP|JPY)\b(?!\s*\d)|${electrical})?`,
   'gi',
 );
 
@@ -90,6 +101,22 @@ function numeric(s: string) {
   for (const match of text.matchAll(amountPattern)) {
     const [, prefix = '', value, scale = '', suffix = ''] = match;
     if (!prefix && !suffix && !/^[a-z]/i.test(scale)) continue;
+    // 个 is also the counter for months, examples, chapters and other
+    // prose. Count named business objects and explicit table cells only.
+    if (suffix === '个') {
+      const before = text.slice(0, match.index).trimEnd();
+      const after = text.slice(match.index + match[0].length).trimStart();
+      if (
+        !/^[^,;。|\n\d]{0,14}(?:项目|试点|站点|园区|企业|用户|虚拟电厂|数据中心)/.test(
+          after,
+        ) &&
+        !/(?:项目|试点|站点|园区|企业|用户|虚拟电厂|数据中心)(?:数[量目]?|共计|累计|合计|已达|总计|达到|共|为|达|有|约|:|已投运|已建成)*$/.test(
+          before,
+        ) &&
+        !((!before || before.endsWith('|')) && (!after || /^[|\[]/.test(after)))
+      )
+        continue;
+    }
     const raw = match[0].replace(/[,\s]/g, '');
     const shift = scales[scale.toLowerCase()] ?? 0;
     const energy = !prefix && energyKey(value, scale + suffix);
@@ -122,7 +149,7 @@ function numeric(s: string) {
 }
 
 export const tableUnit = new RegExp(
-  `^(?:${scalePattern})?(?:美元|港元|欧元|日元|英镑|元|吨|台|辆|件|个百分点|%|${electrical})$`,
+  `^(?:${scalePattern})?(?:美元|港元|欧元|日元|英镑|元|吨|台|辆|件|座|家|户|架|个|个百分点|%|${electrical})$`,
   'i',
 );
 const tableNumber = /^[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?$/;
@@ -209,8 +236,6 @@ function evidenceNumbers(text: string, needsReview: boolean) {
   }
   return found;
 }
-export const fence = /```[\s\S]*?(?:```|$)/g;
-
 // A figure row has a named series, category, displayed number and unit.
 // Bind the labels when they are explicit. Checking presence of a number
 // alone would accept a swap between two series in the same chart.
@@ -266,7 +291,14 @@ function checkSeries(
 // Interpret a numeric table cell with its column's unit, never its neighbor's.
 function* sentences(markdown: string) {
   let units: string[] = [];
-  const prose = markdown.replace(fence, '\n').replace(/`+[^`\n]*`+/g, '');
+  // Resolve protected spans before splitting sentences. Keep amounts in math
+  // visible to the audit, but never promote a subscript or a link to a citation.
+  const visible = maskNonProse(markdown);
+  const prose = withoutFences(
+    markdown.replace(/[［\[]/g, (mark, index) =>
+      visible[index] === '[' ? mark : ' ',
+    ),
+  ).replace(/`+[^`\n]*`+/g, '');
   for (const row of normalize(prose).split('\n')) {
     if (row.includes('|')) {
       const cells = row
@@ -280,7 +312,9 @@ function* sentences(markdown: string) {
       else if (units.length === cells.length) {
         yield cells
           .map((cell, i) => {
-            const value = cell.replace(citation, '').replace(/\*/g, '').trim();
+            const value = replaceCitations(cell, () => '')
+              .replace(/\*/g, '')
+              .trim();
             return units[i] && tableNumber.test(value)
               ? cell.replace(value, value + units[i])
               : cell;
@@ -303,29 +337,31 @@ function claims(sentence: string) {
   return sentence.split(/(?<=[\])])\s*[,;、]\s*(?=[^;]*\[\d)/);
 }
 
-const unverified =
-  /待核|尚未核实|未经核实|未核验|未经验证|unverified|pending verification/i;
-const period =
-  /(?<!\d)(?:19|20)\d{2}(?!\d|[.,]\d|\s*(?:万|亿|元|%|台|辆|件|吨))/g;
-function singleYear(line: string) {
-  const years = new Set(line.match(period));
-  return years.size === 1 ? [...years][0] : undefined;
+// Compare only attributed verbatim passages. Short quoted names, slogans
+// and paraphrases are not direct quotations.
+function compactQuote(value: string) {
+  return normalize(value).replace(/[\s*_]/g, '');
 }
 
+const unverified =
+  /待核|尚未核实|未经核实|未核验|未经验证|unverified|pending verification/i;
 // Reference codes are literal keys, including their leading zeroes. Restrict
 // this check to requests for file identifiers, not arbitrary prose or dates.
 const identifier = /\b[A-Z][A-Z0-9]{0,23}-\d{3,12}\b/g;
 
 // Preserve unambiguous associations within a sentence even if the same
 // excerpt includes other years, amounts or metrics.
-function observations(text: string) {
-  type Context = { year?: string; metric?: string; segment?: string };
-  const index = new Map<string, Context[]>();
+function observations(text: string, strict: boolean) {
+  const index = new Map<string, ClaimContext[]>();
   for (const sentence of sentences(text)) {
-    const year = singleYear(sentence);
-    for (const { key, metric } of numeric(sentence)) {
+    const scope = strict ? claimContext(sentence) : {};
+    for (const { key, metric, prefix } of numeric(sentence)) {
       const rows = index.get(key) ?? [];
-      rows.push({ year, metric });
+      rows.push({
+        ...(strict ? localScope(scope, prefix) : scope),
+        metric:
+          metric ?? (strict && prefix ? commercialMetric(prefix) : undefined),
+      });
       index.set(key, rows);
     }
   }
@@ -350,55 +386,65 @@ export function createNumberAudit(
       query,
     );
   const numbers = sources.map((source) => {
+    const parts = evidencePassages(source);
+    // Some older uploads have only a document-level review flag. Where
+    // passage markers exist, preserve the verified native portions.
+    if (
+      source.metadata.method === 'ocr' ||
+      (source.metadata.unverified && !parts.some((p) => p.needsReview))
+    )
+      for (const part of parts) part.needsReview = true;
     const cells = financialCells(source);
+    if (!source.metadata.unverified && source.metadata.method !== 'vision')
+      cells.push(...corroboratedFlows(parts, cells));
     const segments = [
       ...new Set(
         cells.flatMap((c) => (c.segment ? [segmentKey(c.segment)] : [])),
       ),
     ];
-    return evidencePassages(source).map(
-      ({ text, page, needsReview }, partIndex) => {
-        const local = cells.filter((c) => c.partIndex === partIndex);
-        // Bind metrics and years to their own columns, never to the entire row.
-        const tableRows = new Set(local.map((c) => c.row));
-        const prose = text
-          .split('\n')
-          .filter((line) => !tableRows.has(line.trim()))
-          .join('\n');
-        const native =
-          (page ?? source.metadata.page) && !needsReview
-            ? prose.replace(
-                /(\d)[ \t]*\n[ \t]*((?:万亿|亿|万|千)?元)(?=[，。；、,;\s]|$)/g,
-                '$1$2',
-              )
-            : prose;
-        const keys = evidenceNumbers(native, needsReview);
-        const index = observations(native);
-        for (const cell of local) {
-          const key = numeric(cell.value + cell.unit)[0]?.key;
-          if (!key) continue;
-          keys.add(key);
-          const contexts = index.get(key) ?? [];
-          contexts.push({
-            year: cell.year,
-            metric: metricBefore(cell.metric),
-            segment: cell.segment && segmentKey(cell.segment),
-          });
-          index.set(key, contexts);
-        }
-        return {
-          page: page ?? source.metadata.page,
-          codes: checkCodes
-            ? new Set(normalize(text).match(identifier))
-            : undefined,
-          needsReview,
-          keys,
-          observations: index,
-          segments,
-          rows: needsReview ? visualRows(text) : [],
-        };
-      },
-    );
+    return parts.map(({ text, page, needsReview }, partIndex) => {
+      const local = cells.filter((c) => c.partIndex === partIndex);
+      // Bind metrics and years to their own columns, never to the entire row.
+      const tableRows = new Set(local.map((c) => c.row));
+      const prose = text
+        .split('\n')
+        .filter((line) => !tableRows.has(line.trim()))
+        .join('\n');
+      const native =
+        (page ?? source.metadata.page) && !needsReview
+          ? prose.replace(
+              /(\d)[ \t]*\n[ \t]*((?:万亿|亿|万|千)?元)(?=[，。；、,;\s]|$)/g,
+              '$1$2',
+            )
+          : prose;
+      const keys = evidenceNumbers(native, needsReview);
+      const index = observations(native, strict);
+      for (const cell of local) {
+        const key = numeric(cell.value + cell.unit)[0]?.key;
+        if (!key) continue;
+        keys.add(key);
+        const contexts = index.get(key) ?? [];
+        contexts.push({
+          year: cell.year,
+          window: financialWindow(cell.label, cell.period),
+          metric: metricBefore(cell.metric),
+          segment: cell.segment && segmentKey(cell.segment),
+        });
+        index.set(key, contexts);
+      }
+      return {
+        page: page ?? source.metadata.page,
+        codes: checkCodes
+          ? new Set(normalize(text).match(identifier))
+          : undefined,
+        needsReview,
+        quote: strict ? compactQuote(text) : '',
+        keys,
+        observations: index,
+        segments,
+        rows: needsReview ? visualRows(text) : [],
+      };
+    });
   });
   const supplied = new Set(numeric(query).map((t) => t.key));
   return (text: string, diagnostics?: string[]) => {
@@ -415,14 +461,11 @@ export function createNumberAudit(
           ))
             issues.add(range);
         }
-        const refs = [...line.matchAll(citation)].flatMap((match) => {
-          const suffix = line.slice(match.index + match[0].length);
-          const pageLabel = suffix.match(citedPage);
-          const page = pageLabel && Number(pageLabel[1] || pageLabel[2]);
-          return match[1].split(/[,，、]/).flatMap((id) => {
-            const index = Number(id) - 1;
+        const refs = scanCitations(line).flatMap(({ ids, pages }) => {
+          return ids.flatMap((id) => {
+            const index = id - 1;
             const parts = numbers[index];
-            const label = '[' + Number(id) + ']';
+            const label = '[' + id + ']';
             if (
               !parts?.length ||
               (strict && sources[index].metadata.evidenceType === 'snippet')
@@ -430,14 +473,16 @@ export function createNumberAudit(
               issues.add(label);
               return [];
             }
-            if (page === null) {
+            if (!pages.length) {
               if (strict && parts.some((part) => part.page))
                 issues.add(label + ' missing PDF page');
               return parts;
             }
-            const located = parts.filter((part) => part.page === page);
-            if (!located.length) issues.add(label + ' p.' + page);
-            return located;
+            return pages.flatMap((page) => {
+              const located = parts.filter((part) => part.page === page);
+              if (!located.length) issues.add(label + ' p.' + page);
+              return located;
+            });
           });
         });
         if (
@@ -447,6 +492,15 @@ export function createNumberAudit(
           !disclosed
         )
           issues.add('unverified transcription');
+        if (strict) {
+          for (const [, raw] of line.matchAll(
+            /(?:原文(?:为|称|写道|指出)?|逐字引用|原话是)[: ]*[“「"]([^”」"\n]{18,500})[”」"]/g,
+          )) {
+            const quote = compactQuote(raw);
+            if (!refs.some((ref) => ref.quote.includes(quote)))
+              issues.add('引文未匹配原文：' + quote.slice(0, 64));
+          }
+        }
         if (checkCodes) {
           for (const code of line.match(identifier) ?? [])
             if (!refs.some((ref) => ref.codes?.has(code))) issues.add(code);
@@ -463,8 +517,11 @@ export function createNumberAudit(
           refs.flatMap((part) => part.rows),
           issues,
         );
-        const year = strict ? singleYear(line) : undefined;
+        const scope = strict ? claimContext(line) : {};
         for (const { label, key, metric, prefix } of numeric(line)) {
+          const claim = strict ? localScope(scope, prefix) : scope;
+          const claimedMetric =
+            metric ?? (strict && prefix ? commercialMetric(prefix) : undefined);
           const support = refs.filter((part) => {
             if (!part.keys.has(key)) return false;
             const observations = part.observations.get(key);
@@ -489,8 +546,10 @@ export function createNumberAudit(
               !observations ||
               observations.some(
                 (item) =>
-                  (!year || !item.year || item.year === year) &&
-                  (!metric || !item.metric || item.metric === metric) &&
+                  compatibleScope(claim, item) &&
+                  (!claimedMetric ||
+                    !item.metric ||
+                    item.metric === claimedMetric) &&
                   (!segment || !item.segment || item.segment === segment),
               )
             );
@@ -648,7 +707,7 @@ export function omitUnverifiedAmounts(
   return { content, notes };
 }
 
-function titleKey(text: string) {
+export function titleKey(text: string) {
   return normalize(text)
     .trim()
     .replace(/^#+\s*/, '')
@@ -662,10 +721,7 @@ function titleKey(text: string) {
 }
 
 export function hasCitation(text: string) {
-  return !!text
-    .replace(fence, '')
-    .replace(/`+[^`\n]*`+/g, '')
-    .match(citation);
+  return scanCitations(text).length > 0;
 }
 
 // Check the exact assigned heading sequence. Extra subheadings are allowed,
@@ -676,9 +732,10 @@ export function outlineIssues(
   outline: string[],
   query = '',
 ) {
-  const prose = text
-    .replace(fence, '')
-    .replace(/\[\[VANE_(?:FORECAST|FIGURE_[A-Z])\]\]/g, '');
+  const prose = withoutFences(text).replace(
+    /\[\[VANE_(?:FORECAST|FIGURE_[A-Z])\]\]/g,
+    '',
+  );
   const issues = [];
   const heads = [
     ...prose.matchAll(/^ {0,3}#{1,6}[ \t]+(.+?)[ \t]*#*[ \t]*$/gm),
@@ -690,7 +747,7 @@ export function outlineIssues(
       .trim()
       .replace(/\*/g, '')
       .match(/^\d+(?:\.\d+)+(?=\s)/)?.[0];
-  for (const line of query.replace(fence, '').split('\n')) {
+  for (const line of withoutFences(query).split('\n')) {
     const head = line.match(/^(#{1,6})[ \t]+(.+)$/);
     if (head && head[1].length <= 2) {
       parent = head[1] === '##' ? titleKey(head[2]) : '';
@@ -723,9 +780,8 @@ export function outlineIssues(
         JSON.stringify(required),
     );
   const body = (value: string) =>
-    value
+    replaceCitations(value, () => '')
       .replace(/^\s*#{1,6}[ \t]+.*$/gm, '')
-      .replace(citation, '')
       .trim();
   if (!/\p{L}/u.test(body(prose))) issues.push('No substantive prose');
   const perSection =

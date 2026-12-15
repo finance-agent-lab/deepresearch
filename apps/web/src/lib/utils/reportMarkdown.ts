@@ -1,46 +1,69 @@
 import type { Chunk } from '../types';
-import { sourceReference } from './answerMarkdown.ts';
+import { citationIndex, sourceReference } from './answerMarkdown.ts';
+import { markdownFences, replaceCitations } from './citations.ts';
 
-// Escape untrusted source labels before placing them in a Markdown link.
+// Keep labels and destinations separate. Angle brackets allow parentheses in
+// signed URLs, and an escaped pipe keeps table cells intact.
 const label = (s: string) =>
   s.replace(/\s+/g, ' ').replace(/[\\\[\]*_`<>!|~]/g, '\\$&');
+const link = (name: string, url: string) =>
+  '[' + name + '](<' + url.replaceAll('|', '%7C') + '>)';
 
-// The raw answer is the durable document. Never serialize presentation HTML,
-// infer charts from tables or renumber the original one-based citations.
+export function linkedCitation(
+  id: number,
+  source: Chunk | undefined,
+  pages: number[] = [],
+) {
+  const number = '[' + id + ']';
+  const links = (pages.length ? pages : [undefined]).flatMap((page) => {
+    const ref = sourceReference(source, page);
+    if (!ref?.href) return [];
+    return [link(number + (pages.length > 1 ? ' p.' + page : ''), ref.href)];
+  });
+  return links.join('') || number;
+}
+
+// The original response stays in history. Only the exported copy receives
+// links. An ID is always the one-based position in the original source block.
 export function reportMarkdown(raw: string, sources: Chunk[]) {
-  const cited = new Set<number>();
-  const prose = raw.replace(
-    /^ {0,3}(`{3,}|~{3,})[ \t]*([^\n]*)\n([\s\S]*?)^ {0,3}\1[ \t]*$/gm,
-    (_, _fence, language: string, body: string) => {
-      if (/^echarts?$/i.test(language.trim())) {
-        try {
-          const ids = JSON.parse(body)?.sourceIndices;
-          if (Array.isArray(ids))
-            for (const id of ids) if (Number.isInteger(id)) cited.add(id);
-        } catch {
-          // A legacy unparseable code block remains intact in the export.
-        }
-      }
-      return '\n';
-    },
-  );
-  for (const match of prose.matchAll(
-    /`+[^`\n]*`+|(?<![!\\])\[(\d+(?:[ \t]*[,，、][ \t]*\d+)*)\](?!\()/g,
-  ))
-    if (match[1])
-      for (const id of match[1].split(/[,，、]/)) cited.add(Number(id));
+  if (!sources.length) return raw;
+  const { remember, references } = citationIndex();
+  for (const { language, body } of markdownFences(raw)) {
+    if (language !== 'echart') continue;
+    try {
+      const ids = JSON.parse(body)?.sourceIndices;
+      if (Array.isArray(ids))
+        for (const id of ids) if (Number.isInteger(id)) remember(id);
+    } catch {
+      // A legacy unparseable code block remains intact in the export.
+    }
+  }
+  const article = replaceCitations(raw, ({ ids, pages, end }, original) => {
+    for (const id of ids) remember(id, pages);
+    const links = ids.map((id) => linkedCitation(id, sources[id - 1], pages));
+    const result = links.some((item) => item.startsWith('[['))
+      ? links.join('')
+      : original;
+    // For a local attachment [1](p.9) must not become a relative link.
+    return raw[end] === '(' && !result.endsWith(')') ? result + ' ' : result;
+  });
 
-  const rows = sources.flatMap((source, i) => {
-    if (!cited.has(i + 1)) return [];
-    const prefix = '- **[' + (i + 1) + ']** ';
-    const ref = sourceReference(source);
-    if (!ref) return [prefix + '来源待核'];
-    const name = ref.href
-      ? '[' + label(ref.title) + '](<' + ref.href + '>)'
-      : label(ref.title.split(/[\\/]/).pop() || '上传文件');
-    return [prefix + name + ' · ' + label(ref.detail)];
+  const rows = references(sources).map(({ id, ref, additionalPages }) => {
+    const prefix = '- **[' + id + ']** ';
+    if (!ref) return prefix + '来源待核';
+    const name = ref.href ? link(label(ref.title), ref.href) : label(ref.title);
+    const detail = additionalPages
+      .map((location) => {
+        if (!location) return '页码待核';
+        const text = '第 ' + location.page + ' 页';
+        return location.href ? link(text, location.href) : text;
+      })
+      .join('、');
+    return (
+      prefix + [name, label(ref.detail), detail].filter(Boolean).join(' · ')
+    );
   });
   return rows.length
-    ? raw + '\n\n---\n\n## 正文及图表引用资料\n\n' + rows.join('\n') + '\n'
-    : raw;
+    ? article + '\n\n---\n\n## 正文及图表引用资料\n\n' + rows.join('\n') + '\n'
+    : article;
 }

@@ -6,6 +6,7 @@ import { and, eq } from 'drizzle-orm';
 import db from '@/lib/db';
 import { messages } from '@/lib/db/schema';
 import {
+  citationIndex,
   prepareAnswerMarkdown,
   sourceReference,
 } from '@/lib/utils/answerMarkdown';
@@ -65,7 +66,7 @@ function chart(
   code: string,
   sources: Chunk[],
   index: number,
-  cited: Set<number>,
+  remember: (id: number) => void,
 ) {
   const parsed = parseChart(code, sources);
   if (!parsed.data)
@@ -88,7 +89,7 @@ function chart(
       animation: false,
     });
     const svg = instance.renderToSVGString();
-    refs.forEach((id) => cited.add(id));
+    refs.forEach((id) => remember(id));
     return (
       <figure key={index}>
         <figcaption>
@@ -101,7 +102,7 @@ function chart(
           {refs.map((id) => {
             const ref = sourceReference(sources[id - 1]);
             return (
-              <a key={id} href={ref?.href}>
+              <a key={id} href={ref && (ref.href || '#source-' + id)}>
                 [{id}] {ref?.kind || '来源待核'}　
               </a>
             );
@@ -118,12 +119,12 @@ function report(raw: string, sources: Chunk[], query: string) {
   // Only the selected answer is rendered. Exclude thinking and untrusted raw HTML.
   const clean = raw
     .replace(/<think>[\s\S]*?(?:<\/think>|$)/gi, '')
-    .replace(/<(?=[a-zA-Z!/])/g, '&lt;')
+    .replace(/<(?=[a-zA-Z!/])(?!https?:\/\/[^<>\s]+>)/gi, '&lt;')
     .trim();
   const cover = /^#{1,3}\s*封面页\s*(?:\n|$)/.test(clean);
   const { markdown } = prepareAnswerMarkdown(clean, sources, false, query);
   let number = 0;
-  const cited = new Set<number>();
+  const { remember, references } = citationIndex();
   function render(text: string) {
     return renderToStaticMarkup(
       <Markdown
@@ -132,15 +133,19 @@ function report(raw: string, sources: Chunk[], query: string) {
           overrides: {
             reportmath: { component: ReportMath },
             citation: {
-              component: ({ sourceid }) => {
+              component: ({ sourceid, page, multipage }) => {
                 const id = Number(sourceid);
-                const ref = sourceReference(sources[id - 1]);
+                const ref = sourceReference(
+                  sources[id - 1],
+                  page === undefined ? undefined : Number(page),
+                );
                 if (!ref) return <sup className="check">[{id} 来源待核]</sup>;
-                cited.add(id);
+                remember(id, ref.page ? [ref.page] : []);
                 return (
                   <sup>
-                    <a href={ref.href}>
+                    <a href={ref.href || '#source-' + id}>
                       [{id}
+                      {multipage === 'yes' && ref.page && ' p.' + ref.page}
                       {ref.kind === '搜索摘要' && ' 摘要'}]
                     </a>
                   </sup>
@@ -155,7 +160,7 @@ function report(raw: string, sources: Chunk[], query: string) {
             if (node.type === RuleType.codeBlock && node.lang === 'echart') {
               number++;
               try {
-                return chart(node.text, sources, number, cited);
+                return chart(node.text, sources, number, remember);
               } catch {
                 return (
                   <p className="check">
@@ -188,24 +193,31 @@ function report(raw: string, sources: Chunk[], query: string) {
         render(markdown.slice(split))
       : render(markdown);
   // Keep original IDs even if only a sparse subset of search results was cited.
-  const references = cited.size
+  const rows = references(sources);
+  const appendix = rows.length
     ? renderToStaticMarkup(
         <section className="references">
           <h2>正文及图表引用资料</h2>
-          {[...cited]
-            .sort((a, b) => a - b)
-            .map((id) => {
-              const ref = sourceReference(sources[id - 1]);
-              return (
-                <p key={id}>
-                  <strong>
-                    [{id}] {ref?.title || '来源待核'}
-                  </strong>
-                  <small>{ref?.detail}</small>
-                  {ref?.href && <a href={ref.href}>{ref.href}</a>}
-                </p>
-              );
-            })}
+          {rows.map(({ id, ref, additionalPages }) => {
+            return (
+              <p key={id} id={'source-' + id}>
+                <strong>
+                  [{id}] {ref?.title || '来源待核'}
+                </strong>
+                <small>{ref?.detail}</small>
+                {ref?.href && <a href={ref.href}>{ref.href}</a>}
+                {additionalPages.length > 0 && (
+                  <small>
+                    {additionalPages.map((location, i) => (
+                      <a key={i} href={location?.href}>
+                        第 {location?.page} 页　
+                      </a>
+                    ))}
+                  </small>
+                )}
+              </p>
+            );
+          })}
         </section>,
       )
     : '';
@@ -214,7 +226,7 @@ function report(raw: string, sources: Chunk[], query: string) {
     css +
     '</style><body>' +
     article +
-    references +
+    appendix +
     '</body></html>'
   );
 }

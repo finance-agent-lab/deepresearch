@@ -409,6 +409,8 @@ try {
     const pdf = await post('/api/report', ids);
     const bytes = Buffer.from(await pdf.arrayBuffer());
     assert.equal(bytes.toString('ascii', 0, 5), '%PDF-');
+    const { verifyReportLinks } = await import('./report-links.mjs');
+    await verifyReportLinks(dir, post);
     assert.equal(calls.filter((p) => p === '/v1/chat/completions').length, 5);
     assert.equal(calls.filter((p) => p === '/v1/embeddings').length, 0);
     const trace = events

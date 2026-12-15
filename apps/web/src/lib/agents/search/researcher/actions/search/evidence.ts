@@ -151,7 +151,18 @@ export function mixSources(
   return output;
 }
 
-type Passage = { text: string; location: string; order: number; score: number };
+type Passage = {
+  text: string;
+  location: string;
+  order: number;
+  score: number;
+  header?: Passage;
+};
+
+// A first pass can end a native excerpt immediately after the table header.
+// Keep the explicit unit and year columns with the following same-page row.
+const tableHeader =
+  /(?:^|\n)单位[：:][ \t]*(?:人民币)?(?:万|亿|千|百万)?元(?:\n(?:项目|指标|科目)?[ \t|]*(?:(?:19|20)\d\d[ \t]*年[ \t|]*){2,})?$/;
 
 // Require a dated operating scale in the same sentence as the business it
 // describes. A nationwide total or a planned deployment is not an issuer count.
@@ -187,6 +198,7 @@ function queryTerms(question: string) {
     words.add('应收账款');
   }
   if (segment.test(question)) {
+    words.add('主营业务');
     words.add('分产品');
     words.add('分行业');
     words.add('营业收入');
@@ -238,6 +250,18 @@ export function selectExcerpt(
       );
     const filingText = filing && page && !review ? text.replace(/\s/g, '') : '';
     const rowLabels = filingText && /\d[,.]\d/.test(text) ? filingText : '';
+    // The income panel can share a unit with year-end balances. Its final
+    // earnings label may wrap onto the next page, while the reconstructed
+    // revenue row alone has neither the denomination nor that context.
+    const annualRevenue =
+      annual &&
+      /单位[:：](?:人民币)?(?:千|万|百万|亿)?元/.test(rowLabels) &&
+      /(?:(?:19|20)\d{2}年(?:度)?){2}/.test(rowLabels) &&
+      /营业收入[\d,.]/.test(rowLabels);
+    // Keep the issuer's short identification block when the query includes
+    // its trading code. Repeated running titles need no such preference.
+    const ticker =
+      annual && filingText.match(/证券代码[:：](\d{6})(?!\d)/)?.[1];
     // Repeated filing headers otherwise outscore the tables inside them.
     const tableScore =
       (wantsSegment &&
@@ -246,12 +270,14 @@ export function selectExcerpt(
         ? 6
         : 0) +
       (wantsCash && /经营活动产生的现金流量净额/.test(rowLabels) ? 5 : 0) +
-      (/营业收入/.test(rowLabels) && /净利润/.test(rowLabels) ? 4 : 0) +
+      (annualRevenue || (/营业收入/.test(rowLabels) && /净利润/.test(rowLabels))
+        ? 4
+        : 0) +
       (/营业收入[\d,.]+(?:万|亿)?元/.test(rowLabels) &&
       /归母净利润/.test(rowLabels)
         ? 4
         : 0);
-    const passage = {
+    const passage: Passage = {
       text,
       location: [page || '[网页 第 ' + start + ' 段]', review]
         .filter(Boolean)
@@ -260,12 +286,21 @@ export function selectExcerpt(
       score:
         matches +
         tableScore +
+        (ticker && terms.includes(ticker) ? 2 : 0) +
         (asksVisual && review.startsWith('[视觉识别 待核]') ? 1 : 0) +
         (numeric && matches ? 0.5 : 0) +
         (matches && /^(?:表格 |续表 \[PDF 第 \d+ 页\] 表头 )\|/m.test(text)
           ? 0.6
           : 0),
     };
+    const previous = passages.at(-1);
+    if (
+      filingText &&
+      previous?.location === page &&
+      tableHeader.test(previous.text) &&
+      /^(?:表格\s*\||经营活动|营业收入|归属于|净利润|研发)/.test(text)
+    )
+      passage.header = previous;
     passages.push(passage);
     if (annual && filingText) {
       if (hasOperatingCount(filingText)) nominate('operations', passage);
@@ -366,20 +401,26 @@ export function selectExcerpt(
   const preferred = new Set(
     highlights.has('operations') ? highlights.values() : [],
   );
-  const selected = passages
-    .sort(
-      (a, b) =>
-        Number(preferred.has(b)) - Number(preferred.has(a)) ||
-        b.score - a.score ||
-        a.order - b.order,
-    )
-    .filter(({ text, location }) => {
-      const size = text.length + location.length + 3;
-      if (size > remaining) return false;
-      remaining -= size;
-      return true;
-    });
-  return selected
+  const cash = highlights.get('cash');
+  if (cash && cashFlow.test(question)) preferred.add(cash);
+  const selected = new Set<Passage>();
+  const size = (p: Passage) => p.text.length + p.location.length + 3;
+  for (const passage of passages.sort(
+    (a, b) =>
+      Number(preferred.has(b)) - Number(preferred.has(a)) ||
+      b.score - a.score ||
+      a.order - b.order,
+  )) {
+    if (selected.has(passage)) continue;
+    const { header } = passage;
+    const cost =
+      size(passage) + (header && !selected.has(header) ? size(header) : 0);
+    if (cost > remaining) continue;
+    remaining -= cost;
+    if (header) selected.add(header);
+    selected.add(passage);
+  }
+  return [...selected]
     .sort((a, b) => a.order - b.order)
     .map(({ location, text }) => location + '\n' + text)
     .join('\n\n');

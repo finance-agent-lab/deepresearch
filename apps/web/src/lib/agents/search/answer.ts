@@ -1,7 +1,8 @@
 import { evidenceContext, recentHistory } from './evidence';
 import { chartIssues, writeReport } from './reportWriter';
 import { getWriterPrompt } from '@/lib/prompts/search/writer';
-import { createNumberAudit, fence, hasCitation } from './reportAudit';
+import { maskNonProse } from '../../utils/citations.ts';
+import { createNumberAudit, hasCitation } from './reportAudit';
 import type { Message, Chunk } from '@/lib/types';
 import type { StreamTextOutput } from '@/lib/models/types';
 import { traceEvent } from '@/lib/trace';
@@ -75,7 +76,7 @@ async function* answer(
     if (!sources.length) {
       // Reject invented footnotes in prose while leaving code and indexed
       // expressions such as arr[0] and user-provided references untouched.
-      const prose = content.replace(fence, '').replace(/`+[^`\n]*`+/g, '');
+      const prose = maskNonProse(content);
       if (
         !hasCitation(input.followUp) &&
         /(?:[\u3400-\u9fff。，.]|\p{L} )\[\d+(?:[,，、 ]+\d+)*\](?=[\s，。,.!?]|$)/u.test(
