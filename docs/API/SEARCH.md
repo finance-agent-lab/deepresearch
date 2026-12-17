@@ -86,15 +86,13 @@ The API accepts a JSON object in the request body, where you define the enabled 
     "providerId": "env-openai",
     "key": "gpt-6.2-sol"
   },
-  "deepResearch": false,
-  "optimizationMode": "speed",
   "sources": ["web"],
-  "query": "What is Vane",
+  "query": "Urban heat islands",
   "history": [
     ["human", "Hi, how are you?"],
     ["assistant", "I am doing well, how can I help you today?"]
   ],
-  "systemInstructions": "Focus on providing technical details about Vane's architecture.",
+  "systemInstructions": "Compare measured outcomes in different climates.",
   "stream": false
 }
 ```
@@ -104,13 +102,13 @@ Use the exact `providerId` and chat model key returned by `/api/providers`. Envi
 ### Request Parameters
 
 - **`chatModel`** requires the configured `providerId` and model `key`.
-- **`deepResearch`** defaults to false. Set it to true for a multi-step report with Quality budgets, an explicit outline, evidence checks and review. The report flow also activates automatically for report requests. Provide at least one enabled source. Attachment-only questions use `/api/chat` and selected file IDs.
+- **`deepResearch`** defaults to true in both chat and search. Even a one-word topic starts a multi-step report with a Quality budget, issue-specific research questions, evidence checks and review. Longer reports can involve multiple paid calls. Explicitly set this field to false to use the legacy ordinary answer path. Explicit report requests still start a report. Provide at least one enabled source. Attachment-only questions use `/api/chat` and selected file IDs.
 
 - **`sources`** (array, required): Which search sources to enable. Available values:
 
   - `web`, `academic`, `discussions`.
 
-- **`optimizationMode`** (string, optional): Specifies the optimization mode to control the balance between performance and quality. Available modes:
+- **`optimizationMode`** only sets the budget when `deepResearch` is false. It then defaults to `speed`. Supported values are
 
   - `speed`: Prioritize speed and return the fastest answer.
   - `balanced`: Provide a balanced answer with good speed and reasonable quality.

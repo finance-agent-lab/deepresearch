@@ -10,62 +10,23 @@ If you want implementation details, see [CONTRIBUTING.md](../../CONTRIBUTING.md)
 
 When you send a message in the UI, the app calls `POST /api/chat`.
 
-At a high level, we do three things:
+The UI requests a researched report for each new message, follow-up or regeneration. Both HTTP endpoints default to deep research, including when the client supplies only an optimization budget.
 
-1. Classify the question and decide what to do next.
-2. Run research and widgets in parallel.
-3. Write the final answer and include citations.
+## From topic to research questions
 
-## Classification
+The planner resolves a short question using relevant conversation context. For full public research it selects a method, states the scope and pairs each substantive chapter with a comparison, a competing possibility and a way to test it. The visible agenda describes what will be investigated. An explicit outline and restrictions on sources take priority.
 
-Before searching or answering, we run a classification step.
+## Retrieval and analysis
 
-This step decides things like:
+The search stage combines the initial plan with follow-up questions suggested by gaps in the original documents. It checks quotations against the current evidence and renumbers sources only before the final evidence map is built. Local-only tasks use the uploaded files. The planner for a mixed request stops public searches before inspecting their private text.
 
-- Whether we should do research for this question
-- Whether we should show any widgets
-- How to rewrite the question into a clearer standalone form
+The writer distinguishes verbatim passages from hypotheses. A preliminary synthesis ties each inference to the relevant chapter and source records. Chapters are written in groups, then checked for coverage, unsupported amounts, citation pages, chart consistency and developed prose. An independent pass of the same model reviews the manuscript against the evidence, identifying the exact lines that contain the findings and their interpretation. A short requested answer can use fewer stages.
 
-## Widgets
+## Publication and API compatibility
 
-Widgets are small, structured helpers that can run alongside research.
+The UI publishes text only after verification. It can show the research timeline while generation is in progress. Completed reports include downloadable Markdown, citations and review metadata. The search endpoint also supports streaming. See the [Search API](../API/SEARCH.md) for field names and events.
 
-Examples include weather, stocks, and simple calculations.
-
-If a widget is relevant, we show it in the UI while the answer is still being generated.
-
-Widgets are helpful context for the answer, but they are not part of what the model should cite.
-
-## Research
-
-If research is needed, we gather information in the background while widgets can run.
-
-Depending on configuration, research may include web lookup and searching user uploaded files.
-
-## Answer generation
-
-Once we have enough context, the chat model generates the final response.
-
-You can control the tradeoff between speed and quality using `optimizationMode`:
-
-- `speed`
-- `balanced`
-- `quality`
-
-## How citations work
-
-We prompt the model to cite the references it used. The UI then renders those citations alongside the supporting links.
-
-## Search API
-
-If you are integrating Vane into another product, you can call `POST /api/search`.
-
-It returns:
-
-- `message`: the generated answer
-- `sources`: supporting references used for the answer
-
-You can also enable streaming by setting `stream: true`.
+API integrations that explicitly disable deep research can use the earlier classifier and widgets for ordinary questions. The speed, balanced and quality budgets only control that path. The classifier still routes explicit requests for reports to the report writer.
 
 ## Image and video search
 

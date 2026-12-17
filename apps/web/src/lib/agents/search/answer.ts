@@ -65,6 +65,7 @@ async function* answer(
     let content = '';
     for await (const part of input.config.llm.streamText({
       messages: [...messages],
+      atomic: !!sources.length,
     })) {
       const finish = part.additionalInfo?.finishReason;
       if (finish && finish !== 'stop')

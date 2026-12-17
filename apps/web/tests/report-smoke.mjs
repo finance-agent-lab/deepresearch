@@ -87,7 +87,8 @@ const endpoint = createServer(async (req, res) => {
           ? ['样本销售额为100亿元[1]。']
           : [
               '## 市场规模\n\n',
-              '2024年样本市场销售额为100亿元[1]。\n\n',
+              '2024年样本市场销售额为100亿元[1]。这项观测可以作为条件测算的起点，但它只描述样本，缺少同期总体抽样框架，不能把样本份额外推到全国。需要先核实样本边界和口径，再讨论哪些变化来自需求、哪些来自价格。\n\n',
+              '各情景只改变假设的增长路径。如果增长来自单价提升而销量停滞，收入上升便不足以证明用户扩大。反过来，降价也可能抵消新增销量。下一期应比较同一客户群的购买数量和平均支付价格，验证原来的判断是否仍然成立。\n\n',
               '[[VANE_FORECAST]]',
             ];
     for (const content of chunks) {
@@ -115,53 +116,106 @@ const endpoint = createServer(async (req, res) => {
   const props = schema.schema.properties;
   if (props.decisions && failure === 'decision')
     return json({ error: { message: 'fixture-private-secret' } }, 429);
-  const result = props.decisions
-    ? {
-        decisions: [
-          { index: 1, role: 'support', quote: fixtureText, anchors: [] },
-        ],
-      }
-    : props.classification
+  const result = props.figures
+    ? { figures: [] }
+    : props.chapterChecks
       ? {
-          classification: {
-            skipSearch: false,
-            personalSearch: true,
-            academicSearch: false,
-            discussionSearch: false,
-            showStockWidget: false,
-            showCalculationWidget: false,
-            showWeatherWidget: false,
-          },
-          standaloneFollowUp: '附件的销售额是多少',
+          edits: [],
+          notes: ['同一口径下的条件测算。'],
+          blockers: [],
+          chapterChecks: [
+            {
+              line: 3,
+              finding: '基期取自样本',
+              limitation: '覆盖范围不完整',
+              treatment: 'analysis',
+              interpretationLine: 5,
+              interpretation: '区分单价与购买量',
+            },
+          ],
         }
-      : props.coverage
+      : props.decisions
         ? {
-            coverage: [
-              { sectionIndex: 1, sourceIndex: 1, quote: fixtureText, gap: '' },
+            decisions: [
+              { index: 1, role: 'support', quote: fixtureText, anchors: [] },
             ],
-            ...(props.queries ? { queries: [] } : {}),
           }
-        : props.facts
+        : props.classification
           ? {
-              facts: [
-                {
-                  subject: '样本',
-                  metric: '销售额',
-                  sourceIndex: 1,
-                  passageIndex: 1,
-                },
-              ],
-              forecast: fixtureForecast,
+              classification: {
+                skipSearch: false,
+                personalSearch: true,
+                academicSearch: false,
+                discussionSearch: false,
+                showStockWidget: false,
+                showCalculationWidget: false,
+                showWeatherWidget: false,
+              },
+              standaloneFollowUp: '附件的销售额是多少',
             }
-          : {
-              topic: '样本',
-              market: '市场规模',
-              industry: '样本行业',
-              filings: [],
-              checks: [],
-              sections: ['市场规模'],
-              forecastRequested: true,
-            };
+          : props.coverage
+            ? {
+                coverage: [
+                  {
+                    sectionIndex: 1,
+                    sourceIndex: 1,
+                    quote: fixtureText,
+                    gap: '',
+                  },
+                ],
+                ...(props.queries ? { queries: [] } : {}),
+              }
+            : props.facts
+              ? {
+                  facts: [
+                    {
+                      subject: '样本',
+                      metric: '销售额',
+                      sourceIndex: 1,
+                      passageIndex: 1,
+                      sectionIndex: 1,
+                      role: 'supporting',
+                    },
+                  ],
+                  forecast: fixtureForecast,
+                  synthesis: {
+                    answer: '只能进行条件测算',
+                    tension: '缺少全行业抽样',
+                    chapters: [
+                      {
+                        sectionIndex: 1,
+                        finding: '存在样本基期',
+                        explanation: '样本覆盖有限',
+                        challenge: '量价背离',
+                        implication: '需要客户明细',
+                        sourceIndices: [1],
+                      },
+                    ],
+                  },
+                }
+              : {
+                  design: {
+                    question: '如何判断样本市场增长？',
+                    scope: '仅看附件',
+                    method: 'industry',
+                    chapters: [
+                      {
+                        question: '什么可以当作基期？',
+                        comparison: '同一样本',
+                        alternative: '价格变化',
+                        evidence: '基期记录',
+                        query: '样本行业',
+                      },
+                    ],
+                  },
+                  topic: '样本',
+                  market: '市场规模',
+                  industry: '样本行业',
+                  filings: [],
+                  checks: [],
+                  sections: ['市场规模'],
+                  forecastRequested: true,
+                };
   res.writeHead(200, { 'Content-Type': 'application/json' });
   res.end(
     JSON.stringify({
@@ -320,7 +374,7 @@ try {
         ...ids,
         content: '仅基于上传文件，做三情景市场规模预测。',
       },
-      deepResearch: true,
+      // A legacy budget without an opt-out still takes the full research path.
       optimizationMode: 'speed',
       files: [files[0].fileId],
       chatModel,
@@ -339,6 +393,14 @@ try {
       const timeline = page.getByRole('list', { name: '执行时间线' });
       await timeline.waitFor();
       assert.match(await timeline.innerText(), /撰写报告/);
+      const agenda = timeline.getByRole('button', { name: /分析问题/ });
+      await agenda.click();
+      assert.match(await timeline.innerText(), /如何判断样本市场增长/);
+      await agenda.click();
+      assert.equal(
+        await page.getByRole('button', { name: /选择研究模式/ }).count(),
+        0,
+      );
       await page
         .getByRole('button', { name: /正在撰写报告.*收起执行时间线/ })
         .click();
@@ -372,7 +434,7 @@ try {
     );
     assert.deepEqual(
       progress.map((p) => p.stage),
-      ['evidence', 'draft', 'review', 'publish'],
+      ['evidence', 'figures', 'draft', 'review', 'publish'],
     );
     assert.ok(!blocks.some((b) => ['progress', 'heartbeat'].includes(b.type)));
     const sources = blocks.find((b) => b.type === 'source').data;
@@ -395,7 +457,7 @@ try {
     const summary = JSON.parse(await read('run.json'));
     assert.equal(summary.status, 'completed');
     assert.equal(summary.writeErrors, 0);
-    assert.equal(summary.modelCalls, 5);
+    assert.equal(summary.modelCalls, 7);
     assert.equal(await read('answer.md'), text);
     assert.equal(await read('report.md'), markdown);
     await assert.rejects(read('report-review.md'), { code: 'ENOENT' });
@@ -411,7 +473,7 @@ try {
     assert.equal(bytes.toString('ascii', 0, 5), '%PDF-');
     const { verifyReportLinks } = await import('./report-links.mjs');
     await verifyReportLinks(dir, post);
-    assert.equal(calls.filter((p) => p === '/v1/chat/completions').length, 5);
+    assert.equal(calls.filter((p) => p === '/v1/chat/completions').length, 7);
     assert.equal(calls.filter((p) => p === '/v1/embeddings').length, 0);
     const trace = events
       .trim()
@@ -559,7 +621,7 @@ try {
       await page.reload();
       await button.waitFor({ state: 'visible' });
       assert.equal(await summary.count(), 0);
-      assert.equal(calls.filter((p) => p === '/v1/chat/completions').length, 5);
+      assert.equal(calls.filter((p) => p === '/v1/chat/completions').length, 7);
     } finally {
       await browser.close();
     }

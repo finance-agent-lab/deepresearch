@@ -42,7 +42,7 @@ function history(messages: Message[]) {
 export async function researchTools(
   client: OpenAI,
   model: string,
-  { messages, tools = [], options }: GenerateTextInput,
+  { messages, tools = [], options, signal }: GenerateTextInput,
 ): Promise<GenerateTextOutput> {
   const request: OpenAI.Responses.ResponseCreateParamsNonStreaming = {
     model,
@@ -59,7 +59,7 @@ export async function researchTools(
   const record = traceModel('research_tools', request);
   let usage;
   try {
-    const result = await client.responses.create(request);
+    const result = await client.responses.create(request, { signal });
     if (result.usage)
       usage = {
         prompt_tokens: result.usage.input_tokens,

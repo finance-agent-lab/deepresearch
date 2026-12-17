@@ -1,4 +1,11 @@
 import { pdfPartial, reviewLabel } from '../../../../../utils/pdfEvidence.ts';
+import {
+  authority,
+  publicationHint,
+  statisticalRelease,
+  storyTitle,
+  webTableExtract,
+} from './webQuality.ts';
 import type { SearxngSearchResult } from '@/lib/searxng';
 import type { Chunk } from '@/lib/types';
 import type { PdfSummary } from '@vane/pdf';
@@ -70,22 +77,30 @@ const segment =
 const cashFlow = /现金流|回款|cash flow/i;
 
 // A ranking hint only. Neither a domain nor the presence of a PDF verifies a claim.
-function disclosureWeight({ metadata }: Chunk) {
-  const { hostname, pathname } = new URL(metadata.url);
-  const official =
-    /(?:^|\.)(?:gov(?:\.cn|\.hk|\.uk)?|cninfo\.com\.cn|sse\.com\.cn|szse\.cn|bse\.cn|hkexnews\.hk)$/i.test(
-      hostname,
-    );
+function disclosureWeight({ metadata, content }: Chunk) {
+  const { pathname } = new URL(metadata.url);
+  const official = authority(metadata.url);
   const filing = disclosure.test(metadata.title);
   const base = (official ? 0.15 : 0) + (filing ? 0.06 : 0);
-  if (!disclosure.test(metadata.query ?? '')) return base;
-  const year = metadata.query.match(/\b(?:19|20)\d{2}\b/)?.[0];
+  // One dated search should not fill up with the same month of previous
+  // years. Keep historical results eligible for explicitly comparative work.
+  const years = metadata.query?.match(/\b(?:19|20)\d{2}\b/g) ?? [];
+  const dates = [
+    metadata.title,
+    metadata.publishedDate,
+    content.match(/^\s*(?:19|20)\d{2}(?=年|[-/.]\d)/)?.[0],
+  ].join(' ');
   if (
-    year &&
-    /(?:19|20)\d{2}/.test(metadata.title) &&
-    !metadata.title.includes(year)
+    years.length === 1 &&
+    /\b(?:19|20)\d{2}\b/.test(dates) &&
+    !dates.includes(years[0]) &&
+    !content.includes(years[0])
   )
     return base - 0.25;
+  if (!disclosure.test(metadata.query ?? '')) {
+    if (statisticalRelease(metadata)) return base + 0.22;
+    return base;
+  }
   if (/解读|点评|研报|预警|commentary|analysis/i.test(metadata.title))
     return base - 0.2;
   if (!/\.pdf$/i.test(pathname) || !filing) return base;
@@ -103,7 +118,9 @@ export function rankSnippets(
     .map((item, i) => ({
       item,
       score:
-        1 / (i + 4) + scores[i] * 0.5 + (report ? disclosureWeight(item) : 0),
+        1 / (i + 4) +
+        scores[i] * 0.5 +
+        (report ? disclosureWeight(item) + publicationHint(item) : 0),
     }))
     .sort((a, b) => b.score - a.score)
     .map(({ item }) => item);
@@ -116,11 +133,13 @@ export function mixSources(
   groups: Chunk[][],
   limit: number,
   known = new Set<string>(),
+  report = false,
 ) {
   const urls = new Set(known);
   const host = (url: string) => new URL(url).hostname.replace(/^www\./, '');
   const hosts = new Set([...known].filter(isWebUrl).map(host));
   const texts = new Set<string>();
+  const titles = new Set<string>();
   const output: Chunk[] = [];
   const queues = groups.map((group) =>
     group.map((source) => ({
@@ -128,6 +147,12 @@ export function mixSources(
       key: sourceKey(source.metadata.url),
       host: host(source.metadata.url),
       text: source.content.replace(/\s+/g, ' ').trim(),
+      title: report ? storyTitle(source.metadata.title) : '',
+      primary:
+        report &&
+        (statisticalRelease(source.metadata) ||
+          (disclosure.test(source.metadata.title) &&
+            /\.pdf$/i.test(new URL(source.metadata.url).pathname))),
     })),
   );
   while (output.length < limit) {
@@ -136,13 +161,21 @@ export function mixSources(
       const available = queue.filter(
         ({ key, text }) => !urls.has(key) && !texts.has(text),
       );
-      const next =
-        available.slice(0, 3).find(({ host }) => !hosts.has(host)) ??
-        available[0];
+      // Another story on the same site can be the actual data release.
+      // Diversity only breaks ties between secondary hits. Keep mirrors
+      // available as fallbacks when the original site is unreadable.
+      const distinct = available.filter(
+        ({ title }) => !title || !titles.has(title),
+      );
+      const peers = (distinct.length ? distinct : available).slice(0, 3);
+      const next = peers[0]?.primary
+        ? peers[0]
+        : (peers.find(({ host }) => !hosts.has(host)) ?? peers[0]);
       if (!next) continue;
       output.push(next.source);
       hosts.add(next.host);
       urls.add(next.key);
+      if (next.title) titles.add(next.title);
       if (next.text.length >= 60) texts.add(next.text);
       if (output.length === limit) break;
     }
@@ -326,6 +359,20 @@ export function selectExcerpt(
     }
   }
   const lines = content.split(/\r?\n/);
+  // Put the strongest complete table extract before narrative text so a
+  // second, narrower context budget retains the measurements and units.
+  const table =
+    (content.length > Math.min(maxChars, 600) || content.includes('绝对量')) &&
+    content.includes(' | ') &&
+    !/^\[(?:PDF 第 |网页 第 |文件 第 |OCR |视觉识别 |文字层损坏 )/m.test(
+      content,
+    )
+      ? webTableExtract(
+          lines,
+          question,
+          Math.min(maxChars, Math.max(600, Math.floor(maxChars / 2))),
+        )
+      : '';
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i].trim();
     if (!line) continue;
@@ -395,7 +442,7 @@ export function selectExcerpt(
     buffer = rest + '\n';
   }
   flush();
-  let remaining = maxChars;
+  let remaining = maxChars - (table ? table.length + 2 : 0);
   // Promote one operating disclosure alongside the strongest core tables.
   // Keep whole passages so their units, periods and row labels travel together.
   const preferred = new Set(
@@ -420,10 +467,11 @@ export function selectExcerpt(
     if (header) selected.add(header);
     selected.add(passage);
   }
-  return [...selected]
+  const text = [...selected]
     .sort((a, b) => a.order - b.order)
     .map(({ location, text }) => location + '\n' + text)
     .join('\n\n');
+  return [table, text].filter(Boolean).join('\n\n');
 }
 
 type PageReader = (url: string) => Promise<{

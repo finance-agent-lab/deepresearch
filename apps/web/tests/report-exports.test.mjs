@@ -221,3 +221,20 @@ test('search keeps review metadata separate from the single exported Markdown in
       code: 'ENOENT',
     });
 });
+
+test('a bare topic without mode flags uses the report writer and exports the reviewed report', async () => {
+  const res = await POST(
+    new Request('http://localhost/api/search', {
+      method: 'POST',
+      body: JSON.stringify({
+        chatModel: { providerId: 'env-openai', key: 'gpt-6.2-sol' },
+        sources: ['web'],
+        query: '城市夜间照明',
+      }),
+    }),
+  );
+  assert.equal(res.status, 200);
+  const body = await res.json();
+  assert.ok(body.reportMarkdown.includes(article));
+  assert.equal(body.reportReview, review);
+});

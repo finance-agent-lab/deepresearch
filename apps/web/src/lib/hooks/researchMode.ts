@@ -2,6 +2,23 @@ import { isResearchReport, sourcePolicy } from '../prompts/search/report.ts';
 
 export type ResearchMode = 'speed' | 'balanced' | 'quality' | 'deepResearch';
 
+export const defaultResearchMode: ResearchMode = 'deepResearch';
+
+// Old API clients may explicitly request ordinary answers. A budget by
+// itself must never silently turn a short topic into a quick answer.
+export function resolveResearchMode(request: {
+  deepResearch?: boolean;
+  optimizationMode?: Exclude<ResearchMode, 'deepResearch'>;
+}) {
+  const deepResearch = request.deepResearch !== false;
+  return {
+    deepResearch,
+    mode: deepResearch
+      ? ('quality' as const)
+      : (request.optimizationMode ?? 'speed'),
+  };
+}
+
 export function restoredMode(mode: unknown): ResearchMode {
   return mode === 'deepResearch' || mode === 'quality' || mode === 'balanced'
     ? mode

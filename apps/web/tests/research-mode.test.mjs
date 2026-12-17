@@ -62,3 +62,21 @@ test('failed HTTP requests display the sanitized server message without acceptin
     /请检查 OpenAI 连接/,
   );
 });
+
+test('new messages and API requests including legacy speed budgets always investigate unless the API explicitly opts out', async () => {
+  const { defaultResearchMode, resolveResearchMode } =
+    await import('../src/lib/hooks/researchMode.ts');
+  assert.equal(defaultResearchMode, 'deepResearch');
+  for (const optimizationMode of [undefined, 'speed', 'balanced', 'quality']) {
+    for (const deepResearch of [true, undefined]) {
+      assert.deepEqual(
+        resolveResearchMode({ deepResearch, optimizationMode }),
+        { deepResearch: true, mode: 'quality' },
+      );
+    }
+    assert.deepEqual(
+      resolveResearchMode({ deepResearch: false, optimizationMode }),
+      { deepResearch: false, mode: optimizationMode ?? 'speed' },
+    );
+  }
+});

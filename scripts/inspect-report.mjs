@@ -1,19 +1,33 @@
-// Offline review of a saved AI × 电力 report. No provider, browser or DB imports.
-// node scripts/inspect-report.mjs <run-directory>
+// Offline inspection of a saved research run. No provider, browser or DB imports.
+// node scripts/inspect-report.mjs <run-directory> [--profile=ai-power]
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { scanCitations } from '../apps/web/src/lib/utils/citations.ts';
+import { inspectResearch, readOptional } from './inspect-research.mjs';
+import {
+  maskNonProse,
+  markdownFences,
+  scanCitations,
+} from '../apps/web/src/lib/utils/citations.ts';
 import { parseChart } from '../apps/web/src/components/MessageRenderer/EChart/parse.ts';
 
-const dir = process.argv[2];
-if (!dir)
-  throw new Error('Usage: node scripts/inspect-report.mjs <run-directory>');
+const [dir, profile, ...extra] = process.argv.slice(2);
+if (!dir || (profile && profile !== '--profile=ai-power') || extra.length)
+  throw new Error(
+    'Usage: node scripts/inspect-report.mjs <run-directory> [--profile=ai-power]',
+  );
 const read = (file) => readFile(join(dir, file), 'utf8');
 const prompt = await read('prompt.md');
-const answer = await read('answer.md');
-const sources = JSON.parse(await read('sources.json'));
+const power =
+  profile === '--profile=ai-power' ||
+  (prompt.includes('强制完整目录') &&
+    /双向赋能[：:]\s*人工智能与中国电力市场深度研究报告/.test(prompt));
+// A stopped research task may never reach publication. Still write actionable
+// diagnostics, marking the missing outputs as failures rather than scoring a draft.
+const answer = (await readOptional(dir, 'answer.md')) ?? '';
+const sources = JSON.parse((await readOptional(dir, 'sources.json')) ?? '[]');
 if (!Array.isArray(sources))
   throw new Error('Expected an array in sources.json');
+const research = await inspectResearch(dir, prompt, answer, sources);
 const unique = (values) => [...new Set(values)];
 const list = (items) => items.join('、') || '—';
 const size = (s) => s.replace(/\s/g, '').length;
@@ -39,80 +53,71 @@ let fence;
 const hidden = answer.replace(/<think>[\s\S]*?(?:<\/think>|$)/gi, (m) =>
   m.replace(/[^\n]/g, ''),
 );
-const lines = hidden.split(/\r?\n/).map((line, i) => {
-  const token = /^ {0,3}(\x60{3,}|~{3,})(.*)$/.exec(line);
-  if (!fence && token) {
-    fence = { marker: token[1], lang: token[2].trim(), line: i + 1, body: [] };
-  } else if (fence) {
-    if (token && token[1].startsWith(fence.marker) && !token[2].trim()) {
-      let code = fence.body.join('\n').trim();
-      if (!fence.lang && /^echarts?\s*\n/i.test(code)) {
-        fence.lang = 'echart';
-        code = code.slice(code.indexOf('\n') + 1);
-      }
-      if (/^echarts?$/i.test(fence.lang)) {
-        const { data, scenario, error } = parseChart(code, sources);
-        let ids;
-        try {
-          ids = JSON.parse(code).sourceIndices;
-        } catch {}
-        const axes = data
-          ? [data.xAxis, data.yAxis, data.secondaryAxis].filter(
-              (a) => a && !a.data,
-            )
-          : [];
-        const labels =
-          data?.xAxis?.data?.map((y) => String(y).replace(/[E年]$/i, '')) ?? [];
-        const rows = scenarios.map((name) =>
-          data?.series.find(
-            (s) => s.name === name && ['bar', 'line'].includes(s.type),
-          ),
-        );
-        const annual = scenarios.filter((_, i) =>
-          years.every((y) =>
-            Number.isFinite(rows[i]?.data[labels.indexOf(String(y))]),
-          ),
-        );
-        const reversed =
-          annual.length === 3
-            ? years.filter((y) => {
-                const [low, base, high] = rows.map(
-                  (row) => row.data[labels.indexOf(String(y))],
-                );
-                return low > base || base > high;
-              })
-            : [];
-        charts.push({
-          line: fence.line,
-          error,
-          basis: !data
-            ? '未解析'
-            : scenario
-              ? '测算'
-              : data.sourceIndices
-                ? '带来源'
-                : '无来源',
-          ids: data?.sourceIndices ?? [],
-          invalidIds: Array.isArray(ids)
-            ? ids.filter((i) => Number.isInteger(i) && !lookup(i))
-            : [],
-          units: axes.length
-            ? axes.map(
-                (a) =>
-                  a.name?.match(
-                    /%|％|个百分点|(?:万亿|亿|万|千)?(?:美元|元|千瓦时|千瓦|度|吨|台)|[MGTP]Wh?/i,
-                  )?.[0] || '待核',
-              )
-            : [],
-          annual,
-          reversed,
-        });
-      }
-      fence = undefined;
-    } else fence.body.push(line);
-  } else return line.replace(/\x60+[^\x60]*\x60+|\\\(.*?\\\)|\\\[.*?\\\]/g, '');
-  return '';
-});
+const lines = maskNonProse(hidden).split(/\r?\n/);
+for (const block of markdownFences(hidden)) {
+  const line = hidden.slice(0, block.index).split('\n').length;
+  if (!block.closed) {
+    fence = { line };
+    break;
+  }
+  if (block.language !== 'echart') continue;
+  const code = block.body.trim();
+  const { data, scenario, error } = parseChart(code, sources);
+  let ids;
+  try {
+    ids = JSON.parse(code).sourceIndices;
+  } catch {}
+  const axes = data
+    ? [data.xAxis, data.yAxis, data.secondaryAxis].filter((a) => a && !a.data)
+    : [];
+  const labels =
+    data?.xAxis?.data?.map((y) => String(y).replace(/[E年]$/i, '')) ?? [];
+  const rows = scenarios.map((name) =>
+    data?.series.find(
+      (s) => s.name === name && ['bar', 'line'].includes(s.type),
+    ),
+  );
+  const annual = scenarios.filter((_, i) =>
+    years.every((y) =>
+      Number.isFinite(rows[i]?.data[labels.indexOf(String(y))]),
+    ),
+  );
+  const reversed =
+    annual.length === 3
+      ? years.filter((y) => {
+          const [low, base, high] = rows.map(
+            (row) => row.data[labels.indexOf(String(y))],
+          );
+          return low > base || base > high;
+        })
+      : [];
+  charts.push({
+    line,
+    error,
+    basis: !data
+      ? '未解析'
+      : scenario
+        ? '测算'
+        : data.sourceIndices
+          ? '带来源'
+          : '无来源',
+    ids: data?.sourceIndices ?? [],
+    invalidIds: Array.isArray(ids)
+      ? ids.filter((i) => Number.isInteger(i) && !lookup(i))
+      : [],
+    units: !power
+      ? axes.map((a) => a.name || '待核')
+      : axes.length
+        ? axes.map(
+            (a) =>
+              a.name?.match(
+                /%|％|个百分点|(?:万亿|亿|万|千)?(?:美元|元|千瓦时|千瓦|度|吨|台)|[MGTP]Wh?/i,
+              )?.[0] || '待核',
+          )
+        : [],
+    ...(power && { annual, reversed }),
+  });
+}
 
 // Compare headings by number first. Strip reference links in the supplied outline,
 // retaining substantive differences and optional parenthetical instructions.
@@ -145,7 +150,7 @@ function heading(raw, i) {
         : 1,
   };
 }
-const promptLines = prompt.split(/\r?\n/);
+const promptLines = (power ? prompt : '').split(/\r?\n/);
 const start = promptLines.findIndex((s) => s.includes('强制完整目录'));
 const end = promptLines.findIndex((s) => s.includes('写作强制规则'));
 const expected = promptLines
@@ -165,7 +170,7 @@ for (const [i, h] of found.entries()) {
     ranges.set(h.id, { ...h, body, end });
 }
 let previous = 0;
-const outline = expected.map(({ id, title, line: promptLine }) => {
+const powerOutline = expected.map(({ id, title, line: promptLine }) => {
   const row = ranges.get(id);
   if (!row) return { id, promptLine, status: '未检出' };
   const { line, body } = row;
@@ -209,11 +214,11 @@ const citations = {
   sources: sources.map((s, i) => ({
     id: i + 1,
     kind: kind(s),
-    filingHint: filing(s),
+    ...(power && { filingHint: filing(s) }),
     used: used.includes(i + 1),
   })),
 };
-const scenariosBySection = ['1.3', '3.4', '附录B'].map((id) => {
+const scenariosBySection = (power ? ['1.3', '3.4', '附录B'] : []).map((id) => {
   const part = ranges.get(id);
   const body = part?.body || '';
   const annual = charts
@@ -239,7 +244,7 @@ const metrics = {
   风险: /风险/,
   跟踪: /跟踪|观察|指标/,
 };
-const companies = outline
+const companies = powerOutline
   .filter((h) => /^6\.\d+$/.test(h.id))
   .map(({ id }) => {
     const body = ranges.get(id)?.body || '';
@@ -260,27 +265,54 @@ const companies = outline
   });
 const flags = {};
 for (const [key, pattern] of Object.entries({
-  估值或目标价措辞: /DCF|目标价/i,
+  ...(power && { 估值或目标价措辞: /DCF|目标价/i }),
   省略图表: /该图.*省略|Chart omitted/i,
   自动核对提示: /核对提示|Review needed/i,
-  残留占位符: /VANE_FORECAST|TODO|待补充/,
+  残留占位符: /VANE_(?:FORECAST|FIGURE_)|TODO|待补充/,
 })) {
   flags[key] = lines.flatMap((s, i) => (pattern.test(s) ? [i + 1] : []));
 }
-const manual = [
-  '逐条回查原始政策、交易所披露和财报页码。核清发布日期、统计期、币种和单位，排除转载重复。',
-  '检查三情景的基期来源、量价公式与敏感性，逐年核对摘要与分环节合计。证据不足时确认有无明确说明。',
-  '逐家公司核实相关业务占比、订单到回款、现金流与客户集中度，区分试点和规模化收入。确认没有给出目标价或 DCF 估值。',
-  '核查各应用场景的付费方和成熟度、三条投资主线与反证，确认附录 D 的管理层追问具有针对性。',
-  '核查封面和附录 C 的模拟研究声明，避免冒充真实机构或分析师。',
-];
+const manual = power
+  ? [
+      '逐条回查原始政策、交易所披露和财报页码。核清发布日期、统计期、币种和单位，排除转载重复。',
+      '检查三情景的基期来源、量价公式与敏感性，逐年核对摘要与分环节合计。证据不足时确认有无明确说明。',
+      '逐家公司核实相关业务占比、订单到回款、现金流与客户集中度，区分试点和规模化收入。确认没有给出目标价或 DCF 估值。',
+      '核查各应用场景的付费方和成熟度、三条投资主线与反证，确认附录 D 的管理层追问具有针对性。',
+      '核查封面和附录 C 的模拟研究声明，避免冒充真实机构或分析师。',
+    ]
+  : [
+      '对照各章实际分析段落和原始引文，核实比较是否同口径、推理能否排除其他解释，以及结论的适用边界。',
+      '检索轮数、引文密度和字数仅供定位。检查重复转载、研究范围之外的资料，以及是否披露相互矛盾的证据。',
+    ];
+const { outline: chapters, issues, ...trace } = research;
+if (hidden !== answer) issues.push('正文有未清理的内部标记');
+if (!citations.references || citations.invalid.length)
+  issues.push('缺少有效正文引文或存在越界编号');
+if (
+  fence ||
+  charts.some((c) => c.error || c.invalidIds.length || c.basis === '无来源')
+)
+  issues.push('图表或代码围栏不完整，或图表来源无效');
+if (flags.残留占位符.length) issues.push('正文有未解决的占位符');
+if (
+  power &&
+  (!powerOutline.length ||
+    powerOutline.some(
+      (h) => h.status !== '一致' || h.outOfOrder || h.occurrences !== 1,
+    ) ||
+    charts.some((c) => c.reversed.length))
+)
+  issues.push('电力专项的指定目录或情景顺序不符');
+const outline = power ? powerOutline : chapters;
 const review = {
+  profile: power ? 'ai-power' : 'general',
+  issues,
+  trace,
   outline,
   citations,
   charts,
   unclosedFence: fence?.line,
-  scenariosBySection,
-  companies,
+  ...(power && { scenariosBySection, companies, chapters }),
   flags,
   manual,
 };
@@ -288,37 +320,98 @@ const grouped = ['摘录', '摘要', '上传', '其他'].map((k) => {
   const items = citations.sources.filter((s) => s.kind === k);
   return k + ' ' + items.filter((s) => s.used).length + '/' + items.length;
 });
+// Render generated headings and findings as inert single-line text.
+const treatment = {
+  analysis: '分析',
+  evidence_gap: '证据缺口',
+  descriptive_only: '仅描述',
+};
+const cell = (value) =>
+  '`' +
+  String(value || '—')
+    .replace(/[`\r\n]/g, ' ')
+    .replaceAll('|', '\\|') +
+  '`';
 const md = [
   '# 研报运行检查',
   '',
   '本检查只记录可定位的文本和数据特征，不能判定事实真实或研究质量。行号从 1 开始。',
   '',
+  issues.length
+    ? '发现 ' + issues.length + ' 项异常或缺失的核验记录。'
+    : '未发现结构或记录异常，内容仍需核对。',
+  ...issues.map((s) => '- ' + cell(s)),
+  '',
+  '## 研究与审核记录',
+  '',
+  trace.question
+    ? '研究问题　' + cell(trace.question)
+    : '未记录单独的研究设计，以下按实际提纲核对。',
+  ...(trace.scope ? ['研究范围　' + cell(trace.scope)] : []),
+  `执行检索 ${trace.searches.length} 次，已写入 ${trace.completed.length}/${trace.groups} 组，独立审稿 ${trace.editorialPass ?? 0} 轮。终审记录${trace.finalReview ? '已保存' : '缺失'}。`,
+  ...trace.locatorIssues.map(
+    (r) => '- 行 ' + r.line + '　#' + r.id + '　' + r.problem,
+  ),
+  '',
   '## 目录与引文',
   '',
-  `检出 ${outline.filter((h) => h.line).length} / ${outline.length} 个指定标题。重复时取正文最长的一处。字符数含下级小节和标点，不含空白和代码块。`,
+  `检出 ${outline.filter((h) => h.line).length} / ${outline.length} 个指定标题。字符数不含空白和代码块。`,
   '',
   `正文范围内编号 ${valid.length} 次，每千字符 ${citations.per1000Chars ?? '—'} 次。资料使用数 / 检索数含图表，${grouped.join('，')}。`,
   '',
   '正文越界编号与行号　' +
     list(citations.invalid.map((r) => '#' + r.id + ' @' + r.line)),
   '',
-  '| 编号 | 提示行 | 回答行 | 标题与顺序 | 字符 | 引用次数 | 摘录编号 |',
-  '|---|---:|---:|---|---:|---:|---|',
-  ...outline.map((h) => {
-    const status =
-      h.status +
-      (h.outOfOrder ? ' · 逆序' : '') +
-      (h.occurrences > 1 ? ' · 重复' : '');
-    return `| ${h.id} | ${h.promptLine} | ${h.line ?? '—'} | ${status} | ${h.chars ?? '—'} | ${h.references ?? '—'} | ${list(h.excerptIds ?? [])} |`;
-  }),
-  '',
-  '## 图表和三情景',
+  ...(power
+    ? [
+        '| 编号 | 提示行 | 回答行 | 标题与顺序 | 字符 | 引用次数 | 摘录编号 |',
+        '|---|---:|---:|---|---:|---:|---|',
+        ...outline.map((h) => {
+          const status =
+            h.status +
+            (h.outOfOrder ? ' · 逆序' : '') +
+            (h.occurrences > 1 ? ' · 重复' : '');
+          return `| ${h.id} | ${h.promptLine} | ${h.line ?? '—'} | ${status} | ${h.chars ?? '—'} | ${h.references ?? '—'} | ${list(h.excerptIds ?? [])} |`;
+        }),
+        '',
+      ]
+    : [
+        '| 章节 | 起始行 | 字符 | 引文编号 | 取证时的反例编号 | 审稿判断 | 分析行 |',
+        '|---|---:|---:|---|---|---|---:|',
+        ...chapters.map(
+          (c) =>
+            `| ${cell(c.section)} | ${c.line ?? '—'} | ${c.chars} | ${list(c.sourceIds)} | ${list(c.counterIds)} | ${treatment[c.check?.treatment] ?? '未记录'} | ${c.check?.interpretationLine ?? '—'} |`,
+        ),
+        '',
+        ...chapters.flatMap((c) => [
+          '### ' + cell(c.section),
+          ...(c.question ? ['- 分问题　' + cell(c.question)] : []),
+          ...(c.comparison ? ['- 计划对照　' + cell(c.comparison)] : []),
+          ...(c.alternative
+            ? ['- 待检验的其他解释　' + cell(c.alternative)]
+            : []),
+          ...(c.gap ? ['- 检索时的局限　' + cell(c.gap)] : []),
+          ...(c.interpretationText
+            ? ['- 正文分析　' + cell(c.interpretationText)]
+            : []),
+          ...(c.check
+            ? [
+                '- 审稿记录　' +
+                  cell(c.check.finding) +
+                  '　' +
+                  cell(c.check.limitation),
+              ]
+            : []),
+          '',
+        ]),
+      ]),
+  power ? '## 图表和三情景' : '## 图表',
   '',
   `检测到 ${charts.length} 个图表围栏，未闭合代码块行号 ${fence?.line ?? '—'}。数值匹配仍需确认指标定义，单位按轴标签提取。`,
   '',
   ...charts.map(
     (c) =>
-      `- 行 ${c.line}　${c.error || c.basis}　单位 ${list(c.units)}　来源 ${list(c.ids)}　越界 ${list(c.invalidIds)}　悲观至乐观值逆序年份 ${list(c.reversed)}`,
+      `- 行 ${c.line}　${cell(c.error || c.basis)}　${power ? '单位' : '数值轴'} ${cell(list(c.units))}　来源 ${list(c.ids)}　越界 ${list(c.invalidIds)}${power ? '　悲观至乐观值逆序年份 ' + list(c.reversed) : ''}`,
   ),
   '',
   ...scenariosBySection.map(
@@ -326,15 +419,19 @@ const md = [
       `- ${s.id}　正文情景 ${list(s.mentions)}　年份字样 ${list(s.yearLabels)}　含 2026–2030 逐年数值的图表序列 ${list(s.chartSeries)}　方法词 ${list(s.keywords)}`,
   ),
   '',
-  '## 公司章节',
-  '',
-  '候选证券代码和披露标题只作定位。关键词可能来自缺口说明，带引文金额或百分比按行计数。',
-  '',
-  ...companies.map(
-    (c) =>
-      `- ${c.id}　候选代码 ${list(c.codes)}　词项 ${list(c.metrics)}　带引文数值行 ${c.amountLines}　披露摘录编号 ${list(c.filingIds)}`,
-  ),
-  '',
+  ...(power
+    ? [
+        '## 公司章节',
+        '',
+        '候选证券代码和披露标题只作定位。关键词可能来自缺口说明，带引文金额或百分比按行计数。',
+        '',
+        ...companies.map(
+          (c) =>
+            `- ${c.id}　候选代码 ${list(c.codes)}　词项 ${list(c.metrics)}　带引文数值行 ${c.amountLines}　披露摘录编号 ${list(c.filingIds)}`,
+        ),
+        '',
+      ]
+    : []),
   '## 待人工复核',
   '',
   ...Object.entries(flags).map(([key, n]) => '- ' + key + '所在行　' + list(n)),
@@ -347,3 +444,4 @@ for (const [file, body] of [
 ])
   await writeFile(join(dir, file), body, { mode: 0o600 });
 console.log('已生成 review.md 和 review.json');
+if (issues.length) process.exitCode = 1;

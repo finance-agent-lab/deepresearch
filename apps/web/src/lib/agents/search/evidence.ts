@@ -5,6 +5,11 @@ import {
   sourceKey,
 } from './researcher/actions/search/evidence.ts';
 import type { ChatTurnMessage, Chunk } from '@/lib/types';
+import {
+  authority,
+  createDispatchFilter,
+  unusablePage,
+} from './researcher/actions/search/webQuality.ts';
 import type { ActionOutput, SearchAgentConfig } from './types';
 
 // Enforce provenance before any excerpt can enter a planner prompt, including
@@ -114,7 +119,34 @@ function evidencePool(ranked: Chunk[], limit: number) {
   }
   const spare = Math.max(0, limit - (ranked.length - mirrors.size));
   const deferred = new Set([...mirrors].slice(spare));
-  return ranked.filter((record) => !deferred.has(record)).slice(0, limit);
+  const candidates = ranked.filter((record) => !deferred.has(record));
+  // Keep round-robin order within each priority and restore that order for
+  // citation IDs. A late original table must not lose the final slot to news.
+  const wanted = new Set(
+    candidates
+      .map((record) => ({
+        record,
+        weight: evidenceWeight(record),
+      }))
+      .sort((a, b) => b.weight - a.weight)
+      .slice(0, limit)
+      .map(({ record }) => record),
+  );
+  return candidates.filter((item) => wanted.has(item));
+}
+
+function evidenceWeight({ content, metadata }: Chunk) {
+  if (metadata.fileId || metadata.evidenceRole === 'conflict') return 3;
+  const table =
+    /营业收入|经营活动产生的现金流量净额|毛利率|表格 \||cash flows?|gross margin|\|\s*[+-]?[\d,.]+\s*\|/i.test(
+      content,
+    );
+  const filing = /年度报告|季度报告|招股说明书|annual report|20-f|10-k/i.test(
+    metadata.title ?? '',
+  );
+  const original = isWebUrl(metadata.url) && authority(metadata.url);
+  if ((filing || original) && table && !pdfNeedsReview(content)) return 2;
+  return original || table ? 1 : 0;
 }
 
 // A document can have both native excerpts and unverified transcriptions.
@@ -192,16 +224,30 @@ export function selectEvidence(
 ) {
   const limit = { speed: 12, balanced: 20, quality: 32 }[mode];
   const maxLength = { speed: 3200, balanced: 5600, quality: 8500 }[mode];
-  const ranked = mergeEvidence(
-    batches.map((batch) =>
-      batch.filter(
-        (item) =>
-          item.metadata.evidenceType === 'excerpt' &&
-          (isWebUrl(item.metadata.url) ||
-            item.metadata.fileId ||
-            item.metadata.url?.startsWith('file_id://')),
-      ),
+  const eligible = batches.map((batch) =>
+    batch.filter(
+      (item) =>
+        item.metadata.evidenceType === 'excerpt' &&
+        (isWebUrl(item.metadata.url) ||
+          item.metadata.fileId ||
+          item.metadata.url?.startsWith('file_id://')) &&
+        !unusablePage(item),
     ),
+  );
+  // A later round may finally find the original bulletin. Prefer it to an
+  // exact syndicated copy without sorting the remaining sources by domain.
+  const duplicate = createDispatchFilter();
+  const mirrors = new Set(
+    [...new Set(eligible.flat())]
+      .filter((item) => isWebUrl(item.metadata.url))
+      .sort(
+        (a, b) =>
+          Number(authority(b.metadata.url)) - Number(authority(a.metadata.url)),
+      )
+      .filter(duplicate),
+  );
+  const ranked = mergeEvidence(
+    eligible.map((batch) => batch.filter((item) => !mirrors.has(item))),
   );
   const budget = { speed: 14000, balanced: 28000, quality: 48000 }[mode];
   // Reserve space across rounds before distributing the rest. A long
@@ -212,27 +258,10 @@ export function selectEvidence(
     Math.min(reserve, content.length),
   );
   let remaining = budget - allocation.reduce((a, b) => a + b, 0);
-  const priority = pool.map(({ content, metadata }, index) => {
-    const table =
-      /营业收入|经营活动产生的现金流量净额|毛利率|表格 \||cash flows?|gross margin/i.test(
-        content,
-      );
-    const filing = /年度报告|季度报告|招股说明书|annual report|20-f|10-k/i.test(
-      metadata.title ?? '',
-    );
-    const original =
-      isWebUrl(metadata.url) &&
-      /(?:^|\.)gov(?:\.\w+)?$/i.test(new URL(metadata.url).hostname);
-    const weight =
-      metadata.fileId || metadata.evidenceRole === 'conflict'
-        ? 3
-        : table && filing && !pdfNeedsReview(content)
-          ? 2
-          : original || table
-            ? 1
-            : 0;
-    return { index, weight };
-  });
+  const priority = pool.map((item, index) => ({
+    index,
+    weight: evidenceWeight(item),
+  }));
   for (const { index } of priority.sort((a, b) => b.weight - a.weight)) {
     if (!remaining) break;
     const spare =

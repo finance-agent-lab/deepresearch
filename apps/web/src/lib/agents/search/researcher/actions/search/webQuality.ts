@@ -1,0 +1,356 @@
+import type { Chunk } from '@/lib/types';
+import { pdfNeedsReview } from '../../../../../utils/pdfEvidence.ts';
+
+const segmenter = new Intl.Segmenter('zh', { granularity: 'word' });
+// A match on the publication date, agency, unit or name of a statistic alone
+// says little about whether the requested subject occurs in the document.
+const background = new Set(
+  (
+    '中国 国家 全国 政府 部门 统计 数据 海关 总署 统计局 行业 产业 协会 企业 公司 集团 股份 有限公司 ' +
+    '主要 规模 以上 工业 生产 制造 商品 产品 进出口 出口 进口 金额 数量 产量 销量 销售 收入 年度 季度 月份 增长 同比 环比 ' +
+    '信息 趋势 分析 报告 研究 年报 财报 全文 公告 发布 情况 资料 来源 最新 对比 市场 官方 ' +
+    'the and of for by from in on to or as is a statistics national government department agency bureau ' +
+    'industrial output production volume quantity sales annual monthly quarterly data report official release table ' +
+    'figures unit value total exports imports trends market research study review analysis latest pdf'
+  ).split(' '),
+);
+
+export function topicWords(query: string) {
+  const words = new Set<string>();
+  const clean = query
+    .normalize('NFKC')
+    .toLowerCase()
+    .replace(/\b(?:site|filetype|intitle|inurl):\S+/g, ' ')
+    .replace(/人民币|美元|(?:[千万亿]+[块个台吨元件辆])/g, ' ');
+  for (const { isWordLike, segment } of segmenter.segment(
+    clean.slice(0, 1200),
+  )) {
+    if (
+      isWordLike &&
+      segment.length > 1 &&
+      !background.has(segment) &&
+      /\p{L}/u.test(segment)
+    )
+      words.add(segment);
+  }
+  // Word segmentation may split an issuer or an uncommon product into
+  // individual characters. Keep those uninterrupted phrases searchable.
+  for (const [term] of clean.slice(0, 1200).matchAll(/\p{Script=Han}{2,}/gu)) {
+    const units = [...segmenter.segment(term)];
+    for (let n = 1; n < units.length; n++) {
+      const pair = units[n - 1].segment + units[n].segment;
+      if (pair.length === 2 && !background.has(pair)) words.add(pair);
+    }
+  }
+  return [...words];
+}
+
+export function authority(url: string) {
+  return /(?:^|\.)(?:gov(?:\.[a-z]{2})?|gouv\.fr|go\.jp|europa\.eu|cninfo\.com\.cn|sse\.com\.cn|szse\.cn|bse\.cn|hkexnews\.hk)$/i.test(
+    new URL(url).hostname,
+  );
+}
+
+const commentary = /解读|点评|研报|预警|commentary|analysis|opinion/i;
+const statistic =
+  /统计|产量|增加值|增长|指数|进出口|量值|金额|销售额|同比|\b(?:output|statistics|indicators?|exports?|imports?|production|survey|census|data|tables?)\b/i;
+
+// These are reading priorities, not proof. A release may contain the requested
+// data row even though neither the title nor the search snippet names it.
+export function statisticalRelease(metadata: Chunk['metadata']) {
+  const { title, url, query } = metadata;
+  return (
+    authority(url) &&
+    statistic.test(query ?? '') &&
+    statistic.test(title) &&
+    /\d|数据表|tables?\b/i.test(title) &&
+    !commentary.test(title)
+  );
+}
+
+// A list of publication dates is useful for navigation, but the requested
+// dated document deserves a reading slot before the archive or a call for data.
+export function publicationHint({ metadata, content }: Chunk) {
+  const { query = '', title } = metadata;
+  if (/目录|归档|索引|申报|报送|征集|archive|submission/i.test(query)) return 0;
+  const requested = query.match(
+    /统计公报|统计年鉴|统计月报|statistical bulletin|statistical yearbook/i,
+  )?.[0];
+  if (
+    requested &&
+    /如何|方法|解读|methodology|explainer/i.test(title) &&
+    !/如何|方法|解读|methodology|explainer/i.test(query)
+  )
+    return -0.12;
+  if (
+    /关于.{0,30}(?:报送|申报|征集).{0,120}通知|call for (?:submissions|proposals)/i.test(
+      title,
+    )
+  )
+    return -0.32;
+  if (!/(?:19|20)\d\d/.test(title)) {
+    if (
+      /^(?:数据|数据发布|国家数据|统计快讯|statistics|data|home)(?:\s*[-|]|$)/i.test(
+        title,
+      )
+    )
+      return -0.17;
+    if (
+      /公报|年报|归档|目录|索引|bulletins?|reports?|archives?/i.test(title) &&
+      new Set(content.match(/\b(?:19|20)\d{2}\b/g)).size >= 3
+    )
+      return -0.35;
+    return 0;
+  }
+  if (
+    requested &&
+    statisticalRelease(metadata) &&
+    title.toLowerCase().includes(requested.toLowerCase())
+  )
+    return 0.18;
+  return 0;
+}
+
+export function storyTitle(title: string) {
+  const plain = title
+    .normalize('NFKC')
+    .toLowerCase()
+    .split(/\s*(?:\|| _ | - )/)[0]
+    .replace(/\s+/g, '');
+  return plain.length >= 16 ? plain : '';
+}
+
+function webBody(source: Chunk) {
+  const m = source.metadata;
+  if (
+    typeof m.query !== 'string' ||
+    !m.query ||
+    m.fileId ||
+    m.evidenceRole ||
+    m.unverified ||
+    m.method === 'vision' ||
+    source.content.includes('[PDF 第 ') ||
+    pdfNeedsReview(source.content)
+  )
+    return;
+  return source.content.replace(/^\[网页 第 \d+ 段\]$/gm, '').trim();
+}
+
+// Do not infer corroboration from two hosts publishing the same dispatch.
+// Ignore publisher-specific boilerplate, but retain independent analysis and
+// revisions (including a one-digit difference) on the very same headline.
+function dispatch(source: Chunk) {
+  const body = webBody(source);
+  if (!body) return;
+  const title = storyTitle(source.metadata.title ?? '');
+  const lines = body
+    .split(
+      /\n(?:免责声明|特别声明|资讯编辑|版权声明|【本文结束】|责任编辑[:：]|disclaimer\b|copyright\b)/i,
+    )[0]
+    .split('\n')
+    .map((s) => s.replace(/\s+/g, ''))
+    .filter(Boolean);
+  const heading = title
+    ? lines.findIndex((s) => s.normalize('NFKC').toLowerCase() === title)
+    : -1;
+  const start = lines.findIndex(
+    (s, i) =>
+      i > heading &&
+      !/^(?:(?:19|20)\d\d[-/]\d\d?[-/]\d\d?)?.{0,11}(?:作者|出版时间|编辑|出处)[:：]/.test(
+        s,
+      ) &&
+      (s.length > 24 || /[。！？%％]/.test(s)),
+  );
+  if (start < 0) return;
+  const text = lines.slice(start).join('\n');
+  if (text.length < 60) return;
+  return { text, title };
+}
+
+export function createDispatchFilter() {
+  const seen = new Map<string, Set<string>>();
+  return (source: Chunk) => {
+    const article = dispatch(source);
+    if (!article) return false;
+    const { title, text } = article;
+    const titles = seen.get(text) ?? new Set<string>();
+    if (titles.size && (text.length >= 200 || (title && titles.has(title))))
+      return true;
+    titles.add(title);
+    seen.set(text, titles);
+    return false;
+  };
+}
+
+export function unusablePage(source: Chunk) {
+  const body = webBody(source);
+  if (!body) return;
+  const lines = body.split(/\n(?:免责声明|disclaimer\b)/i, 1)[0].split(/\n+/);
+  if (
+    lines.length <= 4 &&
+    lines.some((line) =>
+      /禁用.{0,4}javascript|请.{0,5}启用.{0,4}javascript|javascript (?:is )?(?:disabled|required)|enable javascript/i.test(
+        line,
+      ),
+    ) &&
+    lines.every(
+      (line) =>
+        /javascript/i.test(line) ||
+        source.metadata.title?.includes(line.trim()),
+    )
+  )
+    return 'template';
+  if (
+    (body.match(/\{\{[^{}]{1,320}\}\}/g) ?? []).length >= 4 &&
+    !lines.some((line) => line.length > 80 && !line.includes('{{'))
+  )
+    return 'template';
+  // Some catalogues render only a copyright block. Company lookup sites
+  // can instead contain hundreds of characters of app, licence and contact
+  // boilerplate. Retain even a short data statement, table or actual answer.
+  const query = source.metadata.query;
+  const controls = body.match(
+    /版权所有|网站地图|服务条款|网安备|网站标识码|ICP备|隐私政策|用户协议|客服电话|关于我们|联系我们|扫码下载|在线咨询|all rights reserved|privacy policy|terms of use|site map|contact us/gi,
+  );
+  if (
+    controls &&
+    new Set(controls).size >= 3 &&
+    !/联系方式|服务条款|隐私政策|网站地图|客服电话|privacy policy|site map|contact details/i.test(
+      query,
+    ) &&
+    !lines.some(
+      (line) =>
+        /[。！？]|[a-z]{2,}[.!?](?:\s|$)|\d\s*(?:[%％万亿吨元台件]|\|\s*[+−-]?\d)/i.test(
+          line,
+        ) ||
+        (line.length > 90 &&
+          !/[@©]|客服|网安备|ICP备|版权所有|copyright/i.test(line)),
+    )
+  )
+    return 'navigation';
+  if (
+    /^(?:请问谁|谁知道|有谁知道|求助[:：])/i.test(
+      source.metadata.title ?? '',
+    ) &&
+    !/提问|反馈|舆情|讨论|论坛|投诉/.test(query) &&
+    !body
+      .split(/\n(?:郑重声明|免责声明)/, 1)[0]
+      .split('\n')
+      .some(
+        (line) =>
+          line.length >= 12 &&
+          !/^[\d :./-]+$|首页\s*>/.test(line) &&
+          !source.metadata.title.includes(line.trim()),
+      )
+  )
+    return 'unanswered';
+  if (
+    lines.length >= 15 &&
+    lines.filter((line) => line.trim().length <= 14).length >
+      lines.length * 0.7 &&
+    /首页|网站地图|联系我们|登录|导航|sign in|log in|site map|contact us/i.test(
+      body,
+    ) &&
+    !lines.some((line) => line.length >= 65 || /\d\s*\|\s*[+−-]?\d/.test(line))
+  )
+    return 'navigation';
+
+  // Only discard same-language misses. A translated source may have no
+  // literal strings in common with the query. Never veto an explicit URL,
+  // uploaded file, or transcript with this lexical signal.
+  const words = topicWords(query);
+  const text = (source.metadata.title + '\n' + body)
+    .normalize('NFKC')
+    .toLowerCase();
+  if (!words.length || words.some((w) => text.includes(w))) return;
+  const han = /\p{Script=Han}/u;
+  if (
+    (words.every((w) => han.test(w)) && han.test(body)) ||
+    (words.every((w) => /^[a-z]{3,}$/.test(w)) &&
+      !han.test(body) &&
+      /\b(?:of|the|and|for|is|in)\b/i.test(body))
+  )
+    return 'off_topic';
+}
+
+// A statistical bulletin can span hundreds of rows but mention the subject
+// just once. Preserve the matching row together with the table's own heading,
+// date and denomination before spending the remaining budget on prose. Use
+// original paragraph positions even when the two excerpts are far apart.
+export function webTableExtract(
+  lines: string[],
+  query: string,
+  budget: number,
+) {
+  const words = topicWords(query);
+  if (!words.length) return '';
+  const matches: { head: number; end: number; row: number; score: number }[] =
+    [];
+  const row = (s: string) => s.includes(' | ');
+  const heading =
+    /指标|项目|品种|单位|名称|同比|环比|\b(?:item|commodity|product|unit|indicator|year.on.year|quantity|value|category|date)\b/i;
+  const values = /\|\s*[-−+]?[\d,.]+(?:[%％])?\s*(?:\||$)/;
+  for (let i = 0; i < lines.length; i++) {
+    if (!row(lines[i])) continue;
+    const start = i;
+    // Neighbouring HTML tables can be flattened with no blank paragraph.
+    // Never associate a later table's rows with a preceding period or unit.
+    while (
+      i + 1 < lines.length &&
+      row(lines[i + 1]) &&
+      !/^(?:指标|项目|品种|名称|item|commodity|product|indicator|category)\s*\|/i.test(
+        lines[i + 1],
+      )
+    )
+      i++;
+    if (!heading.test(lines[start])) continue;
+    let end = start + 1;
+    while (
+      end <= i &&
+      end < start + 4 &&
+      heading.test(lines[end]) &&
+      !values.test(lines[end])
+    )
+      end++;
+    let head = start;
+    while (
+      head > 0 &&
+      start - head < 2 &&
+      lines[head - 1].length <= 100 &&
+      /单位|\bunit\b|(?:19|20)\d{2}/i.test(lines[head - 1])
+    )
+      head--;
+    for (let n = end; n <= i; n++) {
+      const line = lines[n];
+      if (!values.test(line)) continue;
+      const label = line
+        .slice(0, line.indexOf('|'))
+        .normalize('NFKC')
+        .toLowerCase();
+      const score = words.filter((w) => label.includes(w)).length;
+      if (score) matches.push({ head, end, row: n, score });
+    }
+  }
+  const blocks: string[] = [];
+  const seen = new Set<string>();
+  const label = (n: number) => '[网页 第 ' + (n + 1) + ' 段]\n';
+  for (const match of matches.sort((a, b) => b.score - a.score)) {
+    const { head, end, row } = match;
+    const header = lines.slice(head, end).join('\n');
+    const key = header + '\n' + lines[row];
+    if (seen.has(key)) {
+      lines[row] = '';
+      continue;
+    }
+    // Retain both verbatim positions as one auditable passage. Independent
+    // excerpts from the same web page must never inherit a table's units.
+    const block = label(head) + header + '\n同表 ' + label(row) + lines[row];
+    if (block.length + 2 > budget) continue;
+    seen.add(key);
+    blocks.push(block);
+    budget -= block.length + 2;
+    lines[row] = '';
+    if (blocks.length === 6) break;
+  }
+  return blocks.join('\n\n');
+}

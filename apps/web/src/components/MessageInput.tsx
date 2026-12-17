@@ -5,7 +5,7 @@ import {
   useRef,
   useState,
 } from 'react';
-import { ArrowUp, LoaderCircle, Paperclip, X } from 'lucide-react';
+import { ArrowUp, LoaderCircle, Paperclip, Telescope, X } from 'lucide-react';
 import { TooltipProvider } from '@radix-ui/react-tooltip';
 import TextareaAutosize from 'react-textarea-autosize';
 import { cn } from '@/lib/utils';
@@ -13,7 +13,6 @@ import { useChat } from '@/lib/hooks/useChat';
 import Attach from './MessageInputActions/Attach';
 import ChartPicker from './MessageInputActions/ChartPicker';
 import ModelSelector from './MessageInputActions/ChatModelSelector';
-import Optimization from './MessageInputActions/Optimization';
 import Sources from './MessageInputActions/Sources';
 import { ControlHint } from './MessageInputActions/controls';
 
@@ -23,11 +22,9 @@ export interface MessageInputHandle {
 
 const MessageInput = forwardRef<MessageInputHandle, { initial?: boolean }>(
   function MessageInput({ initial = false }, ref) {
-    const { loading, sendMessage, optimizationMode, files, setFiles } =
-      useChat();
+    const { loading, sendMessage, files, setFiles } = useChat();
     const [message, setMessage] = useState('');
     const input = useRef<HTMLTextAreaElement>(null);
-    const deep = optimizationMode === 'deepResearch';
     const sendLabel = loading ? '正在生成回答' : '发送消息';
 
     const insertPrompt = (text: string) => {
@@ -113,11 +110,9 @@ const MessageInput = forwardRef<MessageInputHandle, { initial?: boolean }>(
           aria-label={initial ? '输入问题' : '输入追问'}
           aria-keyshortcuts="/"
           placeholder={
-            deep
-              ? '输入研究主题、范围和报告要求…'
-              : initial
-                ? '输入问题，或添加文档和图片…'
-                : '继续提问…'
+            initial
+              ? '输入一个主题，例如“中国半导体”…'
+              : '继续追问，或研究一个新主题…'
           }
           className="block max-h-[30dvh] w-full resize-none bg-transparent px-2 text-base leading-6 text-neutral-900 outline-none placeholder:text-neutral-500 dark:text-neutral-100 dark:placeholder:text-neutral-400"
           onChange={(event) => setMessage(event.target.value)}
@@ -133,9 +128,9 @@ const MessageInput = forwardRef<MessageInputHandle, { initial?: boolean }>(
             submit();
           }}
         />
-        {deep && initial && (
+        {initial && (
           <p className="mt-2 px-2 text-xs leading-5 text-neutral-500 dark:text-neutral-400">
-            深度研究会多轮检索、核对证据并撰写报告，需要更多时间和模型调用。
+            只写主题也可以。系统会拆解问题、多轮查证并撰写研报，耗时和模型用量较高。
           </p>
         )}
         <TooltipProvider delayDuration={350}>
@@ -146,7 +141,10 @@ const MessageInput = forwardRef<MessageInputHandle, { initial?: boolean }>(
             )}
           >
             <Attach />
-            <Optimization initial={initial} />
+            <span className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full bg-blue-500/10 px-2 text-[13px] font-medium text-blue-700 dark:text-blue-300">
+              <Telescope size={16} aria-hidden="true" />
+              <span className="max-[390px]:sr-only">深度研究</span>
+            </span>
             <Sources initial={initial} />
             <ChartPicker onChoose={insertPrompt} />
             <ModelSelector initial={initial} />

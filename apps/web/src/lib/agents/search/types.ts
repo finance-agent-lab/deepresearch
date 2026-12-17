@@ -1,3 +1,4 @@
+import type { ResearchDesign } from './reportDesign';
 import type z from 'zod';
 import type BaseLLM from '../../models/base/llm';
 import type SessionManager from '@/lib/session';
@@ -105,6 +106,7 @@ export type ResearcherOutput = {
     forecastRequested: boolean;
     limitations: string[];
     sectionEvidence?: SectionEvidence[];
+    design?: ResearchDesign;
   };
 };
 

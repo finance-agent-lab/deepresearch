@@ -1,3 +1,4 @@
+import { resolveResearchMode } from '@/lib/hooks/researchMode';
 import { withTrace, traceEvent } from '@/lib/trace';
 import { z } from 'zod';
 import ModelRegistry from '@/lib/models/registry';
@@ -30,10 +31,12 @@ const chatModelSchema: z.ZodType<ModelWithProvider> = z.object({
 
 const bodySchema = z.object({
   message: messageSchema,
-  deepResearch: z.boolean().default(false),
-  optimizationMode: z.enum(['speed', 'balanced', 'quality'], {
-    message: 'Optimization mode must be one of: speed, balanced, quality',
-  }),
+  deepResearch: z.boolean().optional(),
+  optimizationMode: z
+    .enum(['speed', 'balanced', 'quality'], {
+      message: 'Optimization mode must be one of: speed, balanced, quality',
+    })
+    .optional(),
   sources: z
     .array(z.enum(['web', 'academic', 'discussions']))
     .optional()
@@ -205,8 +208,7 @@ export const POST = async (req: Request) => {
           config: {
             llm,
             sources: body.sources as SearchSources[],
-            deepResearch: body.deepResearch,
-            mode: body.deepResearch ? 'quality' : body.optimizationMode,
+            ...resolveResearchMode(body),
             fileIds: body.files,
             systemInstructions: body.systemInstructions || 'None',
           },

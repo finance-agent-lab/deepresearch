@@ -51,6 +51,9 @@ type GenerateTextInput = {
   messages: Message[];
   tools?: Tool[];
   options?: GenerateOptions;
+  signal?: AbortSignal;
+  /** Hold a private draft until the entire provider stream is validated. */
+  atomic?: boolean;
 };
 
 type GenerateTextOutput = {
@@ -70,6 +73,7 @@ type GenerateObjectInput = {
   schema: z.ZodTypeAny;
   messages: Message[];
   options?: GenerateOptions;
+  signal?: AbortSignal;
 };
 
 type GenerateObjectOutput<T> = {

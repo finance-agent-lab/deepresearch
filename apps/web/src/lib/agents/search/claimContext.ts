@@ -1,7 +1,7 @@
 // Only compare explicit scopes. A missing qualifier in an excerpt is unknown,
 // not grounds to infer a different issuer or reporting period.
 const period =
-  /(?<!\d)(?:19|20)\d{2}(?!\d|[.,]\d|\s*(?:万|亿|元|%|台|辆|件|吨|座|家|户|个|人))/g;
+  /(?<!\d)(?:19|20)\d{2}(?!\d|[.,]\d|\s*(?:千|万|亿|百万|元|%|台|辆|件|吨|座|家|户|个|人|颗|片|套|块|架))/g;
 const windows: [RegExp, string][] = [
   [/全年|全年度|(?<!半)年度报告|(?<!半)年报(?!告)|\bFY\b/i, '1-12'],
   [/上半年|前六个月|半年报|半年度|H1(?!\d)/i, '1-6'],

@@ -1,3 +1,4 @@
+import { resolveResearchMode } from '@/lib/hooks/researchMode';
 import { withTrace, traceEvent } from '@/lib/trace';
 import { searchError, requestError } from '@/lib/agents/search/errors';
 import ModelRegistry from '@/lib/models/registry';
@@ -11,8 +12,8 @@ const model = z.object({
   key: z.string().min(1),
 });
 const searchRequest = z.object({
-  deepResearch: z.boolean().default(false),
-  optimizationMode: z.enum(['speed', 'balanced', 'quality']).default('speed'),
+  deepResearch: z.boolean().optional(),
+  optimizationMode: z.enum(['speed', 'balanced', 'quality']).optional(),
   sources: z.array(z.enum(['web', 'academic', 'discussions'])),
   chatModel: model,
   embeddingModel: z.never().optional(),
@@ -61,8 +62,7 @@ export const POST = async (req: Request) => {
           config: {
             llm: llm,
             sources: body.sources,
-            deepResearch: body.deepResearch,
-            mode: body.deepResearch ? 'quality' : body.optimizationMode,
+            ...resolveResearchMode(body),
             fileIds: [],
             systemInstructions: body.systemInstructions || '',
           },

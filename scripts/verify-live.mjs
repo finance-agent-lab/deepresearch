@@ -236,6 +236,7 @@ async function bridge() {
       files: files.map((f) => f.fileId),
       // The text restriction must prevail even when the web switch is on.
       sources: ['web'],
+      deepResearch: false,
       optimizationMode: 'speed',
       chatModel: { providerId: ENV_PROVIDER_ID, key: chatModel },
     }),

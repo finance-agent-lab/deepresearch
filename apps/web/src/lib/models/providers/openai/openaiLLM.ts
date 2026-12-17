@@ -1,5 +1,6 @@
 import { timeouts } from '../../../config/timeouts.ts';
 import { officialTransport } from './transport.ts';
+import { ModelRecovery } from './recovery.ts';
 import OpenAI from 'openai';
 import { zodResponseFormat } from 'openai/helpers/zod';
 import { traceModel, tracing, traceEvent } from '../../../trace.ts';
@@ -49,6 +50,7 @@ function messages(input: Message[]): OpenAI.Chat.ChatCompletionMessageParam[] {
 
 export default class OpenAILLM extends BaseLLM<OpenAIConfig> {
   private readonly client: OpenAI;
+  private readonly recovery = new ModelRecovery();
 
   constructor(config: OpenAIConfig) {
     super({ ...config, model: assertChatModel(config.model) });
@@ -74,13 +76,26 @@ export default class OpenAILLM extends BaseLLM<OpenAIConfig> {
     };
   }
 
-  private async complete(
+  private complete(
     request: OpenAI.Chat.Completions.ChatCompletionCreateParamsNonStreaming,
+    signal?: AbortSignal,
+  ) {
+    return this.recovery.run(
+      'completion',
+      this.client.timeout,
+      signal,
+      (active) => this.requestCompletion(request, active),
+    );
+  }
+
+  private async requestCompletion(
+    request: OpenAI.Chat.Completions.ChatCompletionCreateParamsNonStreaming,
+    signal: AbortSignal,
   ) {
     const record = traceModel('completion', request);
     let response: OpenAI.Chat.Completions.ChatCompletion | undefined;
     try {
-      response = await this.client.chat.completions.create(request);
+      response = await this.client.chat.completions.create(request, { signal });
       const first = response.choices?.[0];
       if (first?.message?.refusal || first?.finish_reason === 'content_filter')
         throw new Error('OpenAI refusal');
@@ -106,9 +121,15 @@ export default class OpenAILLM extends BaseLLM<OpenAIConfig> {
 
   async generateText(input: GenerateTextInput): Promise<GenerateTextOutput> {
     if (input.tools?.length)
-      return researchTools(this.client, this.config.model, input);
+      return this.recovery.run(
+        'research_tools',
+        this.client.timeout,
+        input.signal,
+        (signal) =>
+          researchTools(this.client, this.config.model, { ...input, signal }),
+      );
     return {
-      content: await this.complete(this.chatRequest(input)),
+      content: await this.complete(this.chatRequest(input), input.signal),
       toolCalls: [],
       additionalInfo: { finishReason: 'stop' },
     };
@@ -133,6 +154,35 @@ export default class OpenAILLM extends BaseLLM<OpenAIConfig> {
       stream: true as const,
       ...(tracing() ? { stream_options: { include_usage: true } } : {}),
     };
+    // Ordinary chat publishes immediately, so replay could duplicate a prefix.
+    if (!input.atomic) {
+      yield* this.readStream(request, input.signal);
+      return;
+    }
+    // Drafts are private. On a disconnect, throw away this attempt's bytes
+    // and replay just the current group using exactly the same prompt.
+    yield await this.recovery.run(
+      'stream',
+      this.client.timeout,
+      input.signal,
+      async (signal) => {
+        let contentChunk = '';
+        let last: StreamTextOutput | undefined;
+        for await (const part of this.readStream(request, signal)) {
+          contentChunk += part.contentChunk;
+          last = part;
+        }
+        if (!last?.done) throw new Error('Incomplete OpenAI response');
+        return { ...last, contentChunk };
+      },
+    );
+  }
+
+  private async *readStream(
+    request: OpenAI.Chat.Completions.ChatCompletionCreateParamsStreaming,
+    signal?: AbortSignal,
+  ): AsyncGenerator<StreamTextOutput> {
+    signal?.throwIfAborted();
     const record = traceModel('stream', request);
     const started = Date.now();
     let usage: OpenAI.CompletionUsage | undefined;
@@ -147,8 +197,11 @@ export default class OpenAILLM extends BaseLLM<OpenAIConfig> {
       finishReason: '',
     };
     try {
-      const stream = await this.client.chat.completions.create(request);
+      const stream = await this.client.chat.completions.create(request, {
+        signal,
+      });
       for await (const chunk of stream) {
+        signal?.throwIfAborted();
         const part = chunk.choices?.[0];
         usage = chunk.usage ?? usage;
         if (!part) continue; // Usage-only trailer.
@@ -177,6 +230,7 @@ export default class OpenAILLM extends BaseLLM<OpenAIConfig> {
           additionalInfo: { finishReason: part.finish_reason },
         };
       }
+      signal?.throwIfAborted();
       if (!summary.finishReason) throw new Error('Incomplete OpenAI response');
       if (!hasText) throw new Error('Empty model response');
     } catch (error) {
@@ -188,10 +242,13 @@ export default class OpenAILLM extends BaseLLM<OpenAIConfig> {
   }
 
   async generateObject<T>(input: GenerateObjectInput): Promise<T> {
-    const raw = await this.complete({
-      ...this.chatRequest(input),
-      response_format: zodResponseFormat(input.schema, 'object'),
-    });
+    const raw = await this.complete(
+      {
+        ...this.chatRequest(input),
+        response_format: zodResponseFormat(input.schema, 'object'),
+      },
+      input.signal,
+    );
     try {
       return input.schema.parse(JSON.parse(raw)) as T;
     } catch (error) {

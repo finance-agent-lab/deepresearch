@@ -296,17 +296,35 @@ test('a link-only request cannot be silently redirected to another URL', async (
   assert.equal(action.mock.callCount(), 0);
 });
 
+const objectives = ['季节变化', '历史均值', '抽样差异', '复核条件'];
 const plan = {
+  design: {
+    question: '季节变化是否源于抽样？',
+    scope: '同一组样本',
+    method: 'empirical',
+    chapters: objectives.map((question) => ({
+      question,
+      comparison: '前期样本',
+      alternative: '抽样偏差',
+      evidence: '原始记录',
+      query: '样本 校正',
+    })),
+  },
   topic: '季节变化',
   market: '样本 校正',
   industry: '季节变化 独立对照',
   filings: [],
   checks: [],
-  sections: ['季节变化'],
+  sections: objectives,
   forecastRequested: false,
 };
 const audit = (quote = sample) => ({
-  coverage: [{ sectionIndex: 1, sourceIndex: 1, quote, gap: '' }],
+  coverage: objectives.map((_, i) => ({
+    sectionIndex: i + 1,
+    sourceIndex: 1,
+    quote,
+    gap: '',
+  })),
   queries: [],
 });
 
@@ -379,9 +397,12 @@ test('empty deep research retries with a new targeted query before accepting an 
       if (reviews === 2)
         assert.match(messages.at(-1).content, /different targeted query/);
       return {
-        coverage: [
-          { sectionIndex: 1, sourceIndex: 0, quote: '', gap: '需要原始数据' },
-        ],
+        coverage: objectives.map((_, i) => ({
+          sectionIndex: i + 1,
+          sourceIndex: 0,
+          quote: '',
+          gap: '需要原始数据',
+        })),
         queries: [reviews === 1 ? plan.market : '2025 季节变化 原始数据'],
       };
     },
@@ -495,14 +516,12 @@ test('a report cannot claim coverage after repeated empty searches or stale prop
       reviews++;
       if (reviews === 3) assert.ok(!schema.shape.queries);
       return {
-        coverage: [
-          {
-            sectionIndex: 1,
-            sourceIndex: 0,
-            quote: '',
-            gap: '未发现可核实的样本',
-          },
-        ],
+        coverage: objectives.map((_, i) => ({
+          sectionIndex: i + 1,
+          sourceIndex: 0,
+          quote: '',
+          gap: '未发现可核实的样本',
+        })),
         queries: ['样本 来源 ' + reviews],
       };
     },

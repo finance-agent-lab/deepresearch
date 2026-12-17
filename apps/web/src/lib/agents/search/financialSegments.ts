@@ -15,12 +15,14 @@ export function reportPeriod(text: string) {
 type Line = { row: string; text: string; partIndex: number };
 const product = /^分产品(?:或服务)?$/;
 const industry = /^分(?:客户所处)?行业$/;
+const region = /^分地区$/;
 const metrics = [
   '营业收入',
   '营业成本',
   '毛利率',
   '营业收入同比增长',
   '营业成本同比增长',
+  '毛利率',
 ];
 const number = /^[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?$/;
 const declaration = /^(?:(?:单位|币种):|(?:人民币)?(?:万|亿|千|百万)?元$)/;
@@ -33,14 +35,23 @@ function readHeader(lines: Line[], i: number) {
   const panel = lines[i]?.text.match(/^主营业务(分.+)情况$/)?.[1];
   if (panel) i++;
   let header = lines[i++]?.text ?? '';
-  while (/^[营业收入成本毛利率比上年同期增减()%]+$/.test(lines[i]?.text ?? ''))
+  while (
+    /^[主营业务收入成本毛利率比上年同期增减()%]+$/.test(lines[i]?.text ?? '')
+  )
     header += lines[i++].text;
+  header = header.replace(/主营业务(?=收入|成本)/g, '营业');
   const columns = header.match(/^(分.+?)?营业收入营业成本毛利率(\(%\))?(.*)$/);
   if (!columns) return;
   const [, label, margin, tail] = columns;
   if (panel && label && panel !== label) return;
   const group = label ?? panel;
-  if (group && !product.test(group) && !industry.test(group)) return;
+  if (
+    group &&
+    !product.test(group) &&
+    !industry.test(group) &&
+    !region.test(group)
+  )
+    return;
   const changes = tail.match(
     /^营业收入比上年(同期)?增减(\(%\))?营业成本比上年\1增减\2毛利率比上年\1增减\2$/,
   );
@@ -58,13 +69,28 @@ function readRow(
   i: number,
   header: NonNullable<ReturnType<typeof readHeader>>,
 ) {
+  // Narrow first columns can put a product name on several lines, with
+  // the amounts starting on a numeric-only line. Keep the native data row
+  // for citation exclusion and assemble its name only inside this passage.
+  let prefix = '';
+  for (let wraps = 0; wraps < 3; wraps++) {
+    const { text, partIndex } = lines[i];
+    if (
+      !/^[\p{Script=Han}]{1,30}$/u.test(text) ||
+      /^(?:分|主营业务分|合计|小计|总计|注|说明)/.test(text) ||
+      lines[i + 1]?.partIndex !== partIndex
+    )
+      break;
+    prefix += text;
+    i++;
+  }
   const { row, partIndex } = lines[i++];
   const fields = row.normalize('NFKC').replace(/−/g, '-').split(/\s+/);
   const first = fields.findIndex((s) => number.test(s));
-  if (first < 1) return;
+  if (first < 0 || (!first && !prefix)) return;
   const words = fields.slice(0, first);
   if (!words.every((word) => /\p{L}/u.test(word))) return;
-  const segment = words.join('');
+  const segment = prefix + words.join('');
   if (!/^[\p{L}\d·&()+-]{1,60}$/u.test(segment)) return;
   const [income, cost, margin, ...tail] = fields.slice(first);
   if (!number.test(cost) || !margin || !percent(margin, header.marginPercent))
@@ -81,19 +107,17 @@ function readRow(
     // The final change can be expressed in percentage points. Only consume
     // a wrapped suffix when it completes that phrase on the same page.
     let last = rest.join(' ');
-    if (/^(?:百分点|分点|点)$/.test(lines[i]?.text ?? ''))
+    if (/^(?:个百分点|百分点|分点|点)$/.test(lines[i]?.text ?? ''))
       last += lines[i++].text;
-    if (
-      !percent(last, header.changePercent) &&
-      !/^(?:增加|减少) ?\d+(?:\.\d+)? ?个百分点$/.test(last)
-    )
-      return;
+    const points = last.match(/^(增加|减少) ?(\d+(?:\.\d+)?) ?个百分点$/);
+    if (!percent(last, header.changePercent) && !points) return;
     values.push(salesChange.replace(/%$/, ''), costChange.replace(/%$/, ''));
+    if (points) values.push((points[1] === '减少' ? '-' : '') + points[2]);
   } else if (tail.length) return;
   return { row, partIndex, segment, values, next: i };
 }
 
-function pageCells(lines: Line[], output: FinancialCell[]) {
+function pageCells(lines: Line[], output: FinancialCell[], audit: boolean) {
   let period: string | undefined;
   let incompatibleUnit = false;
   for (let i = 0; i < lines.length; i++) {
@@ -129,7 +153,10 @@ function pageCells(lines: Line[], output: FinancialCell[]) {
       const name = lines[j].text;
       // A filing either lists groups below one shared header, or repeats
       // the full header for each panel under the same unit declaration.
-      if (!header.group && (industry.test(name) || product.test(name))) {
+      if (
+        !header.group &&
+        (industry.test(name) || product.test(name) || region.test(name))
+      ) {
         group = name;
         tableId = 'segment:' + output.length;
         j++;
@@ -137,28 +164,29 @@ function pageCells(lines: Line[], output: FinancialCell[]) {
       }
       if (!group) break;
       if (
-        industry.test(group) &&
-        /^主营业务分产品(?:或服务)?情况$/.test(name)
+        (industry.test(group) &&
+          /^主营业务分产品(?:或服务)?情况$/.test(name)) ||
+        (product.test(group) && name === '主营业务分地区情况')
       ) {
         header = readHeader(lines, j);
         if (!header) break;
         group = header.group;
+        tableId = 'segment:' + output.length;
         j = header.next;
         continue;
       }
-      // An industry name can wrap. Never infer a partial product label.
-      if (
-        industry.test(group) &&
-        /^[\p{L}]{1,30}$/u.test(name) &&
-        j + 1 < lines.length
-      )
-        j++;
       const data = readRow(lines, j, header);
       if (!data) break;
       j = data.next;
-      if (!product.test(group) || /^(?:合计|总计|小计)$/.test(data.segment))
+      if (
+        (!audit && !product.test(group)) ||
+        /^(?:合计|总计|小计)$/.test(data.segment)
+      )
         continue;
       for (const [k, value] of data.values.entries()) {
+        // A margin change is stated in points, never a second margin
+        // observation. Charts only compare the original product metrics.
+        if (k === 5 && !audit) continue;
         output.push({
           partIndex: data.partIndex,
           row: data.row,
@@ -166,7 +194,7 @@ function pageCells(lines: Line[], output: FinancialCell[]) {
           label: data.segment,
           metric: metrics[k],
           value,
-          unit: k < 2 ? unit : '%',
+          unit: k < 2 ? unit : k === 5 ? '个百分点' : '%',
           year: period.slice(0, 4),
           period,
           tableId,
@@ -176,7 +204,10 @@ function pageCells(lines: Line[], output: FinancialCell[]) {
   }
 }
 
-export function financialSegments(source: Chunk): FinancialCell[] {
+export function financialSegments(
+  source: Chunk,
+  scope?: 'audit',
+): FinancialCell[] {
   if (
     source.metadata.evidenceType !== 'excerpt' ||
     source.metadata.method === 'ocr'
@@ -191,7 +222,7 @@ export function financialSegments(source: Chunk): FinancialCell[] {
   for (const [partIndex, part] of parts.entries()) {
     const next = part.page ?? source.metadata.page;
     if (page !== next || part.needsReview) {
-      pageCells(lines, output);
+      pageCells(lines, output, scope === 'audit');
       lines = [];
     }
     page = next;
@@ -202,6 +233,6 @@ export function financialSegments(source: Chunk): FinancialCell[] {
       if (row) lines.push({ row, text: compact(row), partIndex });
     }
   }
-  pageCells(lines, output);
+  pageCells(lines, output, scope === 'audit');
   return output;
 }

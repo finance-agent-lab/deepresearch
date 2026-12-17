@@ -20,10 +20,9 @@ import ChooseModels from '@/components/Setup/ChooseModels';
 import { getAutoMediaSearch } from '../config/clientRegistry';
 import { prepareAnswerMarkdown } from '../utils/answerMarkdown';
 import {
+  defaultResearchMode,
   researchRequest,
   researchSourceError,
-  restoredMode,
-  type ResearchMode,
 } from './researchMode';
 import { isResearchReport, sourcePolicy } from '../prompts/search/report';
 import {
@@ -54,7 +53,6 @@ type ChatContext = {
   files: File[];
   sources: string[];
   chatId: string | undefined;
-  optimizationMode: ResearchMode;
   isMessagesLoaded: boolean;
   loading: boolean;
   notFound: boolean;
@@ -62,7 +60,6 @@ type ChatContext = {
   hasError: boolean;
   chatModelProvider: ChatModelProvider;
   researchEnded: boolean;
-  setOptimizationMode: (mode: ResearchMode) => void;
   setSources: (sources: string[]) => void;
   setFiles: (files: File[]) => void;
   sendMessage: (
@@ -126,7 +123,6 @@ const loadMessages = async (
   setSources: (sources: string[]) => void,
   setNotFound: (notFound: boolean) => void,
   setFiles: (files: File[]) => void,
-  setOptimizationMode: (mode: ResearchMode) => void,
   signal: AbortSignal,
 ) => {
   const res = await fetch(`/api/chats/${chatId}`, {
@@ -164,7 +160,6 @@ const loadMessages = async (
 
   chatHistory.current = completedHistory(messages);
   setSources(data.chat.sources ?? []);
-  setOptimizationMode(restoredMode(messages.at(-1)?.optimizationMode));
   setIsMessagesLoaded(true);
   return { last: messages.at(-1), sources: data.chat.sources ?? [] };
 };
@@ -180,14 +175,12 @@ export const chatContext = createContext<ChatContext>({
   messages: [],
   sections: [],
   notFound: false,
-  optimizationMode: 'speed',
   chatModelProvider: { key: '', providerId: '' },
   researchEnded: false,
   rewrite: () => {},
   sendMessage: () => false,
   setFiles: () => {},
   setSources: () => {},
-  setOptimizationMode: () => {},
   setChatModelProvider: () => {},
 });
 
@@ -241,8 +234,6 @@ function ChatSession({
   const [files, setFiles] = useState<File[]>([]);
 
   const [sources, setSources] = useState<string[]>(['web']);
-  const [optimizationMode, setOptimizationMode] =
-    useState<ResearchMode>('speed');
 
   const [isMessagesLoaded, setIsMessagesLoaded] = useState(newChatCreated);
 
@@ -487,7 +478,6 @@ function ChatSession({
         setSources,
         setNotFound,
         setFiles,
-        setOptimizationMode,
         controller.signal,
       )
         .then((stored) => {
@@ -535,9 +525,7 @@ function ChatSession({
       ? messages.findIndex((m) => m.messageId === messageId)
       : -1;
     if (rewriting && index === -1) return false;
-    const mode = rewriting
-      ? restoredMode(messages[index].optimizationMode)
-      : optimizationMode;
+    const mode = defaultResearchMode;
     const sourceError = researchSourceError(
       mode,
       message,
@@ -551,7 +539,6 @@ function ChatSession({
     // Check the user's current source restrictions before replacing history.
     if (rewriting) {
       chatHistory.current = completedHistory(messages.slice(0, index));
-      setOptimizationMode(mode);
     }
     if (messages.length <= 1) {
       window.history.replaceState(null, '', `/c/${chatId}`);
@@ -633,10 +620,8 @@ function ChatSession({
         isReady,
         loading,
         notFound,
-        optimizationMode,
         setFiles,
         setSources,
-        setOptimizationMode,
         rewrite,
         sendMessage,
         setChatModelProvider,

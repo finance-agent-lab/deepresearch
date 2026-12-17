@@ -35,6 +35,7 @@ if (process.argv.includes('--with-model')) {
     query:
       '联网查询中国汽车工业协会公布的 2023 年和 2024 年中国新能源汽车全年销量，单位为万辆。引用数据来源并用 ECharts 柱状图展示。',
     sources: ['web'],
+    deepResearch: false,
     optimizationMode: 'speed',
     chatModel: { providerId: chat.id, key: model },
   });

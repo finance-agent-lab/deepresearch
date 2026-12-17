@@ -4,14 +4,13 @@ import { useRef } from 'react';
 import { ChartNoAxesCombined, BookOpen, Telescope, Files } from 'lucide-react';
 import Image from 'next/image';
 import MessageInput, { type MessageInputHandle } from './MessageInput';
-import { useChat } from '@/lib/hooks/useChat';
 
 const prompts = [
   {
-    label: '深度研究',
+    label: '行业趋势',
     icon: Telescope,
     tint: 'text-blue-600 dark:text-blue-400',
-    text: '请调研人形机器人产业的最新进展，比较主要厂商的技术路线和落地场景，生成一份附来源的研究报告。',
+    text: '人形机器人产业',
   },
   {
     label: '数据分析',
@@ -35,7 +34,6 @@ const prompts = [
 
 export default function EmptyChat() {
   const input = useRef<MessageInputHandle>(null);
-  const { setOptimizationMode } = useChat();
   return (
     <div className="flex min-h-0 flex-1 overflow-y-auto">
       <div className="conversation-column my-auto pb-[max(3rem,12dvh)] pt-6">
@@ -57,7 +55,6 @@ export default function EmptyChat() {
               key={label}
               title={text}
               onClick={() => {
-                if (label === '深度研究') setOptimizationMode('deepResearch');
                 input.current?.insertPrompt(text);
               }}
               className="flex items-center justify-center gap-2 rounded-full border border-light-200 px-3.5 py-2 text-[13px] text-neutral-700 transition-colors hover:border-neutral-300 hover:bg-light-secondary dark:border-dark-200 dark:text-neutral-300 dark:hover:border-neutral-600 dark:hover:bg-dark-secondary"

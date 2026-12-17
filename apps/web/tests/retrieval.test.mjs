@@ -441,3 +441,279 @@ test('visual questions select the late web figure with its original figure numbe
     /\[视觉识别 待核\]\n网页配图 2\n蓝线/,
   );
 });
+
+test('a primary release survives host diversity and both table extraction budgets', async () => {
+  const query = '国家统计局 2026年11月 规模以上工业生产 主要产品产量 动力电池';
+  const hits = snippets(query, [
+    hit('https://example.gov.cn/note', '首席统计师解读2026年11月工业生产数据'),
+    hit('https://example.gov.cn/note2', '首席统计师解读2026年11月工业生产数据'),
+    hit('https://steel.example/nov', '2026年11月粗钢产量变化'),
+    hit('https://glass.example/nov', '2026年11月平板玻璃产量变化'),
+    hit('https://example.gov.cn/raw', '2026年11月规模以上工业增加值增长4.6%'),
+  ]);
+  const other = snippets('其他研究', [hit('https://other.example/research')]);
+  const ranked = rankSnippets(hits, [0.74, 0.73, 1, 0.97, 0.76], true);
+  const known = new Set(['https://example.gov.cn/october']);
+  assert.equal(ranked[0], hits[4]);
+  assert.deepEqual(mixSources([ranked, other], 2, known, true), [
+    hits[4],
+    other[0],
+  ]);
+  const header = [
+    '2026年11月份工业生产主要数据',
+    '指标 | 11月 | 1—11月',
+    '绝对量 | 同比增长 （%） | 绝对量 | 同比增长 （%）',
+  ];
+  const row = '动力电池（万千瓦时） | 100 | 0.5 | 1101 | 1.3';
+  const lines = [
+    ...Array.from({ length: 18 }, () =>
+      '2026年11月 规模以上工业生产 主要产品产量。'.repeat(20),
+    ),
+    ...header,
+    ...Array.from(
+      { length: 80 },
+      (_, i) => '产品' + i + ' | 149 | 1.5 | 1111 | 2.5',
+    ),
+    row,
+  ];
+  const raw = lines.join('\n');
+  const { evidenceContext, selectEvidence } =
+    await import('../src/lib/agents/search/evidence.ts');
+  for (const limit of [4000, 800]) {
+    const content = selectExcerpt(raw, query, limit);
+    assert.ok(content.length <= limit);
+    assert.ok(content.includes('[网页 第 19 段]\n' + header.join('\n')));
+    assert.ok(content.includes('[网页 第 102 段]\n' + row));
+    const source = {
+      content,
+      metadata: { ...hits[4].metadata, evidenceType: 'excerpt' },
+    };
+    const news = Array.from({ length: 32 }, (_, i) => ({
+      content: '摘要' + i + '其他信息'.repeat(1100),
+      metadata: { url: 'https://example.org/' + i, evidenceType: 'excerpt' },
+    }));
+    const evidence = selectEvidence([[...news, source]], 'quality');
+    assert.equal(evidence.length, 32);
+    assert.equal(evidence.at(-1).metadata.url, hits[4].metadata.url);
+    const preview = JSON.parse(evidenceContext([evidence.at(-1)], 700)).content;
+    assert.ok(preview.length <= 700 && preview.includes(row));
+    assert.ok(preview.includes(header.join('\n')));
+  }
+});
+
+test('a translated trade table preserves its currency, column labels and original positions', () => {
+  const table = [
+    'Trade statistics for September 2025',
+    'Unit: USD 100 Million',
+    'Commodity | Quantity Unit | 9 | 1-9 Total | Year-on-year (%)',
+    'Quantity | Value | Quantity | Value | Quantity | Value',
+    ...Array.from(
+      { length: 60 },
+      (_, i) => 'Other item ' + i + ' | Units | 12 | 13 | 14 | 15 | 16 | 17',
+    ),
+    'Medical instruments | Units | 3,201 | 40.1 | 32,100 | 100 | 3 | -4',
+  ];
+  const content = selectExcerpt(
+    table.join('\n'),
+    'medical instruments exports 2025',
+    420,
+  );
+  assert.ok(content.includes(table.slice(0, 4).join('\n')));
+  assert.ok(content.includes('[网页 第 65 段]\n' + table.at(-1)));
+  assert.ok(content.length <= 420);
+  const visual = selectExcerpt(
+    '[视觉识别 待核]\n' + table.join('\n'),
+    'medical instruments exports',
+    800,
+  );
+  assert.match(visual, /\[视觉识别 待核\][^\[]*Medical instruments/);
+});
+
+test('report reading refills a rejected template, a navigation shell and an unrelated statistical release', async (t) => {
+  const query = '2025年工业生产 产量 动力电池';
+  const docs = [
+    {
+      title: '股票数据',
+      content:
+        '{{data.item}}\n'.repeat(10) +
+        '免责声明：\n' +
+        '免责声明内容'.repeat(40),
+    },
+    { title: '导航', content: '首页\n联系我们\n' + '搜索\n通知\n'.repeat(12) },
+    {
+      title: '2025年钢铁产量',
+      content: '2025年工业生产统计中，钢铁产量增加了3%。',
+    },
+    {
+      title: '动力电池产量统计公报',
+      content: '动力电池产量第一季度同比增加。',
+    },
+    {
+      title: 'Battery manufacturing',
+      content: 'This report is an English translation.',
+    },
+    { title: '动力电池企业', content: '本季度生产变化受季节性影响。' },
+  ];
+  t.mock.method(globalThis, 'fetch', async () =>
+    Response.json({
+      results: docs.map((_, i) =>
+        hit('https://example.org/' + i, '同一搜索摘要'),
+      ),
+    }),
+  );
+  const read = t.mock.method(
+    Scraper,
+    'scrape',
+    async (url) => docs[Number(url.at(-1))],
+  );
+  const results = await executeSearch({ ...input(), queries: [query] });
+  assert.equal(read.mock.callCount(), 6);
+  assert.deepEqual(
+    results.map((s) => s.metadata.title),
+    docs.slice(3).map((d) => d.title),
+  );
+});
+
+test('syndication is deduplicated across rounds without suppressing conflicts, translations, updates or related names', async () => {
+  const { selectEvidence } =
+    await import('../src/lib/agents/search/evidence.ts');
+  const query = '2026年 动力电池 产量';
+  const title = '2026年度动力电池产量再创历史新高，同比上升10%';
+  const line =
+    '2026年全国规模以上工业企业公布的最新数据显示，动力电池产量同比增长10%，已连续三个季度实现增长。该统计按当年实际生产数量计算。';
+  const make = (id, text, extra = {}) => ({
+    metadata: {
+      url: 'https://' + id + '.example/news',
+      query,
+      title,
+      evidenceType: 'excerpt',
+      ...extra,
+    },
+    content: '[网页 第 1 段]\n' + text,
+  });
+  const original = make('agency', line + '\n免责声明：出版者', {
+    url: 'https://agency.gov/production',
+  });
+  const copy = make(
+    'copy',
+    '2026-12-16 10:30\n来源：转载\n' + line + '\n特别声明：转载平台',
+  );
+  const correction = make('corrected', line.replace('10%', '11%'));
+  const context = make('context', line + '\n勘误：产量下降。');
+  const conflict = make('alternative', line, { evidenceRole: 'conflict' });
+  const issuer = make('issuer', '沪硅产业 300mm 硅片销售增长。', {
+    query: '沪硅产业 上交所 2026年 半年度报告 300毫米硅片 销量',
+    title: '沪硅产业',
+  });
+  const selected = selectEvidence(
+    [[copy, correction, context], [original, issuer, conflict], [copy]],
+    'quality',
+  );
+  assert.deepEqual(
+    selected.map((s) => s.metadata.url).sort(),
+    [correction, context, original, issuer, conflict]
+      .map((s) => s.metadata.url)
+      .sort(),
+  );
+});
+
+test('a dated bulletin leads an archive, method explainer and regional excerpt during multi-year research', () => {
+  const query = '国家统计局 2025 2024 统计公报 主要工业产品产量';
+  const candidates = snippets(query, [
+    {
+      url: 'https://example.gov.cn/release',
+      title: '全国年度统计公报 - 统计局',
+      content: '2025年 2026-02-01 2024年 2025-02-01 2023年 2024-02-01',
+    },
+    hit('https://example.gov.cn/methods', '主要工业产品产量是如何统计和发布的'),
+    hit('https://region.gov.cn/release', '2025年1-6月某地区工业产品产量'),
+    hit(
+      'https://example.gov.cn/release/2025',
+      '中华人民共和国2025年国民经济和社会发展统计公报',
+    ),
+  ]);
+  const ranked = rankSnippets(candidates, [0.64, 1, 0.59, 0.31], true);
+  assert.equal(ranked[0], candidates[3]);
+  assert.equal(ranked.at(-1), candidates[0]);
+  const enquiry = snippets('统计年报 2025 产业统计', [
+    hit(
+      'https://association.example/call',
+      '关于报送 2025年企业统计年报的通知',
+    ),
+    hit('https://association.example/report', '2025年企业统计年报'),
+  ]);
+  assert.equal(rankSnippets(enquiry, [1, 0.77], true)[0], enquiry[1]);
+});
+
+test('footer-only sites, script stubs and lone forum questions give way to even very short verified content', async () => {
+  const { selectEvidence } =
+    await import('../src/lib/agents/search/evidence.ts');
+  const post = '谁知道电池企业招标采购公告从哪里查看';
+  const footer =
+    '版权所有: 行业数据站 联系我们 服务条款 网站地图\n地址: 某市行政大道100号\nICP备12345678号-1\n网站标识码111222333';
+  const records = [
+    ['全国年度统计公报', footer],
+    [
+      '企业查询平台',
+      '企业报告样例\n关于我们\n用户协议隐私政策\n扫码下载APP\n客服电话热线：400-123-1234\n' +
+        footer,
+    ],
+    [
+      '2025年电池设备行业简报',
+      '您的浏览器禁用了JavaScript，请解除该禁用。\n2025年电池设备行业简报',
+    ],
+    [
+      post,
+      '论坛首页 > 交流 > 帖子正文\n2025-01-11 12:34:56\n' +
+        post +
+        '\n郑重声明：观点仅代表用户。',
+    ],
+    [post, post + '\n回复：可在招标平台的中标结果栏目检索。'],
+    ['电池产量', '电池产量同比增长 5%。\n' + footer],
+    ['电池产量', '项目 | 2025 | 2024\n电池 | 11 | 9\n' + footer],
+    ['电池产量', '请启用 JavaScript\n上半年电池产量提高 2%。'],
+  ].map(([title, content], id) => ({
+    content: '[网页 第 1 段]\n' + content,
+    metadata: {
+      title,
+      query: '电池 产量 统计',
+      url: 'https://site.example/' + id,
+      evidenceType: 'excerpt',
+    },
+  }));
+  assert.deepEqual(
+    selectEvidence([records], 'quality').map((s) => s.metadata.url),
+    records.slice(4).map((s) => s.metadata.url),
+  );
+});
+
+test('a copy with share widgets and related stories does not count as independent support', async () => {
+  const { selectEvidence } =
+    await import('../src/lib/agents/search/evidence.ts');
+  const title = '新兴产业协会发布2025年区域动力电池生产情况报告';
+  const text =
+    '区域协会发布的生产统计显示，2025 年动力电池产量同比增长了百分之十五。\n统计范围包括本地企业和外地企业在本地设立的生产基地，不含境外产量。';
+  const source = (id, content) => ({
+    content,
+    metadata: {
+      title,
+      query: '2025年 动力电池 产量',
+      url: 'https://site.example/' + id,
+      evidenceType: 'excerpt',
+    },
+  });
+  const wrapper =
+    '用户登录\n返回首页\n' +
+    title +
+    '\n2025-01-10 12:34:56 出处：编辑部 作者：李某 编辑：唐某\n分享\n';
+  const footer = '\n【本文结束】请注明出处\n相关推荐\n行业新闻';
+  const records = [
+    source(1, text),
+    source(2, wrapper + text + footer),
+    source(3, wrapper + text + '\n补充说明：修订后的口径有变。' + footer),
+  ];
+  assert.deepEqual(
+    selectEvidence([records], 'quality').map((s) => s.metadata.url),
+    [records[0].metadata.url, records[2].metadata.url],
+  );
+});

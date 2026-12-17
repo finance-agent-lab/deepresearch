@@ -5,6 +5,7 @@ import type SessionManager from '@/lib/session';
 import type { Chunk, ResearchBlock, ResearchBlockSubStep } from '@/lib/types';
 import type { SearchAgentConfig } from '../../../types';
 import Scraper from '@/lib/scraper';
+import { createDispatchFilter, unusablePage } from './webQuality.ts';
 import {
   isWebUrl,
   mixSources,
@@ -102,7 +103,7 @@ export async function executeSearch(input: SearchInput): Promise<Chunk[]> {
       if (isWebUrl(item.metadata.url)) known.add(sourceKey(item.metadata.url));
     }
   }
-  const found = mixSources(groups, readLimit * 2, known);
+  const found = mixSources(groups, readLimit * 2, known, report);
   record({ id: crypto.randomUUID(), type: 'search_results', reading: found });
   traceEvent('search.selected', {
     batchId,
@@ -112,6 +113,7 @@ export async function executeSearch(input: SearchInput): Promise<Chunk[]> {
   });
   const budget = { speed: 1600, balanced: 2600, quality: 4000 }[mode];
   const excerpts: Chunk[] = [];
+  const duplicate = createDispatchFilter();
   let cursor = 0;
   // Read at most two waves. Handle page-level failures without inventing a
   // replacement for the failed document or returning a search summary.
@@ -136,20 +138,29 @@ export async function executeSearch(input: SearchInput): Promise<Chunk[]> {
             reason = failure;
           },
         );
-        traceEvent('search.evidence', {
-          batchId,
-          wave,
-          url: item.metadata.url,
-          query: item.metadata.query,
-          durationMs: Date.now() - readStarted,
-          maxChars: budget,
-          reason,
-          result,
-        });
-        return result;
+        return { item, result, reason, durationMs: Date.now() - readStarted };
       }),
     );
-    for (const result of reads) if (result) excerpts.push(result);
+    // Decide in ranked order, not download order. A wrapper or a syndicated
+    // copy leaves its slot open for another candidate in the next wave.
+    for (const { item, result, reason, durationMs } of reads) {
+      const skip =
+        report && result
+          ? (unusablePage(result) ??
+            (duplicate(result) ? 'duplicate' : undefined))
+          : reason;
+      traceEvent('search.evidence', {
+        batchId,
+        wave,
+        url: item.metadata.url,
+        query: item.metadata.query,
+        durationMs,
+        maxChars: budget,
+        reason: skip,
+        result: skip ? undefined : result,
+      });
+      if (!skip && result) excerpts.push(result);
+    }
   }
   traceEvent('search.batch.end', {
     batchId,

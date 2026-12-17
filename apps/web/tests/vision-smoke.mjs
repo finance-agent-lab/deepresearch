@@ -81,6 +81,7 @@ const res = await api('chat', {
   message: { ...ids, content: prompt },
   files: [mixed.fileId],
   chatModel,
+  deepResearch: false,
   optimizationMode: 'balanced',
   sources: [],
 });
@@ -149,6 +150,7 @@ const follow = await api('chat', {
   ],
   files: [uploaded.files[0].fileId],
   chatModel,
+  deepResearch: false,
   optimizationMode: 'speed',
   sources: [],
 });

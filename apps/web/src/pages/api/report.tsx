@@ -5,6 +5,7 @@ import Markdown, { RuleType } from 'markdown-to-jsx';
 import { and, eq } from 'drizzle-orm';
 import db from '@/lib/db';
 import { messages } from '@/lib/db/schema';
+import { citedStatistics } from '@/lib/utils/reportMarkdown';
 import {
   citationIndex,
   prepareAnswerMarkdown,
@@ -31,17 +32,20 @@ const css = `
 @page{size:A4;margin:19mm 17mm 18mm}
 body{margin:0;color:#1a2e40;font:10.5pt/1.73 "PingFang SC","Noto Sans CJK SC",sans-serif;print-color-adjust:exact;-webkit-print-color-adjust:exact}
 h1,h2,h3,h4,h5{text-wrap:balance;break-after:avoid;line-height:1.42;color:#103453;margin:1.2em 0 .45em}
-h1,h2{font-size:18pt;border-top:2pt solid #135578;padding-top:10pt}
+h1{font-size:21pt;border-top:4pt solid #123656;padding-top:10pt;margin:0 0 14pt}
+h1 .topic{display:block;color:#076566;font-size:12pt;letter-spacing:.6pt;margin-bottom:5pt}
+h2{font-size:15pt;border-top:1pt solid #135578;padding-top:8pt}
 h3{font-size:13pt;color:#076566}
 h4{font-size:11.5pt}
 p,li{orphans:3;widows:3;break-inside:avoid;margin:0 0 8pt;text-align:left;overflow-wrap:anywhere}
+body>div>p:has(+p:last-child),body>div>p:has(+p+p:last-child){break-after:avoid}
 strong{color:#102e4a}
 a{color:#086979;text-decoration:none}
-figure{break-inside:avoid;margin:14pt 0 16pt;padding:10pt 11pt 7pt;border:1px solid #cadbe4;border-top:2pt solid #137974;background:#f8fbfc}
+figure{break-inside:avoid;margin:10pt 0 5pt;padding:9pt 11pt 6pt;border:1px solid #cadbe4;border-top:2pt solid #137974;background:#f8fbfc}
 figcaption{font-size:11pt;font-weight:600;color:#123656}
-figure svg{width:100%;height:auto;display:block}
+figure svg{width:94%;height:auto;display:block;margin:auto}
 small{display:block;font-size:8.5pt;color:#476176}
-sup{font:8pt sans-serif}
+sup{font:8pt/0 sans-serif;white-space:nowrap}
 table{border-collapse:collapse;width:100%;font-size:9pt;margin:10pt 0;font-variant-numeric:tabular-nums}
 thead{display:table-header-group}
 th,td{text-align:left;padding:5pt;border-bottom:1px solid #cddce5;overflow-wrap:anywhere;vertical-align:top}
@@ -50,8 +54,10 @@ tr{break-inside:avoid}tr:nth-child(even){background:#eef5f7}
 math{font-size:1.12em}
 pre{white-space:pre-wrap}
 .check{color:#974d0d}
-.references p{font-size:9pt;line-height:1.5;border-bottom:1px solid #dce6ea;padding-bottom:6pt}
+.references p{font-size:9pt;line-height:1.4;border-bottom:1px solid #dce6ea;padding-bottom:4pt;margin:0 0 5pt}
 .references a{font-size:8pt}
+.references.long{break-before:page}
+.references .observation{color:#075f61;background:#edf6f5;padding:4pt;margin:3pt 0}
 .cover{break-after:page;border-top:6pt solid #123656;padding-top:36mm}
 .cover h2{display:none}
 .cover h1,.cover:not(:has(h1)) p:first-of-type{font-size:25pt;border-top:0;text-wrap:balance;line-height:1.5;text-align:left;border-bottom:2px solid #128477;padding-bottom:14mm;margin-bottom:14mm}
@@ -131,6 +137,30 @@ function report(raw: string, sources: Chunk[], query: string) {
         options={{
           forceWrapper: true,
           overrides: {
+            h1: {
+              component: ({ children, id }) => {
+                // Keep formatted titles and custom cover pages intact.
+                const content = React.Children.toArray(children);
+                const parts =
+                  !cover &&
+                  content.length === 1 &&
+                  typeof content[0] === 'string'
+                    ? content[0].match(/^([^：]{4,22}：)(.{8,})$/u)
+                    : null;
+                return (
+                  <h1 id={id}>
+                    {parts ? (
+                      <>
+                        <span className="topic">{parts[1]}</span>
+                        {parts[2]}
+                      </>
+                    ) : (
+                      children
+                    )}
+                  </h1>
+                );
+              },
+            },
             reportmath: { component: ReportMath },
             citation: {
               component: ({ sourceid, page, multipage }) => {
@@ -194,9 +224,12 @@ function report(raw: string, sources: Chunk[], query: string) {
       : render(markdown);
   // Keep original IDs even if only a sparse subset of search results was cited.
   const rows = references(sources);
+  const stats = citedStatistics(clean, sources);
   const appendix = rows.length
     ? renderToStaticMarkup(
-        <section className="references">
+        <section
+          className={rows.length >= 12 ? 'references long' : 'references'}
+        >
           <h2>正文及图表引用资料</h2>
           {rows.map(({ id, ref, additionalPages }) => {
             return (
@@ -205,6 +238,11 @@ function report(raw: string, sources: Chunk[], query: string) {
                   [{id}] {ref?.title || '来源待核'}
                 </strong>
                 <small>{ref?.detail}</small>
+                {Array.from(stats.get(id) ?? [], (line) => (
+                  <small className="observation" key={line}>
+                    {line}
+                  </small>
+                ))}
                 {ref?.href && <a href={ref.href}>{ref.href}</a>}
                 {additionalPages.length > 0 && (
                   <small>

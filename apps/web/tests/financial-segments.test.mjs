@@ -255,3 +255,126 @@ test('columns, explicit percent units and complete numeric rows are required', (
   ])
     assert.deepEqual(cells(changed), [], changed);
 });
+
+test('split operating revenue and costs stay distinct from product volume changes', async () => {
+  const { createNumberAudit } =
+    await import('../src/lib/agents/search/reportAudit.ts');
+  const native = [
+    page,
+    '样本股份有限公司2025 年年度报告',
+    '单位：千元 币种：人民币',
+    '主营业务分产品情况',
+    '分产品 主营业务',
+    '收入',
+    '主营业务',
+    '成本',
+    '毛利率',
+    '（%）',
+    '主营业务收',
+    '入比上年增',
+    '减（%）',
+    '主营业务成',
+    '本比上年增',
+    '减（%）',
+    '毛利率比上',
+    '年增减（%）',
+    '集成电路晶圆',
+    '制造代工 8,000 6,400 20 15.3 12.6 增加 1.9',
+    '个百分点',
+    '其他主营业务 2,000 1,400 30 -1.6 12.2 减少 8 个百分点',
+    '主要产品 单位 生产量 销售量 库存量 生产量比上年增减（%） 销售量比上年增减（%） 库存量比上年增减（%）',
+    '晶圆 片 200 185 35 11.1 16.3 -1.2',
+  ].join('\n');
+  const parsed = cells(native);
+  assert.equal(parsed.length, 10);
+  assert.equal(parsed[3].segment, '集成电路晶圆制造代工');
+  assert.equal(parsed[3].value, '15.3');
+  const audit = createNumberAudit(
+    [{ content: native, metadata: { evidenceType: 'excerpt' } }],
+    '分析经营情况',
+    true,
+  );
+  const check = (s) => audit(s + ' [1]（PDF 第 4 页）。');
+  for (const s of [
+    '2025年晶圆销量同比增长16.3%，晶圆代工收入增长15.3%',
+    '晶圆制造代工成本同比增长12.6%',
+    '其他主营业务收入下降1.6%',
+  ])
+    assert.deepEqual(check(s), [], s);
+  for (const s of [
+    '晶圆销量增长15.3%',
+    '晶圆代工收入增长12.6%',
+    '晶圆代工收入增长16.3%',
+    '晶圆代工成本增长15.3%',
+    '其他主营业务收入增长15.3%',
+    '晶圆代工收入增长20%',
+    '2024年晶圆代工收入增长15.3%',
+  ])
+    assert.ok(check(s).length, s);
+  for (const raw of [
+    native.replace('集成电路晶圆', '集成电路晶圆\n' + page),
+    native.replace('主营业务成\n本比', '主营业务收\n入比'),
+    native.replace('主营业务\n收入', '主营业务\n成本'),
+  ])
+    assert.deepEqual(cells(raw), []);
+});
+
+test('only the audit includes industry and region panels, preserving the sign and unit of changes', async () => {
+  const { createNumberAudit } =
+    await import('../src/lib/agents/search/reportAudit.ts');
+  const source = { content: annual, metadata: { evidenceType: 'excerpt' } };
+  const raw = financialSegments(source, 'audit');
+  assert.equal(raw.length, 24);
+  assert.equal(new Set(raw.map((row) => row.tableId)).size, 3);
+  const run = createNumberAudit([source], '分析公司业务', true);
+  const check = (text) => run(text + ' [1]（PDF 第 4 页）。');
+  for (const text of [
+    '电气装备制造业毛利率下降3.45个百分点',
+    '甲类毛利率上升0.8个百分点',
+    '乙类毛利率下降0.21个百分点',
+    '东部营业成本同比增长22.22%',
+  ])
+    assert.deepEqual(check(text), [], text);
+  for (const text of [
+    '电气装备制造业毛利率上升3.45个百分点',
+    '甲类毛利率下降0.21个百分点',
+    '乙类毛利率下降0.21%',
+    '东部营业成本同比增长14.42%',
+  ])
+    assert.ok(check(text).length, text);
+});
+
+test('two product changes and a wrapped volume transition keep their original order', async () => {
+  const { createNumberAudit } =
+    await import('../src/lib/agents/search/reportAudit.ts');
+  const content = [
+    page,
+    report,
+    '主要产品 单位 生产量 销售量 库存量 生产量比上年同期增减（%） 销售量比上年同期增减（%） 库存量比上年同期增减（%）',
+    '先进封装   百万颗   120   115   30   10.5   6.25   -2.3',
+    '传统封装   百万颗   330   280   90   7.5   4.8   -5.1',
+    '销量由上年同期的230万片增加10%至本期的253',
+    '万片。',
+  ].join('\n');
+  const run = createNumberAudit(
+    [{ content, metadata: { evidenceType: 'excerpt' } }],
+    '产销分析',
+    true,
+  );
+  const check = (text) => run(text + ' [1]（PDF 第 4 页）。');
+  assert.deepEqual(check('先进封装和传统封装销量分别增长6.25%和4.8%'), []);
+  assert.ok(check('先进封装和传统封装销量分别增长4.8%和6.25%').length);
+  assert.deepEqual(check('销量由上年同期的230万片增至253万片'), []);
+  assert.ok(check('销量由上年同期的253万片增至230万片').length);
+  assert.ok(check('销量由上年同期的230万片增至253万颗').length);
+});
+
+test('a narrow multi-line product label is bound to a complete numeric row in the same passage', () => {
+  const raw = annual.replace('甲类   300', '精 密\n电 子\n元 件\n300');
+  const rows = cells(raw);
+  assert.equal(rows[0].segment, '精密电子元件');
+  assert.equal(rows[3].value, '15.73');
+  assert.match(rows[0].row, /^300/);
+  assert.deepEqual(cells(raw.replace('元 件', '元 件\n' + page)), []);
+  assert.deepEqual(cells(raw.replace('精 密\n电 子\n元 件\n', '')), []);
+});
