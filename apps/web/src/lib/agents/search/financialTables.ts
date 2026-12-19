@@ -827,6 +827,67 @@ function repeatedAnnualYear(
   if (pages.size >= 2) return report.year;
 }
 
+// A summary may print the dated title only on the cover. Require the
+// same ticker AND issuer abbreviation in the native stock listing on
+// the data page. Never take the date from a query or download URL.
+function halfYearCover(parts: ReturnType<typeof evidencePassages>) {
+  const first = parts[0];
+  if (first?.page !== 1 || first.needsReview) return;
+  const [folio, identity, issuer, title] = first.text.split('\n').map(compact);
+  const ticker = identity?.match(/^公司代码:(\d{6})公司简称:(\p{L}{2,16})$/u);
+  const year = title?.match(/^((?:19|20)\d{2})年半年度报告摘要$/)?.[1];
+  if (
+    folio !== '1' ||
+    !ticker ||
+    !year ||
+    !issuer.startsWith(ticker[2]) ||
+    claimContext(issuer).issuer !== issuer
+  )
+    return;
+  return { year, issuer, code: ticker[1], name: ticker[2] };
+}
+
+// The denomination covers two consecutive panels with different dates.
+// Consume the balance rows only after matching both complete headings.
+function summaryIncome(
+  lines: string[],
+  i: number,
+  page: number,
+  cover: NonNullable<ReturnType<typeof halfYearCover>>,
+) {
+  if (
+    compact(lines[0]) !== String(page) ||
+    compact(lines[i - 1] ?? '') !== '二、主要财务数据' ||
+    !lines.slice(1, i).some((line) => {
+      const [kind, , name, code] = split(line);
+      return kind === 'A股' && name === cover.name && code === cover.code;
+    })
+  )
+    return;
+  const balance = wrappedEnd(
+    lines,
+    i + 1,
+    '本报告期末上年度末本报告期末比上年度末增减(%)',
+  );
+  if (
+    balance === undefined ||
+    !['总资产', '归属于上市公司股东的净资产'].every((metric, j) => {
+      const [name, ...values] = split(lines[balance + j + 1] ?? '');
+      return (
+        name === metric &&
+        values.length === 3 &&
+        values.every((v) => number.test(v))
+      );
+    })
+  )
+    return;
+  return wrappedEnd(
+    lines,
+    balance + 3,
+    '本报告期上年同期本报告期比上年同期增减(%)',
+  );
+}
+
 // Ordinary table state stays on its page. Only independently checked
 // continuations can supply observations from the next page.
 export function financialCells(
@@ -841,6 +902,8 @@ export function financialCells(
   const output: FinancialCell[] = [];
   const parts = evidencePassages(source);
   const filingYear = repeatedAnnualYear(parts, source.metadata.title);
+  const cover = !source.metadata.unverified ? halfYearCover(parts) : undefined;
+  let summary: ReturnType<typeof halfYearCover>;
   if (!source.metadata.unverified && source.metadata.method !== 'vision')
     for (const pair of filingContinuations(
       parts,
@@ -858,6 +921,7 @@ export function financialCells(
   let incompatibleUnit = false;
   let continuation = '';
   const reset = () => {
+    summary = undefined;
     labels = [];
     unit = '';
     incompatibleUnit = false;
@@ -923,6 +987,21 @@ export function financialCells(
           continue;
         reset();
         unit = declaration[1];
+        if (
+          cover &&
+          part.page &&
+          !report &&
+          !interim &&
+          text.endsWith('币种:人民币')
+        ) {
+          const end = summaryIncome(lines, i, part.page, cover);
+          if (end !== undefined) {
+            summary = cover;
+            labels = ['本报告期', '上年同期', '本报告期比上年同期增减(%)'];
+            table++;
+            i = end;
+          }
+        }
         continue;
       }
       if (/^币种:(?:人民币|CNY|RMB)$/i.test(text)) continue;
@@ -952,6 +1031,7 @@ export function financialCells(
         }
       }
       if (header) {
+        summary = undefined;
         if (
           header.includes('本报告期') &&
           (!page || !(report || (interim && header.includes('年初至报告期末'))))
@@ -1043,6 +1123,7 @@ export function financialCells(
       const mixed = labels.includes('年初至报告期末') ? interim : undefined;
       const year =
         mixed?.year ??
+        summary?.year ??
         report?.year ??
         (page && !interim ? filingYear : undefined);
       const latest =
@@ -1073,7 +1154,8 @@ export function financialCells(
           const start = label.startsWith('年初至') ? 1 : mixed.endMonth - 2;
           period = mixed.year + '-' + start + '-' + mixed.endMonth + '月';
         } else if (cellYear && labels.some(isRelativeColumn)) {
-          period = report?.firstHalf ? cellYear + '-1-6月' : cellYear;
+          period =
+            report?.firstHalf || summary ? cellYear + '-1-6月' : cellYear;
         } else if (
           change &&
           labels.some((label) => /^\d{4}年度?$/.test(label))
@@ -1088,7 +1170,7 @@ export function financialCells(
           value,
           unit: delta ? '个百分点' : change ? '%' : denomination,
           year: cellYear,
-          issuer,
+          issuer: summary?.issuer ?? issuer,
           ...(period ? { period } : {}),
           tableId: String(table),
         });

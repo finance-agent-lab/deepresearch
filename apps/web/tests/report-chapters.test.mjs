@@ -211,6 +211,7 @@ async function study({
   financeOverride,
   onReview,
   extraContext = '',
+  tableCase = false,
   disputed = '',
   draftState,
   interruptAt,
@@ -390,6 +391,9 @@ async function study({
                 .content.includes('Reconcile the complete assigned group'))
               ? '\n\n甲公司营业收入为12345亿元 [1]（PDF 第 2 页）。'
               : '') +
+            (tableCase
+              ? '\n\n| 项目 | 预付款比例 | 状态 |\n|---|---|---|\n| 甲 | 比例待核 [1]（PDF 第 2 页） | 待签约 |'
+              : '') +
             '\n\n## 竞争判断\n\n' +
             (invalidDraft ? '行业领先。' : gap + extraContext),
         };
@@ -421,7 +425,16 @@ async function study({
     input,
     async (_, name) => {
       assert.equal(name, 'uploads_search');
-      return { type: 'search_results', results: [source] };
+      const evidence = tableCase
+        ? {
+            ...source,
+            content: source.content.replace(
+              primary,
+              primary + '项目预付款比例为18%。',
+            ),
+          }
+        : source;
+      return { type: 'search_results', results: [evidence] };
     },
   );
   assert.equal(report.sectionEvidence[1].supporting[0].page, 2);
@@ -1554,5 +1567,71 @@ test('one group can reconcile an unverified amount against its evidence, without
     }
     assert.equal(calls.filter((x) => x === '市场现状').length, 3);
     assert.equal(calls.filter((x) => x === 'correction').length, 1);
+  }
+});
+
+test('an explicit table blocker can restore only the unverified cell and keeps independent edits through confirmation', async () => {
+  for (const mode of [
+    'restore',
+    'invent',
+    'relabel',
+    'change-source',
+    'alter-other-cell',
+  ]) {
+    const { stream, calls } = await study({
+      tableCase: true,
+      onReview(request, decision) {
+        if (request.paragraphs) {
+          const [row] = request.paragraphs;
+          assert.deepEqual(row.table.withdrawn, [1]);
+          assert.match(row.table.header, /预付款比例/);
+          let replacement = row.text.replace(
+            '比例待核',
+            mode === 'invent' ? '19%' : '18%',
+          );
+          if (mode === 'relabel') replacement = replacement.replace('甲', '乙');
+          if (mode === 'change-source')
+            replacement = replacement.replace('[1]', '[2]');
+          if (mode === 'alter-other-cell')
+            replacement = replacement.replace('待签约', '已签约');
+          return {
+            edits: [
+              { line: row.line, replacement, reason: '按原页补列预付款比例。' },
+            ],
+          };
+        }
+        const row = request.manuscript.find((r) => r.text.startsWith('| 甲 |'));
+        const prose = request.manuscript.find((r) =>
+          r.text.includes('中标公告只能划定入围结果'),
+        );
+        if (request.outstanding) {
+          assert.match(row.text, /18%/);
+          assert.match(prose.text, /核对验收单/);
+          return decision;
+        }
+        return {
+          ...decision,
+          edits: [
+            {
+              line: prose.line,
+              replacement: prose.text + '实际交货还需核对验收单。',
+              reason: '保留验收边界。',
+            },
+          ],
+          blockers: ['第' + row.line + '行缺少预付款比较。'],
+        };
+      },
+    });
+    if (mode === 'restore') {
+      const result = await Array.fromAsync(stream);
+      assert.equal(result.length, 1);
+      assert.match(result[0].contentChunk, /核对验收单/);
+      assert.match(result[0].contentChunk, /18%/);
+      assert.deepEqual(calls.slice(-3), ['editor', 'correction', 'editor']);
+    } else
+      await assert.rejects(
+        stream.next(),
+        /Invalid research plan|Report verification failed/,
+      );
   }
 });

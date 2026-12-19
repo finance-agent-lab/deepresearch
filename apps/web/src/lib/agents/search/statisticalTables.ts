@@ -34,6 +34,30 @@ type Part = ReturnType<typeof evidencePassages>[number];
 const tradeHeading =
   /^([\p{L}\d—–~-]{0,32}?)(?:贸易|进出口)?(?:流向|方向)\|(?:进口|出口)(?:\((?:统计公报|公报)?表(\d+)\))?\|/u;
 
+// In year-by-year comparisons each column names its own flow. A combined
+// 进出口 column must never stand in for either direction.
+export function annualTradeColumns(headers: string[]) {
+  if (!/^(?:期间|年度|年份)$/.test(headers[0])) return;
+  const columns = headers.map(
+    (header) =>
+      header.match(
+        /^([\p{L}]{0,24}(?<!进)(?:进口|出口)(?:数量|金额))(?:\([^()]+\))?$/u,
+      )?.[1] ?? '',
+  );
+  if (
+    columns.some(Boolean) &&
+    headers.every(
+      (header, i) =>
+        !i ||
+        columns[i] ||
+        /^(?:来源|(?:\p{L}*产量|进出口(?:数量|金额))(?:\([^()]+\))?)$/u.test(
+          header,
+        ),
+    )
+  )
+    return columns;
+}
+
 // A report may put the direction in the first cell and each growth rate
 // in a separate column. Bind only explicitly named measures. The header
 // can supply a year and product, never the row's citations or any values.

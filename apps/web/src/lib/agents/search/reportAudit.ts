@@ -17,6 +17,7 @@ import {
 } from './financialTables.ts';
 import {
   annualBulletinCells,
+  annualTradeColumns,
   matchesTradeTable,
   statisticalCells,
   statisticalWindow,
@@ -344,6 +345,7 @@ function checkSeries(
 // Interpret a numeric table cell with its column's unit, never its neighbor's.
 function* sentences(markdown: string) {
   let headers: string[] = [];
+  let flows: string[] | undefined;
   let units: string[] = [];
   let changes: string[] = [];
   // Resolve protected spans before splitting sentences. Keep amounts in math
@@ -354,15 +356,21 @@ function* sentences(markdown: string) {
       visible[index] === '[' ? mark : ' ',
     ),
   ).replace(/`+[^`\n]*`+/g, '');
-  for (const row of normalize(prose).split('\n')) {
+  for (const raw of prose.split('\n')) {
+    const row = normalize(raw);
     if (row.includes('|')) {
-      const cells = row
+      // “公司｜业务” inside a Markdown cell uses a full-width separator.
+      // Resolve actual column boundaries before normalizing its text.
+      const cells = (raw.includes('|') ? raw : row)
         .trim()
         .replace(/^\||\|$/g, '')
         .split('|')
-        .map((s) => s.trim());
+        .map((s) => normalize(s.trim()));
       if (cells.every((c) => /^:?-+:?$/.test(c))) continue;
-      const labels = cells.map(columnUnit);
+      const horizontal = annualTradeColumns(cells);
+      const labels = cells.map((label) =>
+        columnUnit(horizontal ? label.replace(/元人民币\)$/, '元)') : label),
+      );
       // Bind each percentage to its own printed YoY column. A shared
       // citation at the end of the row cannot make the columns fungible.
       const metrics = cells.map((cell) => {
@@ -373,7 +381,8 @@ function* sentences(markdown: string) {
           )?.[1];
         return name && metricBefore(name) ? name : '';
       });
-      if (labels.some(Boolean) || metrics.some(Boolean)) {
+      if (horizontal || labels.some(Boolean) || metrics.some(Boolean)) {
+        flows = horizontal;
         headers = cells;
         units = labels;
         changes = metrics;
@@ -383,6 +392,18 @@ function* sentences(markdown: string) {
           // financial column. Keep its metric with both monetary amounts.
           if (changes[i] && /^(?:由|从)(?:上年同期|去年同期|上期)/.test(cell))
             return changes[i] + cell;
+          if (metricBefore(headers[i]) && /^同比[+-]?\d/.test(cell))
+            return headers[i] + cell;
+          // The comparison period can be printed once in a separate
+          // column. Do not assume a prior period for an undated transition.
+          if (
+            metricBefore(headers[i]) === 'operating_cash_flow' &&
+            cells.some(
+              (s, j) => headers[j] === '对比期间' && /对上年同期$/.test(s),
+            ) &&
+            /^由[+-]?[\d,.]+元转为[+-]?[\d,.]+元/.test(cell)
+          )
+            return headers[i] + cell.replace(/^由/, '由上年同期的');
           const amount =
             changes[i] && cell.match(/^\**([+-]?[\d,.]+)(%?)\**\s*(?=\[|$)/);
           if (
@@ -404,6 +425,20 @@ function* sentences(markdown: string) {
             ? cell.replace(value, value + units[i])
             : cell;
         });
+        if (flows) {
+          const year = replaceCitations(bound[0], () => '').trim();
+          if (/^(?:19|20)\d{2}年$/.test(year)) {
+            // A per-cell citation takes precedence over the source column.
+            // Keep the year but never borrow a sibling cell's direction or citation.
+            const shared = headers.at(-1) === '来源' ? bound.pop()! : '';
+            yield bound[0] + ' | ' + shared;
+            for (let i = 1; i < bound.length; i++) {
+              const ref = scanCitations(bound[i]).length ? '' : shared;
+              yield year + ' | ' + flows[i] + bound[i] + ' ' + ref;
+            }
+            continue;
+          }
+        }
         const trade = tradeTableRow(headers, bound);
         if (trade) yield trade;
         else if (
@@ -769,6 +804,32 @@ export function createNumberAudit(
       const local = cells.filter((c) => c.partIndex === partIndex);
       // Bind metrics and years to their own columns, never to the entire row.
       const tableRows = new Set(local.map((c) => c.row));
+      // A reconstructed copy can truncate a wrapped metric. If the native
+      // row supplies all three cells on this page, use its dated contexts.
+      if (strict && page && text.includes('表格 |')) {
+        for (const line of text.split('\n')) {
+          const pair = normalize(line).match(
+            /^表格 \| .+ \| 本报告期:([\d,.-]+) \| 上年同期:([\d,.-]+) \| 同期增减\(%\):([\d,.-]+)$/,
+          );
+          if (
+            pair &&
+            cells.some(
+              (c) =>
+                parts[c.partIndex]?.page === page &&
+                c.period &&
+                c.issuer &&
+                c.unit === '%' &&
+                c.value === pair[3] &&
+                c.row
+                  .trim()
+                  .split(/\s{2,}|\t+/)
+                  .slice(-3)
+                  .join('|') === pair.slice(1).join('|'),
+            )
+          )
+            tableRows.add(line.trim());
+        }
+      }
       const prose = text
         .split('\n')
         .map((line) => (tableRows.has(line.trim()) ? '' : line))
