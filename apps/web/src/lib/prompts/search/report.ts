@@ -1,3 +1,23 @@
+// Both directions use the same vocabulary. Check prohibitions first so
+// "不要再结合公开来源" cannot be read as the permission "结合公开来源".
+const publicSource =
+  '(?:联网|上网|外网|外部(?:资料|数据|来源)?|网页|公开(?:资料|数据|来源)|网络(?:资料|搜索|检索))';
+const publicAction =
+  '(?:使用|用|结合|查阅|查找|查|检索|搜集|搜索|搜|参考|访问|引入|引用|加入|通过|借助)?';
+const forbidPublic = new RegExp(
+  '(?:不(?:要|用|需(?:要)?|得|可(?:以)?|允许|能|应(?:当)?)?|未允许|禁止|无需|别|并非允许)\\s*(?:再)?' +
+    publicAction +
+    '(?:任何)?(?:' +
+    publicSource +
+    '|搜索)',
+);
+const allowPublic = new RegExp(
+  '(?:允许|可以|请|改用|改为|结合|加入|也|需要|同时|再|并)' +
+    publicAction +
+    publicSource +
+    '|^(?:联网|上网)(?:查|搜|核|检)',
+);
+
 export function sourcePolicy(query: string): 'local' | 'links' | 'open' {
   const text = query
     .normalize('NFKC')
@@ -6,7 +26,8 @@ export function sourcePolicy(query: string): 'local' | 'links' | 'open' {
       '',
     );
   if (
-    /不(?:要|用|需(?:要)?|得|可)?(?:再)?(?:联网|上网|搜索(?:网页)?|查外网|使用外部)|(?:禁止|无需)(?:联网|搜索)|offline only|(?:do not|don['’]t) (?:browse|search)|no web search/i.test(
+    forbidPublic.test(text) ||
+    /offline only|(?:do not|don['’]t|never) (?:browse|search|use (?:the web|online sources|external sources))|no web search/i.test(
       text,
     )
   )
@@ -35,6 +56,51 @@ export function sourcePolicy(query: string): 'local' | 'links' | 'open' {
       return /^(?:links?|urls?)$/i.test(match[0]) ? 'links' : 'local';
   }
   return 'open';
+}
+
+// Resolve restrictions from user turns before any history is shortened. A
+// previous answer, its URLs and the planner's interpretation cannot grant
+// permission to use a tool. A new topic starts with its own source policy.
+function continuesReport(text: string) {
+  const q = text.trim().normalize('NFKC');
+  if (
+    /^(?:新话题|另一个问题|换个问题|换个话题|重新开始|忽略(?:之前|前面|上文)|new (?:topic|question)|start over)/i.test(
+      q,
+    )
+  )
+    return false;
+  const reference =
+    /上(?:一轮|一篇|一份|一个|一条|面|文|述|篇|次|个)|前(?:文|面|述|两者)|刚才|刚刚|原(?:稿|报告|提纲|要求|有约束)|这(?:一章|个|些|份|篇|两|几|点|段|里|方面)|那(?:个|些|两|几)|它|两者|其中|第\s*[一二三四五六七八九十百\d]+\s*(?:章节?|节|部分|点|家)|照旧|沿用|同(?:样|上|口径)|接着|继续|再(?:来|做|看|说|写|加|深入|分析|比较|对比|展开|细化|补|改|详细|具体|查|回答|解释|讲|细一点)|^(?:那|还有|和同行|重点看|只分析|怎么解释|如何验证)|呢\??$/;
+  const edit =
+    /^(?:请|帮我|给我|麻烦|再|更|把|重点|进一步|深度|深入|只|也|并|多|想要)*(?:展开|补充|深挖|改为|改成|增加|加上|删|压缩|缩短|精简|翻译成|翻译一下|写得|扩写|重写|改写|重做|润色|细化|换成|更新到|截至改为|截止(?:日|时间)?改为|列出(?:证据|出处|来源)|讲讲$)/;
+  const shortQuestion =
+    /^(?:请|帮我|再|更|说得)*(?:为什么|详细|具体|深入|简短|细|对比|分析|风险|原因|结论|证据|依据|区别|影响|对策|建议)(?:一点|一下|点|些|有哪些|是什么|在哪里|如何|怎么样|原因是什么|怎么说)?[?.。!]*$/;
+  const followUp =
+    /\b(?:those|above|previous|continue|elaborate|expand|rewrite|revise|follow[- ]up|what about|how about|more detail|section \d+|chapter \d+|shorten|translate into|focus on|same (?:scope|format|topic)|this (?:report|analysis))\b|^(?:it|its|their|they|these|both)\b|\b(?:it|them|this|that)[?.!]*$|\b(?:does|do|would|is|are) (?:it|they|this|that)\b/i;
+  return (
+    reference.test(q) ||
+    edit.test(q) ||
+    shortQuestion.test(q) ||
+    followUp.test(q)
+  );
+}
+
+export function reportThread(query: string, earlier: string[]) {
+  let start = earlier.length;
+  let turn = query;
+  while (start && continuesReport(turn)) turn = earlier[--start];
+  const previous = earlier.slice(start);
+  for (let i = earlier.length; i >= start; i--) {
+    const request = i === earlier.length ? query : earlier[i];
+    const policy = sourcePolicy(request);
+    if (policy !== 'open') return { previous, policy };
+    if (
+      allowPublic.test(request) ||
+      /\b(?:search the web|browse the web|use online sources)\b/i.test(request)
+    )
+      break;
+  }
+  return { previous, policy: 'open' as const };
 }
 
 export function isResearchReport(query: string) {

@@ -1,4 +1,4 @@
-import { isResearchReport, sourcePolicy } from '../prompts/search/report.ts';
+import { isResearchReport, reportThread } from '../prompts/search/report.ts';
 
 export type ResearchMode = 'speed' | 'balanced' | 'quality' | 'deepResearch';
 
@@ -39,9 +39,10 @@ export function researchSourceError(
   query: string,
   sources: string[],
   fileCount: number,
+  earlier: string[] = [],
 ) {
   if (mode !== 'deepResearch' && !isResearchReport(query)) return;
-  const policy = sourcePolicy(query);
+  const { policy } = reportThread(query, earlier);
   if (policy === 'links') {
     if (!sources.includes('web')) return '仅研究指定链接需要启用网页来源。';
     if (!/https?:\/\/[^\s<>"，。；、）】)\]]+/i.test(query))

@@ -207,6 +207,10 @@ export const POST = async (req: Request) => {
           messageId: body.message.messageId,
           config: {
             llm,
+            modelKey: JSON.stringify([
+              body.chatModel.providerId,
+              body.chatModel.key,
+            ]),
             sources: body.sources as SearchSources[],
             ...resolveResearchMode(body),
             fileIds: body.files,

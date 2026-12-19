@@ -344,11 +344,20 @@ const md = [
   '',
   '## 研究与审核记录',
   '',
+  ...(trace.resume
+    ? [
+        '断线恢复沿用原始运行 ' +
+          cell(trace.resume.evidenceTraceId) +
+          ' 的检索与取证记录，复用 ' +
+          trace.resume.groups +
+          ' 组草稿。本次运行单独核验正文、审稿与发布。',
+      ]
+    : []),
   trace.question
     ? '研究问题　' + cell(trace.question)
     : '未记录单独的研究设计，以下按实际提纲核对。',
   ...(trace.scope ? ['研究范围　' + cell(trace.scope)] : []),
-  `执行检索 ${trace.searches.length} 次，已写入 ${trace.completed.length}/${trace.groups} 组，独立审稿 ${trace.editorialPass ?? 0} 轮。终审记录${trace.finalReview ? '已保存' : '缺失'}。`,
+  `${trace.resume ? '原始运行检索' : '执行检索'} ${trace.searches.length} 次，已写入 ${trace.completed.length}/${trace.groups} 组，独立审稿 ${trace.editorialPass ?? 0} 轮。终审记录${trace.finalReview ? '已保存' : '缺失'}。`,
   ...trace.locatorIssues.map(
     (r) => '- 行 ' + r.line + '　#' + r.id + '　' + r.problem,
   ),

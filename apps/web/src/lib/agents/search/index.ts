@@ -1,6 +1,12 @@
-import { SearchAgentInput } from './types';
+import type { SearchAgentInput } from './types';
 import SessionManager from '@/lib/session';
 import { gatherEvidence } from './research';
+import {
+  retryIdentity,
+  takeInterrupted,
+  rememberInterrupted,
+} from './reportRetry.ts';
+import { currentTraceId, traceEvent } from '@/lib/trace';
 import { prepareAnswer } from './answer';
 import db from '@/lib/db';
 import { messages } from '@/lib/db/schema';
@@ -57,10 +63,33 @@ class SearchAgent {
         .execute();
     }
 
-    const { widgetOutputs, searchResults } = await gatherEvidence(
-      session,
-      input,
-    );
+    const identity = retryIdentity(input);
+    const prior =
+      exists?.status === 'error' && exists.backendId
+        ? SessionManager.getSession(exists.backendId)
+        : undefined;
+    const resumed = takeInterrupted(prior, identity);
+    const draftState = resumed?.draft ?? { groups: [] };
+    if (resumed && prior) {
+      const blocks = prior.getAllBlocks().filter((b) => b.type === 'research');
+      for (const block of blocks) session.emitBlock(structuredClone(block));
+      traceEvent('report.resume', {
+        previousSession: prior.id,
+        evidenceTraceId: resumed.evidenceTraceId,
+        evidenceSessionId: resumed.evidenceSessionId,
+        groups: draftState.groups.length,
+        queries: blocks.flatMap((b) =>
+          b.data.subSteps.flatMap((s) =>
+            s.type === 'searching' ? s.searching : [],
+          ),
+        ),
+        sources: resumed.research.searchFindings.length,
+        report: resumed.research.report,
+      });
+    }
+    const { widgetOutputs, searchResults } = resumed
+      ? { widgetOutputs: [], searchResults: resumed.research }
+      : await gatherEvidence(session, input);
     for (const output of widgetOutputs) {
       session.emitBlock({
         id: crypto.randomUUID(),
@@ -69,7 +98,7 @@ class SearchAgent {
       });
     }
     const { sources, answerStream } = prepareAnswer(
-      input,
+      identity ? { ...input, draftState } : input,
       searchResults,
       widgetOutputs,
     );
@@ -82,7 +111,21 @@ class SearchAgent {
     }
     session.emit('data', { type: 'researchComplete' });
 
-    await session.streamText(answerStream);
+    try {
+      await session.streamText(answerStream);
+    } catch (error) {
+      const checkpoint = rememberInterrupted(
+        session,
+        identity,
+        searchResults,
+        draftState,
+        error,
+        resumed ? resumed.evidenceTraceId : currentTraceId(),
+        resumed?.evidenceSessionId,
+      );
+      if (checkpoint) traceEvent('report.interrupted', checkpoint);
+      throw error;
+    }
 
     const commit = await db
       .update(messages)

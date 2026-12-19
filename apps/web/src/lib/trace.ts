@@ -93,6 +93,10 @@ export function tracing() {
   return !!runs.getStore() && !runs.getStore()?.closed;
 }
 
+export function currentTraceId() {
+  return tracing() ? runs.getStore()?.id : undefined;
+}
+
 export function traceEvent(name: string, data: unknown) {
   const run = runs.getStore();
   if (!run || run.closed) return;

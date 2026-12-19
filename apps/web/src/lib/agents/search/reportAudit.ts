@@ -13,8 +13,14 @@ import {
   financialColumn,
   physicalUnit,
   quarterlyQuantities,
+  type FinancialCell,
 } from './financialTables.ts';
-import { statisticalCells, statisticalWindow } from './statisticalTables.ts';
+import {
+  annualBulletinCells,
+  statisticalCells,
+  statisticalWindow,
+} from './statisticalTables.ts';
+import { monthlyTradeComparison, tradeNarrative } from './tradeNarrative.ts';
 import { evidencePassages } from '../../utils/pdfEvidence.ts';
 import {
   withoutFences,
@@ -55,7 +61,7 @@ function metricBefore(prefix: string) {
   const label = prefix
     .trim()
     .replace(
-      /(?:同比|较上年(?:同期)?)?(?:增长|下降|减少|下滑|上升|增加|提升)\s*$/,
+      /(?:(?:同比|较上年(?:同期)?)仅?)?(?:增长|下降|减少|下滑|上升|增加|提升|增|降|同比)\s*$/,
       '',
     )
     .replace(/(?:为|达到|达|是|约|[:=]|was|of|at|totaled)\s*$/i, '')
@@ -99,7 +105,17 @@ function metricBefore(prefix: string) {
   if (/(?:利润总额|税前利润|profit before tax)$/i.test(label))
     return 'pretax_profit';
   if (
-    /(?:经营现金流|经营活动(?:产生的)?现金流量净额|经营性现金净流入|operating cash flow)$/i.test(
+    /购建(?:固定资产、\s*无形资产和其他)?长期资产(?:支付的现金|的?现金支出)$/.test(
+      label,
+    )
+  )
+    return 'long_term_asset_purchases';
+  if (/投资(?:活动(?:产生的)?)?现金流(?:量)?(?:净额)?$/.test(label))
+    return 'investing_cash_flow';
+  if (/筹资(?:活动(?:产生的)?)?现金流(?:量)?(?:净额)?$/.test(label))
+    return 'financing_cash_flow';
+  if (
+    /(?:经营(?:活动(?:产生的)?)?现金流(?:量)?(?:净额)?|经营性现金净流入|operating cash flow)$/i.test(
       label,
     )
   )
@@ -168,7 +184,7 @@ function numeric(s: string) {
     const decline =
       (unit === '%' || unit === '个百分点') &&
       !/^[+-]/.test(value) &&
-      /(?:下降|减少|下滑|降低|回落|下跌|decreased by|declined by|fell by)\s*$/i.test(
+      /(?:(?:下降|减少|下滑|降低|回落|下跌|收窄)了?|decreased by|declined by|fell by)\s*$/i.test(
         text.slice(Math.max(0, match.index - 24), match.index),
       );
     tokens.push({
@@ -326,6 +342,7 @@ function checkSeries(
 // Interpret a numeric table cell with its column's unit, never its neighbor's.
 function* sentences(markdown: string) {
   let units: string[] = [];
+  let changes: string[] = [];
   // Resolve protected spans before splitting sentences. Keep amounts in math
   // visible to the audit, but never promote a subscript or a link to a citation.
   const visible = maskNonProse(markdown);
@@ -343,18 +360,52 @@ function* sentences(markdown: string) {
         .map((s) => s.trim());
       if (cells.every((c) => /^:?-+:?$/.test(c))) continue;
       const labels = cells.map(columnUnit);
-      if (labels.some(Boolean)) units = labels;
-      else if (units.length === cells.length) {
-        yield cells
-          .map((cell, i) => {
-            const value = replaceCitations(cell, () => '')
-              .replace(/\*/g, '')
-              .trim();
-            return units[i] && tableNumber.test(value)
-              ? cell.replace(value, value + units[i])
-              : cell;
-          })
-          .join(' | ');
+      // Bind each percentage to its own printed YoY column. A shared
+      // citation at the end of the row cannot make the columns fungible.
+      const metrics = cells.map((cell) => {
+        const name = cell
+          .replace(/[\s*]/g, '')
+          .match(
+            /^([\p{Script=Han}]{2,32})同比(?:增减|增长)?(?:\(%\))?$/u,
+          )?.[1];
+        return name && metricBefore(name) ? name : '';
+      });
+      if (labels.some(Boolean) || metrics.some(Boolean)) {
+        units = labels;
+        changes = metrics;
+      } else if (units.length === cells.length) {
+        const bound = cells.map((cell, i) => {
+          const amount =
+            changes[i] && cell.match(/^\**([+-]?[\d,.]+)(%?)\**\s*(?=\[|$)/);
+          if (
+            amount &&
+            tableNumber.test(amount[1]) &&
+            (amount[2] || units[i] === '%')
+          )
+            return (
+              changes[i] +
+              '同比' +
+              amount[1] +
+              '% ' +
+              cell.slice(amount[0].length)
+            );
+          const value = replaceCitations(cell, () => '')
+            .replace(/\*/g, '')
+            .trim();
+          return units[i] && tableNumber.test(value)
+            ? cell.replace(value, value + units[i])
+            : cell;
+        });
+        if (
+          cells.length > 2 &&
+          !changes[0] &&
+          !scanCitations(cells[0]).length &&
+          cells
+            .slice(1)
+            .every((cell, i) => changes[i + 1] && scanCitations(cell).length)
+        )
+          yield* bound.slice(1).map((cell) => bound[0] + ' | ' + cell);
+        else yield bound.join(' | ');
         continue;
       } else units = [];
     } else units = [];
@@ -386,8 +437,129 @@ const identifier = /\b[A-Z][A-Z0-9]{0,23}-\d{3,12}\b/g;
 
 type Observation = ClaimContext & {
   column?: ReturnType<typeof financialColumn>;
+  continued?: boolean;
   statistical?: boolean;
+  restated?: FinancialCell['restated'];
+  trade?: string;
 };
+
+// “本报告期” and “年初至报告期末” can share the same dated
+// quarterly heading. Check their local qualifiers as well as the dates.
+function matchesContinuation(
+  claim: Observation,
+  item: Observation,
+  prefix: string,
+) {
+  if (!item.metric || !item.window) return false;
+  const text = prefix.replace(/\s/g, '');
+  // Only elide the metric for an adjacent comparison of the same
+  // measure, e.g. a quarterly rate followed by “前三季度累计同比增长…”.
+  if (!claim.metric) {
+    const pair = text.match(
+      /([^,;|]+?)[+-]?\d+(?:\.\d+)?%,(?:前三季度|前九个月|年初至报告期末|第三季度|当季|单季)(?:累计)?同比(?:增长|下降|增加|减少)$/,
+    );
+    if (!pair || metricBefore(pair[1]) !== item.metric) return false;
+  }
+  const [from, to] = item.window.split('-').map(Number);
+  const clause = text.split(/[,;|、]/).at(-1)!;
+  if (/累计|年初至报告期末/.test(clause) && from !== 1) return false;
+  if (
+    (/单季|当季|本季度/.test(clause) ||
+      (to !== 12 && clause.includes('本报告期'))) &&
+    to - from !== 2
+  )
+    return false;
+  return true;
+}
+
+// The restatement basis can introduce several clauses, while the particular
+// quarter or cumulative period belongs to the metric in the current clause.
+function matchesRestatement(
+  claim: Observation,
+  item: Observation,
+  prefix: string,
+) {
+  const text = prefix.replace(/\s/g, '').replace(/(?<=\d),(?=\d{3}\b)/g, '');
+  const local = text.split(/[,;、|]/).at(-1)!;
+  if (
+    !item.restated ||
+    !item.issuer ||
+    !item.year ||
+    !item.window ||
+    claim.trade ||
+    /(?:重述|调整)前|(?:未|不)(?:按|采用|经)?(?:追溯)?(?:重述|调整)|原口径/.test(
+      text,
+    )
+  )
+    return false;
+  // An elided metric is valid only for an adjacent current → adjusted
+  // comparison → growth sequence whose amounts match this exact native row.
+  const pair = text.match(
+    /(?:^|[,;、|])([^,;、|]*?(?:营业收入|营收|利润总额))(?:为)?([+-]?\d+\.\d{2})元,(?:上年同期|去年同期)(?:重述|调整)后(?:为)?(?:([+-]?\d+\.\d{2})元,(?:(?:重述|调整)后口径)?同比(?:增长|下降))?$/,
+  );
+  if (
+    pair &&
+    (pair[2] !== item.restated.current ||
+      (pair[3] && pair[3] !== item.restated.prior))
+  )
+    return false;
+  if ((pair ? metricBefore(pair[1]) : claim.metric) !== item.metric)
+    return false;
+  if (item.column === 'current') {
+    if (claim.column && claim.column !== 'current') return false;
+  } else if (item.column === 'prior') {
+    if (
+      claim.column !== 'prior' ||
+      !/(?:上年同期|去年同期)(?:重述|调整)后/.test(local)
+    )
+      return false;
+  } else if (
+    claim.column !== 'change' ||
+    !/(?:同比|比上年同期)/.test(local) ||
+    !/(?:重述后|调整后|经(?:追溯)?(?:重述|调整)|按重述口径)/.test(text)
+  )
+    return false;
+  // A separately stated period in the opening qualification still applies.
+  // Do not inherit a different metric's period across a prior percentage.
+  const window = claimContext(text.split('%').at(-1)!).window;
+  const quarter = /当季|单季|本报告期/.test(pair?.[1] ?? local);
+  const cumulative = /累计|年初至报告期末/.test(pair?.[1] ?? local);
+  if (!window && !quarter && !cumulative) return false;
+  const [start, end] = item.window.split('-').map(Number);
+  if (
+    (quarter && (cumulative || end - start !== 2)) ||
+    (cumulative && start !== 1)
+  )
+    return false;
+  return compatibleScope({ ...claim, window }, item);
+}
+
+// Bind the direction and measure to their own change rate. In a paired
+// comparison the two rates follow the same order as the two observations.
+function tradeMeasure(prefix: string, label: string) {
+  // A Markdown row often labels the flow once, followed by separate cells
+  // for quantity and value. Keep the flow but use only the current cell's
+  // measure, so a percentage cannot borrow the other column's unit.
+  const clause = prefix.replace(/\s/g, '').split(';').at(-1)!;
+  const flow = [...clause.matchAll(/进出口|进口|出口/g)].at(-1);
+  if (!flow || flow[0] === '进出口') return;
+  const tail = clause
+    .slice(flow.index! + flow[0].length)
+    .split('|')
+    .at(-1)!;
+  const pair = tail.match(
+    /(?:个|块|台|件|片|吨|辆)[、,](?:金额|总额|货值)[^%]*分别(?:同比)?(?:增长|下降|增加|减少|为)?([+-]?[\d.]+%[和与及、])?$/,
+  );
+  if (pair) return flow[0] + (pair[1] ? '金额' : '数量');
+  const kind = [
+    ...tail.matchAll(
+      /金额|总额|额|货值|数量|量|(?:千|万|亿)(?:块|个|台|件|片|吨|辆)|(?:美|港|欧)?元/g,
+    ),
+  ].at(-1)?.[0];
+  if (kind) return flow[0] + (/[额值元]$/.test(kind) ? '金额' : '数量');
+  if (/元$/.test(label)) return flow[0] + '金额';
+  if (/[个块台件片吨辆]$/.test(label)) return flow[0] + '数量';
+}
 
 // Distinguish the period columns even when the prose gives no calendar
 // year. In "本期毛利率为…，上年同期为…" only the second value is prior.
@@ -399,6 +571,11 @@ function observation(
   const { prefix, metric } = token;
   if (!strict || !prefix) return { ...scope, metric };
   const localClaim = localScope(scope, prefix);
+  const monthly = monthlyTradeComparison(prefix, token.label);
+  const trade = monthly?.trade ?? tradeMeasure(prefix, token.label);
+  if (trade)
+    localClaim.window =
+      statisticalWindow(monthly?.before ?? prefix) ?? localClaim.window;
   const clauses = prefix.replace(/(?<=\d),(?=\d{3}\b)/g, '').split(/[,;、|]/);
   const local = clauses.at(-1)!.replace(/\s/g, '');
   // In "销量由上年同期的…万片增至…万片" the prior marker modifies only
@@ -408,7 +585,7 @@ function observation(
   );
   const change =
     /(?:%|个百分点)$/.test(token.label) &&
-    /(?:增长|下降|减少|下滑|上升|增加|提升|提高|变动|增减)(?:了|为|约)?$/.test(
+    /(?:增长|下降|减少|下滑|上升|增加|提升|提高|变动|增减|同比)(?:了|为|约)?$/.test(
       local,
     );
   let column: Observation['column'];
@@ -436,6 +613,7 @@ function observation(
   }
   return {
     ...localClaim,
+    trade,
     column,
     metric:
       metric ??
@@ -502,7 +680,16 @@ function observations(text: string, strict: boolean) {
     const scope = strict ? claimContext(sentence) : {};
     for (const token of numeric(sentence)) {
       const rows = index.get(token.key) ?? [];
-      rows.push(observation(scope, strict, token));
+      const item = observation(scope, strict, token);
+      // A lead may mention a prior year only AFTER the current growth
+      // figure. It cannot supply the current period in a dated comparison.
+      if (
+        item.trade &&
+        !claimContext(token.prefix ?? '').year &&
+        /(?:已超|高于|低于|不及)(?:过)?(?:19|20)\d\d年全年/.test(sentence)
+      )
+        item.year = undefined;
+      rows.push(item);
       index.set(token.key, rows);
     }
   }
@@ -554,7 +741,10 @@ export function createNumberAudit(
     const cells = financialCells(source, 'audit');
     if (source.metadata.evidenceType === 'excerpt')
       cells.push(...parts.flatMap(quarterlyQuantities));
-    const statistics = parts.map(statisticalCells);
+    const statistics = parts.map((part) => [
+      ...statisticalCells(part),
+      ...annualBulletinCells(part),
+    ]);
     if (!source.metadata.unverified && source.metadata.method !== 'vision')
       cells.push(...corroboratedFlows(parts, cells));
     const segments = [
@@ -586,8 +776,10 @@ export function createNumberAudit(
           : prose;
       const keys = evidenceNumbers(native, needsReview);
       const index = observations(
-        strict && (page ?? source.metadata.page) && !needsReview
-          ? financialProse(native)
+        strict && !needsReview
+          ? (page ?? source.metadata.page)
+            ? financialProse(native)
+            : tradeNarrative(native)
           : native,
         strict,
       );
@@ -599,6 +791,11 @@ export function createNumberAudit(
         const contexts = index.get(key) ?? [];
         contexts.push({
           statistical: true,
+          ...('metric' in cell &&
+            typeof cell.metric === 'string' &&
+            (cell.metric === 'output'
+              ? { metric: cell.metric }
+              : { trade: cell.metric })),
           year: cell.year,
           window: cell.window,
           column: cell.change ? 'change' : 'current',
@@ -614,6 +811,8 @@ export function createNumberAudit(
         contexts.push({
           year: cell.year,
           issuer: cell.issuer,
+          continued: cell.continued,
+          restated: cell.restated,
           column:
             cell.segment &&
             (cell.metric.endsWith('同比增长') || cell.unit === '个百分点')
@@ -714,6 +913,14 @@ export function createNumberAudit(
         for (const token of numeric(line)) {
           const { label, key, prefix } = token;
           const claim = observation(scope, strict, token);
+          // A repeated percentage in unrelated prose cannot override a
+          // dated commodity row or a dated trade passage in the same citation.
+          const tradeRows = claim.trade
+            ? refs
+                .flatMap((ref) => ref.observations.get(key) ?? [])
+                .filter((item) => item.trade)
+            : [];
+          const datedTrade = tradeRows.some((row) => row.year && row.window);
           const support = refs.filter((part) => {
             if (!part.keys.has(key)) return false;
             const observations = part.observations.get(key);
@@ -737,24 +944,37 @@ export function createNumberAudit(
             segment = pairedProduct(context, part.segments) ?? segment;
             return (
               !observations ||
-              observations.some(
-                (item) =>
-                  compatibleScope(
-                    strict && item.statistical
-                      ? {
-                          ...claim,
-                          window: statisticalWindow(context) ?? claim.window,
-                        }
-                      : claim,
-                    item,
-                  ) &&
-                  (!claim.column ||
-                    !item.column ||
-                    claim.column === item.column) &&
-                  (!claim.metric ||
-                    !item.metric ||
-                    item.metric === claim.metric) &&
-                  (!segment || !item.segment || item.segment === segment),
+              observations.some((item) =>
+                strict && item.restated
+                  ? matchesRestatement(claim, item, prefix ?? '')
+                  : compatibleScope(
+                      strict && item.statistical
+                        ? {
+                            ...claim,
+                            window:
+                              statisticalWindow(context) ??
+                              (line.includes(';') && claimContext(context).year
+                                ? undefined
+                                : claim.window),
+                          }
+                        : claim,
+                      item,
+                    ) &&
+                    (!claim.column ||
+                      !item.column ||
+                      claim.column === item.column) &&
+                    (!claim.metric ||
+                      !item.metric ||
+                      item.metric === claim.metric) &&
+                    (!strict ||
+                      !item.continued ||
+                      matchesContinuation(claim, item, prefix ?? '')) &&
+                    (!strict ||
+                      (item.trade
+                        ? claim.trade === item.trade &&
+                          (!datedTrade || (!!item.year && !!item.window))
+                        : !tradeRows.length)) &&
+                    (!segment || !item.segment || item.segment === segment),
               )
             );
           });

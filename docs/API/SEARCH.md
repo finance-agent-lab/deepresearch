@@ -127,6 +127,10 @@ Use the exact `providerId` and chat model key returned by `/api/providers`. Envi
   ]
   ```
 
+  Send completed turns before the current query, in order. For a retry, stop before the turn being replaced. An explicit follow-up such as “Expand chapter 3” keeps the original brief and recent edits. The planner and writer can use a compact outline from the previous public answer to identify the chapter. Fact checks and final review receive the relevant user requests and the current evidence. Earlier answers and citation numbers do not count as evidence.
+
+  Recognized follow-ups retain attachment-only or supplied-link restrictions until the user explicitly changes them. Supply authorized URLs again in the current query. Start a separate topic with “New topic” or an empty history. Language cues are heuristic. For strict isolation, omit private content from history and disable external sources in the request. The chat client excludes answers based on uploads from later history, even if the user has since removed the upload.
+
 - **`stream`** (boolean, optional): When set to `true`, enables streaming responses. Default is `false`.
 
 ### Response

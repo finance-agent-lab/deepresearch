@@ -5,6 +5,7 @@ import {
   answerDuration,
   answerText,
   completedHistory,
+  completedTurnHistory,
   readChatStream,
 } from '../src/lib/hooks/chatStream.ts';
 
@@ -260,6 +261,64 @@ test('split UTF-8 and mixed complete/partial NDJSON frames are consumed once, in
       ['assistant', '中文完整\n\n尾段'],
     ],
   );
+});
+
+test('live follow-ups, restored chats and retries keep the question but exclude answers based on uploads', async () => {
+  const web = {
+    metadata: { url: 'https://example.org/' },
+    content: '公开来源',
+  };
+  const question = '仅看附件，比较两个方案';
+  const answer = '第一段含内部报价。\n\n第二段仍然是内部数据。';
+  const previous = {
+    status: 'completed',
+    query: '介绍方案',
+    responseBlocks: [
+      { id: 's', type: 'source', data: [web] },
+      { id: 't', type: 'text', data: '公开回答[1]。' },
+    ],
+  };
+  const later = {
+    ...previous,
+    query: '新话题，公开资料怎么样？',
+  };
+  for (const metadata of [
+    { fileId: 'private' },
+    { url: 'file_id://private' },
+    { url: 'File' },
+  ]) {
+    const frames = [
+      { id: 's', type: 'source', data: [web, { metadata, content: '原件' }] },
+      { id: 'a', type: 'text', data: '第一段含内部报价。' },
+      { id: 'b', type: 'text', data: '第二段仍然是内部数据。' },
+    ].map((block) => JSON.stringify({ type: 'block', block }));
+    frames.push(JSON.stringify({ type: 'messageEnd' }));
+    const blocks = await readChatStream(
+      new Response(frames.join('\n')),
+      [],
+      () => {},
+      () => {},
+    );
+    const turn = completedTurnHistory(question, blocks);
+    assert.deepEqual(turn, [['human', question]]);
+    assert.equal(answerText(blocks), answer);
+    const messages = [
+      previous,
+      { status: 'completed', query: question, responseBlocks: blocks },
+      later,
+    ];
+    const prefix = [
+      ['human', previous.query],
+      ['assistant', '公开回答[1]。'],
+      ...turn,
+    ];
+    assert.deepEqual(completedHistory(messages.slice(0, 2)), prefix);
+    assert.deepEqual(completedHistory(messages), [
+      ...prefix,
+      ['human', later.query],
+      ['assistant', '公开回答[1]。'],
+    ]);
+  }
 });
 
 test('HTTP errors, absent/invalid frames and empty answers cannot silently succeed', async () => {

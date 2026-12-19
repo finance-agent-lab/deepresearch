@@ -14,6 +14,7 @@ export type ReportProgress = {
 };
 
 export type SearchAgentConfig = {
+  modelKey?: string;
   deepResearch?: boolean;
   sources: SearchSources[];
   fileIds: string[];
@@ -23,6 +24,7 @@ export type SearchAgentConfig = {
 };
 
 export type SearchAgentInput = {
+  draftState?: import('./reportWriter').ReportDraftState;
   onReportProgress?: (progress: ReportProgress) => void;
   chatHistory: ChatTurnMessage[];
   followUp: string;
@@ -79,6 +81,7 @@ export type AdditionalConfig = {
 };
 
 export type ResearcherInput = {
+  policy?: 'open' | 'local' | 'links';
   chatHistory: ChatTurnMessage[];
   followUp: string;
   classification: ClassifierOutput;

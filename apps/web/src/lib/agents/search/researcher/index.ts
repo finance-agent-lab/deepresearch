@@ -77,7 +77,7 @@ export default class Researcher {
     const { config, followUp, classification } = input;
     const { mode, llm } = config;
     const limit = { speed: 2, balanced: 4, quality: 6 }[mode];
-    const policy = sourcePolicy(followUp);
+    const policy = input.policy ?? sourcePolicy(followUp);
     const sources = policy === 'local' ? [] : config.sources;
     const fileIds = policy === 'links' ? [] : config.fileIds;
     const urls = new Set(sources.includes('web') ? userLinks(followUp) : []);

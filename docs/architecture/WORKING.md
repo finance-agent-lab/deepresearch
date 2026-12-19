@@ -16,9 +16,13 @@ The UI requests a researched report for each new message, follow-up or regenerat
 
 The planner resolves a short question using relevant conversation context. For full public research it selects a method, states the scope and pairs each substantive chapter with a comparison, a competing possibility and a way to test it. The visible agenda describes what will be investigated. An explicit outline and restrictions on sources take priority.
 
+For recognized follow-ups, [reportThread](../../apps/web/src/lib/prompts/search/report.ts) resolves source restrictions from the full chain of user requests before clipping. [Report context](../../apps/web/src/lib/agents/search/reportContext.ts) reserves up to 4,000 UTF-16 units for the original request, changes of scope and recent edits. A separate 1,000-unit allowance keeps the preceding public answer's headings and short qualitative opening sentences where they fit. Unstructured answers get a short excerpt. Chart code and prior citation markers are discarded. The numeric audit uses the current query alone for user-supplied values. The trace records the number of prior requests and the size of the selected history in `report.research.start`.
+
 ## Retrieval and analysis
 
 The search stage combines the initial plan with follow-up questions suggested by gaps in the original documents. It checks quotations against the current evidence and renumbers sources only before the final evidence map is built. Local-only tasks use the uploaded files. The planner for a mixed request stops public searches before inspecting their private text.
+
+If a web record no longer fits its evidence budget, [evidence selection](../../apps/web/src/lib/agents/search/evidence.ts) compares the opening with whole paragraphs ranked for the search terms. Paired table headers and rows stay together when they fit. Selected paragraphs keep their original labels and order. Fact and chart selection also receive the source host, publication date and partial-document flag when available.
 
 The writer distinguishes verbatim passages from hypotheses. A preliminary synthesis ties each inference to the relevant chapter and source records. Chapters are written in groups, then checked for coverage, unsupported amounts, citation pages, chart consistency and developed prose. An independent pass of the same model reviews the manuscript against the evidence, identifying the exact lines that contain the findings and their interpretation. A short requested answer can use fewer stages.
 

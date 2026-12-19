@@ -1,5 +1,10 @@
 import type SessionManager from '@/lib/session';
-import { isResearchReport, sourcePolicy } from '@/lib/prompts/search/report';
+import { isResearchReport, reportThread } from '@/lib/prompts/search/report';
+import {
+  reportContext,
+  reportQuestion,
+  userRequests,
+} from './reportContext.ts';
 import { classify } from './classifier';
 import { recentHistory } from './evidence';
 import { asksForWeb, researchReport, userLinks } from './reportResearch';
@@ -17,6 +22,26 @@ export async function gatherEvidence(
   widgetOutputs: WidgetOutput[];
 }> {
   const { config, followUp } = input;
+  if (config.deepResearch === true || isResearchReport(followUp)) {
+    const context = reportContext(input);
+    const question = reportQuestion({ followUp, chatHistory: context.history });
+    const searchResults = await researchReport(
+      session,
+      input,
+      (researchBlockId, name, params) =>
+        ActionRegistry.execute(name, params, {
+          session,
+          researchBlockId,
+          question,
+          report: true,
+          fileIds: config.fileIds,
+          mode: config.mode,
+          llm: config.llm,
+        }),
+      context,
+    );
+    return { searchResults, widgetOutputs: [] };
+  }
   // A prior answer may quote selected files verbatim. Only the user's own
   // context is suitable for planning subsequent searches over those files.
   const chatHistory = recentHistory(
@@ -24,7 +49,7 @@ export async function gatherEvidence(
       ? input.chatHistory.filter((message) => message.role === 'user')
       : input.chatHistory,
   );
-  const policy = sourcePolicy(followUp);
+  const { policy } = reportThread(followUp, userRequests(input.chatHistory));
   const attachment = /附件|上传的|这张图|截图|attached|uploaded/i.test(
     followUp,
   );
@@ -37,23 +62,6 @@ export async function gatherEvidence(
       ))
   )
     throw new Error('No enabled research source');
-  if (config.deepResearch === true || isResearchReport(followUp)) {
-    const searchResults = await researchReport(
-      session,
-      { ...input, chatHistory },
-      (researchBlockId, name, params) =>
-        ActionRegistry.execute(name, params, {
-          session,
-          researchBlockId,
-          question: followUp,
-          report: true,
-          fileIds: config.fileIds,
-          mode: config.mode,
-          llm: config.llm,
-        }),
-    );
-    return { searchResults, widgetOutputs: [] };
-  }
   const classification = await classify({
     chatHistory,
     enabledSources: policy === 'open' ? config.sources : [],
@@ -104,6 +112,7 @@ export async function gatherEvidence(
     classification.classification.skipSearch
       ? null
       : new Researcher().research(session, {
+          policy,
           chatHistory,
           followUp,
           classification,

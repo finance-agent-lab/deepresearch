@@ -10,7 +10,6 @@ import {
 import { useSpeech } from 'react-text-to-speech';
 import { memo, useMemo } from 'react';
 import { useChat, type Section } from '@/lib/hooks/useChat';
-import { sourcePolicy } from '@/lib/prompts/search/report';
 import AnswerMarkdown from './MessageRenderer/AnswerMarkdown';
 import ReportPDF from './MessageActions/ReportPDF';
 import ReportMarkdown from './MessageActions/ReportMarkdown';
@@ -58,8 +57,7 @@ export default function MessageBox({
     text: section.speechMessage,
   });
   const speaking = speechStatus === 'started';
-  const media =
-    completed && enabled.includes('web') && sourcePolicy(query) === 'open';
+  const media = section.allowMedia && enabled.includes('web');
   const mediaProps = media && {
     query,
     messageId,

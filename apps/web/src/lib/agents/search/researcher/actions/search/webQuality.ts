@@ -10,7 +10,7 @@ const background = new Set(
     '主要 规模 以上 工业 生产 制造 商品 产品 进出口 出口 进口 金额 数量 产量 销量 销售 收入 年度 季度 月份 增长 同比 环比 ' +
     '信息 趋势 分析 报告 研究 年报 财报 全文 公告 发布 情况 资料 来源 最新 对比 市场 官方 ' +
     'the and of for by from in on to or as is a statistics national government department agency bureau ' +
-    'industrial output production volume quantity sales annual monthly quarterly data report official release table ' +
+    'industrial output production product products category categories volume quantity sales annual monthly quarterly data report official release table ' +
     'figures unit value total exports imports trends market research study review analysis latest pdf'
   ).split(' '),
 );
@@ -66,6 +66,30 @@ export function statisticalRelease(metadata: Chunk['metadata']) {
     /\d|数据表|tables?\b/i.test(title) &&
     !commentary.test(title)
   );
+}
+
+// Broad publication searches may omit the product in the preceding targeted
+// query. Use that subject only for local excerpt ranking, never for a new
+// provider request or as evidence of the row's units or observation period.
+export function statisticalReadingQuery(
+  metadata: Chunk['metadata'],
+  prior: string[],
+) {
+  const query = metadata.query ?? '';
+  if (!statisticalRelease(metadata) || topicWords(query).length) return query;
+  const period = query.match(/(?:19|20)\d{2}年\s*\d{1,2}月/);
+  if (!period || !/产量/.test(query)) return query;
+  const month = period[0].replace(/\s/g, '');
+  for (let i = prior.length - 1; i >= 0; i--) {
+    const search = prior[i];
+    if (
+      /产量/.test(search) &&
+      search.replace(/\s/g, '').includes(month) &&
+      topicWords(search).length
+    )
+      return query + ' ' + search;
+  }
+  return query;
 }
 
 // A list of publication dates is useful for navigation, but the requested
@@ -182,6 +206,51 @@ export function createDispatchFilter() {
   };
 }
 
+// Search portals often return the catalogue rather than a document. Preserve
+// it when the catalogue or disclosure dates are themselves the subject.
+function publicationIndex(lines: string[], query: string, title: string) {
+  if (
+    /目录|索引|清单|列表|归档|下载|附件|(?:发布|披露|公告)(?:时间|日期)/.test(
+      query,
+    )
+  )
+    return false;
+  if (
+    lines.some((s) => /^(?:附件下载|下载附件|附件)[：:]?$/.test(s)) &&
+    lines.some((s) => /\.(?:xlsx?|csv|docx?|pdf)$/i.test(s)) &&
+    lines.every(
+      (s) =>
+        /^(?:您?所在(?:的)?位置[：:]?|首页|数据发布|统计数据|字号|大|中|小|分享|附件下载|下载附件|附件[：:]?|\d{4}[-/]\d{1,2}[-/]\d{1,2})$/.test(
+          s,
+        ) ||
+        /\.(?:xlsx?|csv|docx?|pdf)$/i.test(s) ||
+        title.includes(s),
+    )
+  )
+    return true;
+
+  // Some quote portals concatenate dated links into one long line after
+  // the navigation. A real filing can share the same surrounding menus.
+  const main = lines
+    .join('\n')
+    .split(/\n(?:copyright\b|版权所有)/i, 1)[0]
+    .replace(/\d{4}-\d{1,2}-\d{1,2}/g, '');
+  const titles = main.match(
+    /(?:19|20)\d{2}\s*年(?:半?年度|中期|第?[一二三四1234]季度)报告|统计年鉴\s*[-—]?\s*(?:19|20)\d{2}/g,
+  );
+  return (
+    !!titles &&
+    new Set(titles).size >= 3 &&
+    !/[。！？]|\d\s*(?:[%％万亿吨元台件]|[,.]\d)|\|\s*[+−-]?\d|(?:^|\s)[+−-]?\d+(?:\s|$)/.test(
+      main,
+    )
+  );
+}
+
+const procurement = /采购|招标|中标|投标|验收/;
+const procurementTerms =
+  /^(?:采购|招标|中标|投标|验收|重复|国产|设备|合同|项目|成交|供应商|结果|交付|评审|履约)$/;
+
 export function unusablePage(source: Chunk) {
   const body =
     webBody(source) ??
@@ -193,6 +262,30 @@ export function unusablePage(source: Chunk) {
       ? source.content.replace(/^\[网页 第 \d+ 段\]$/gm, '').trim()
       : '');
   if (!body) return;
+  if (
+    body.length < 320 &&
+    /^(?:此网页使用了框架[，,]但)?(?:您的)?浏览器不支持框架[。.]?$/i.test(
+      body.replace(/<[^>]+>/g, '').trim(),
+    )
+  )
+    return 'template';
+  // A blocked response can carry the document URL and a successful HTTP
+  // status. An access notice is not the rule it was requested for.
+  if (
+    /\brequest access\b/i.test(source.metadata.title ?? '') &&
+    /(?:automated scraping|programmatic access to these sites)/i.test(body) &&
+    /your request has been flagged|limited to access to our.{0,20}developer APIs/i.test(
+      body.replace(/\s+/g, ' '),
+    )
+  )
+    return 'template';
+  // Some portals return a JSON challenge with HTTP 200. The encoded payload
+  // can span multiple excerpt blocks and be cut off before the closing brace.
+  if (
+    /^\{\s*"l1"\s*:\s*"var\s+arg1\s*=/.test(body) &&
+    /\}\s*\{\s*"_waf_\w+"\s*:\s*"[a-z0-9/+=_\s",:}-]+$/i.test(body)
+  )
+    return 'template';
   const lines = body.split(/\n(?:免责声明|disclaimer\b)/i, 1)[0].split(/\n+/);
   if (
     lines.length <= 4 &&
@@ -217,10 +310,26 @@ export function unusablePage(source: Chunk) {
   )
     return 'template';
   if (!source.metadata.query) return;
+  const query = source.metadata.query;
+  if (publicationIndex(lines, query, source.metadata.title ?? ''))
+    return 'navigation';
+  // An agency's public enquiry archive may repeat each question several
+  // times and omit the responses entirely. Do not treat it as an answer.
+  const questions = lines.filter((s) => /[？?]/.test(s));
+  const dated = /^\d{4}-\d{1,2}-\d{1,2}$/;
+  if (
+    questions.length >= 3 &&
+    questions.length > new Set(questions).size &&
+    lines.filter((s) => dated.test(s)).length >= 2 &&
+    !/留言|提问|咨询|反馈|舆情|讨论|投诉/.test(query) &&
+    !/(?:答复|答|回复|回应)(?:内容)?\s*[：:]|感谢您|您好，/.test(body) &&
+    (lines.every((s) => dated.test(s) || /[？?]/.test(s)) ||
+      (/历史留言/.test(body) && /留言查询/.test(body)))
+  )
+    return 'unanswered';
   // Some catalogues render only a copyright block. Company lookup sites
   // can instead contain hundreds of characters of app, licence and contact
   // boilerplate. Retain even a short data statement, table or actual answer.
-  const query = source.metadata.query;
   const controls = body.match(
     /版权所有|网站地图|服务条款|网安备|网站标识码|ICP备|隐私政策|用户协议|客服电话|关于我们|联系我们|扫码下载|在线咨询|all rights reserved|privacy policy|terms of use|site map|contact us/gi,
   );
@@ -270,7 +379,17 @@ export function unusablePage(source: Chunk) {
   // Only discard same-language misses. A translated source may have no
   // literal strings in common with the query. Never veto an explicit URL,
   // uploaded file, or transcript with this lexical signal.
-  const words = topicWords(query);
+  let words = topicWords(query);
+  // Procurement procedures are shared across unrelated industries. Require
+  // a subject match if a search names both an object and a procedure.
+  if (
+    procurement.test(query) &&
+    procurement.test(source.metadata.title ?? '') &&
+    !/流程|政策|标准|规则|法规|管理|规定|审批|案例|办法|认定/.test(query)
+  ) {
+    const subjects = words.filter((w) => !procurementTerms.test(w));
+    if (subjects.length) words = subjects;
+  }
   const text = (source.metadata.title + '\n' + body)
     .normalize('NFKC')
     .toLowerCase();
@@ -340,7 +459,26 @@ export function webTableExtract(
         .normalize('NFKC')
         .toLowerCase();
       const score = words.filter((w) => label.includes(w)).length;
-      if (score) matches.push({ head, end, row: n, score });
+      if (score) {
+        matches.push({ head, end, row: n, score });
+        // Monthly production releases list related products in blocks.
+        // Preserve an adjacent breakdown with its own paired period labels,
+        // after all direct matches. Never assign it the matched row's unit.
+        if (
+          /绝对量.*同比/.test(lines[end - 1]) &&
+          n > end &&
+          /^其中[：:]/.test(lines[n - 1].trim()) &&
+          values.test(lines[n - 1])
+        ) {
+          matches.push({ head, end, row: n - 1, score: 0 });
+          if (
+            n > end + 1 &&
+            values.test(lines[n - 2]) &&
+            !/^其中[：:]/.test(lines[n - 2].trim())
+          )
+            matches.push({ head, end, row: n - 2, score: 0 });
+        }
+      }
     }
   }
   const blocks: string[] = [];
@@ -348,6 +486,7 @@ export function webTableExtract(
   const label = (n: number) => '[网页 第 ' + (n + 1) + ' 段]\n';
   for (const match of matches.sort((a, b) => b.score - a.score)) {
     const { head, end, row } = match;
+    if (!lines[row]) continue;
     const header = lines.slice(head, end).join('\n');
     const key = header + '\n' + lines[row];
     if (seen.has(key)) {

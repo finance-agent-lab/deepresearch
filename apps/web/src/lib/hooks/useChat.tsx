@@ -24,11 +24,11 @@ import {
   researchRequest,
   researchSourceError,
 } from './researchMode';
-import { isResearchReport, sourcePolicy } from '../prompts/search/report';
+import { isResearchReport, reportThread } from '../prompts/search/report';
 import {
   answerDuration,
-  answerText,
   completedHistory,
+  completedTurnHistory,
   readChatStream,
 } from './chatStream';
 import { Widget } from '@/components/ChatWindow';
@@ -40,8 +40,13 @@ export type Section = {
   parsedTextBlocks: string[];
   speechMessage: string;
   thinkingEnded: boolean;
+  allowMedia: boolean;
   suggestions?: string[];
 };
+
+function historyQuestions(history: [string, string][]) {
+  return history.flatMap(([role, text]) => (role === 'human' ? [text] : []));
+}
 
 // Completed messages are immutable. Reuse their parsed reports while the next
 // answer streams, without retaining older revisions of active messages.
@@ -262,7 +267,7 @@ function ChatSession({
   );
 
   const sections = useMemo<Section[]>(() => {
-    return messages.map((msg) => {
+    return messages.map((msg, index) => {
       const cached = completedSections.get(msg);
       if (cached) return cached;
       const textBlocks: string[] = [];
@@ -318,6 +323,14 @@ function ChatSession({
         parsedTextBlocks: textBlocks,
         speechMessage,
         thinkingEnded,
+        allowMedia:
+          msg.status === 'completed' &&
+          reportThread(
+            msg.query,
+            messages
+              .slice(0, index)
+              .flatMap((m) => (m.status === 'completed' ? [m.query] : [])),
+          ).policy === 'open',
         suggestions,
         widgets: widgetBlocks,
       };
@@ -363,11 +376,9 @@ function ChatSession({
         },
       );
       if (controller.signal.aborted) return;
-      const history: [string, string][] = [
-        ...chatHistory.current,
-        ['human', query],
-        ['assistant', answerText(blocks)],
-      ];
+      const turn = completedTurnHistory(query, blocks);
+      const earlier = chatHistory.current;
+      const history = [...earlier, ...turn];
       chatHistory.current = history;
       update({
         status: 'completed',
@@ -378,8 +389,9 @@ function ChatSession({
 
       // Optional follow-up calls must respect the same source policy.
       if (
+        turn.at(-1)?.[0] !== 'assistant' ||
         !allowedSources.includes('web') ||
-        sourcePolicy(query) !== 'open' ||
+        reportThread(query, historyQuestions(earlier)).policy !== 'open' ||
         message.optimizationMode === 'deepResearch' ||
         isResearchReport(query) ||
         !blocks.some(
@@ -526,20 +538,22 @@ function ChatSession({
       : -1;
     if (rewriting && index === -1) return false;
     const mode = defaultResearchMode;
+    const history = rewriting
+      ? completedHistory(messages.slice(0, index))
+      : chatHistory.current;
     const sourceError = researchSourceError(
       mode,
       message,
       sources,
       files.length,
+      historyQuestions(history),
     );
     if (sourceError) {
       toast.error(sourceError);
       return false;
     }
     // Check the user's current source restrictions before replacing history.
-    if (rewriting) {
-      chatHistory.current = completedHistory(messages.slice(0, index));
-    }
+    if (rewriting) chatHistory.current = history;
     if (messages.length <= 1) {
       window.history.replaceState(null, '', `/c/${chatId}`);
     }
@@ -573,7 +587,7 @@ function ChatSession({
           files: files.map((file) => file.fileId),
           sources,
           ...researchRequest(mode),
-          history: chatHistory.current,
+          history,
           chatModel: {
             key: chatModelProvider.key,
             providerId: chatModelProvider.providerId,

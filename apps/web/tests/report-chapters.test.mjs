@@ -34,7 +34,7 @@ const { researchReport, validateCoverage } =
   await import('../src/lib/agents/search/reportResearch.ts');
 const { writeReport, chartIssues } =
   await import('../src/lib/agents/search/reportWriter.ts');
-const { sectionEvidenceIssues, repairClaims } =
+const { sectionEvidenceIssues, repairClaims, reviewManuscript } =
   await import('../src/lib/agents/search/reportEditor.ts');
 const { createNumberAudit } =
   await import('../src/lib/agents/search/reportAudit.ts');
@@ -209,6 +209,9 @@ async function study({
   invalidReview = false,
   invalidDraft = false,
   financeOverride,
+  onReview,
+  draftState,
+  interruptAt,
 } = {}) {
   const calls = [];
   const llm = {
@@ -268,8 +271,13 @@ async function study({
           ],
         };
       }
+      const request = JSON.parse(messages[1].content);
+      if (request.paragraphs) {
+        calls.push('correction');
+        return onReview(request);
+      }
       calls.push('editor');
-      const { chapters, manuscript } = JSON.parse(messages[1].content);
+      const { chapters, manuscript } = request;
       assert.deepEqual(
         chapters.map((c) => c.section),
         sections.slice(1, 4),
@@ -277,7 +285,7 @@ async function study({
       assert.equal(chapters[0].counter[0].quote, counter);
       assert.equal(chapters[1].gap, gap);
       assert.equal(manuscript[chapters[1].eligibleLines[0] - 1].text, gap);
-      return {
+      const decision = {
         edits: [],
         blockers: [],
         notes: ['已区分中标与签约。'],
@@ -336,6 +344,7 @@ async function study({
           ],
         })),
       };
+      return onReview?.(request, decision) ?? decision;
     },
     async *streamText({ messages }) {
       const prompt = messages[0].content;
@@ -347,6 +356,12 @@ async function study({
           .split('\n')[0],
       );
       calls.push(assigned[0].section);
+      if (interruptAt === assigned[0].section) {
+        interruptAt = undefined;
+        throw Object.assign(new Error('connection interrupted'), {
+          name: 'APIConnectionTimeoutError',
+        });
+      }
       if (assigned[0].section === '封面页') {
         assert.deepEqual(
           assigned.map((c) => c.section),
@@ -380,6 +395,7 @@ async function study({
   };
   const input = {
     followUp: '仅基于附件写一份纯文本行业研究报告',
+    draftState,
     chatHistory: [],
     config: {
       mode: 'quality',
@@ -401,7 +417,8 @@ async function study({
   assert.equal(report.sectionEvidence[1].supporting[0].page, 2);
   assert.deepEqual(report.sectionEvidence[2].supporting, []);
   assert.equal(report.sectionEvidence[3].supporting[0].page, 5);
-  return { stream: writeReport(input, searchFindings, report), calls };
+  const rerun = () => writeReport(input, searchFindings, report);
+  return { stream: rerun(), rerun, calls };
 }
 
 test('verified local evidence, counterexamples and gaps reach each assigned group and the existing editor', async () => {
@@ -830,6 +847,115 @@ test('deep writing rewrites a news digest and requires the editor to locate anal
   }
 });
 
+test('the editor sees all unsupported edits in its one retry and cannot publish them', async () => {
+  const report =
+    '甲公司已中标 [1]（PDF 第 2 页）。\n\n合同尚未签署 [1]（PDF 第 5 页）。';
+  const audit = createNumberAudit([source], '项目进度', true);
+  let calls = 0;
+  const llm = {
+    async generateObject({ messages }) {
+      if (++calls === 1)
+        return {
+          notes: ['复核项目进度'],
+          blockers: [],
+          edits: [
+            {
+              line: 1,
+              reason: '补充金额',
+              replacement: '甲公司中标金额为39亿元 [1]（PDF 第 2 页）。',
+            },
+            {
+              line: 3,
+              reason: '补充验收进度',
+              replacement: '合同尚未签署，客户未安排验收。',
+            },
+          ],
+        };
+      const feedback = messages.at(-1).content;
+      assert.match(feedback, /Unsupported revision at line 1/);
+      assert.match(feedback, /Missing citation at line 3/);
+      return { notes: ['保留原引文'], blockers: ['原文缺少金额'], edits: [] };
+    },
+  };
+  const result = await reviewManuscript(
+    { config: { llm }, followUp: '项目进度', chatHistory: [] },
+    { readReport: () => report, revise: () => assert.fail('invalid edit') },
+    [['项目进度']],
+    source.content,
+    audit,
+    [],
+  );
+  assert.equal(calls, 2);
+  assert.deepEqual(result.issues, ['原文缺少金额']);
+});
+
+test('a full correction batch can reopen once and the saved changes must pass confirmation', async () => {
+  for (const outcome of ['fixed', 'unresolved', 'unchanged', 'belowLimit']) {
+    let text = Array.from(
+      { length: 6 },
+      (_, i) => '待核口径' + '甲乙丙丁戊己'[i],
+    ).join('\n\n');
+    let calls = 0;
+    const edit = (i) => ({
+      line: i * 2 + 1,
+      replacement: '已说明比较范围' + '甲乙丙丁戊己'[i],
+      reason: '补足口径',
+    });
+    const decision = (edits = [], blockers = []) => ({
+      notes: ['比较原文'],
+      blockers,
+      edits,
+    });
+    const llm = {
+      async generateObject({ messages }) {
+        calls++;
+        const body = JSON.parse(messages[1].content);
+        if (calls === 1)
+          return decision(
+            [0, 1, 2, 3, 4]
+              .slice(0, outcome === 'belowLimit' ? 4 : 5)
+              .map(edit),
+          );
+        assert.equal(body.manuscript[0].text, edit(0).replacement);
+        if (calls === 2) return decision([], ['缺少最后一项比较']);
+        assert.deepEqual(body.outstanding, ['缺少最后一项比较']);
+        if (outcome === 'unchanged') return decision();
+        if (calls === 3) return decision([edit(5)]);
+        assert.equal(body.manuscript[10].text, edit(5).replacement);
+        return decision([], outcome === 'unresolved' ? ['仍有错误'] : []);
+      },
+    };
+    const run = reviewManuscript(
+      { config: { llm }, followUp: '项目进度', chatHistory: [] },
+      {
+        readReport: () => text,
+        readGroup: () => text,
+        revise: (_, next) => {
+          text = next;
+        },
+      },
+      [['项目进度']],
+      source.content,
+      createNumberAudit([source], '项目进度', true),
+      [],
+    );
+    if (outcome === 'unchanged')
+      await assert.rejects(run, /Invalid research plan/);
+    else {
+      const review = await run;
+      assert.deepEqual(
+        review.issues,
+        outcome === 'fixed'
+          ? []
+          : outcome === 'unresolved'
+            ? ['仍有错误']
+            : ['缺少最后一项比较'],
+      );
+    }
+    assert.equal(calls, outcome === 'belowLimit' ? 2 : 4);
+  }
+});
+
 test('bounded repair preserves table identity, supported columns, citations and the complete review', async () => {
   const sources = [
     { content: '家电增速为18%。', metadata: { evidenceType: 'excerpt' } },
@@ -1108,4 +1234,203 @@ test('a good annual benchmark survives an otherwise valid editorial attempt to r
   assert.equal(decisions, 2);
   assert.equal(out.length, 1);
   assert.match(out[0].contentChunk, /4843亿块，同比增长10\.9% \[1\]/);
+});
+
+test('a connection interruption reuses accepted groups but still requires full independent review', async () => {
+  const draftState = { groups: [] };
+  const { stream, calls, rerun } = await study({
+    draftState,
+    interruptAt: '风险',
+  });
+  await assert.rejects(stream.next(), { name: 'APIConnectionTimeoutError' });
+  assert.equal(draftState.groups.length, 2);
+  assert.ok(draftState.reviewed);
+  const saved = await Array.fromAsync(rerun());
+  assert.equal(saved.length, 1);
+  assert.match(saved[0].contentChunk, /甲公司已中标/);
+  assert.match(saved[0].additionalInfo.reportReview, /竞争判断/);
+  assert.deepEqual(calls, [
+    'plan',
+    'coverage',
+    'facts',
+    '封面页',
+    '市场现状',
+    '风险',
+    '风险',
+    'editor',
+  ]);
+});
+
+test('saved paragraphs still have to pass the original group checks', async () => {
+  const draftState = { groups: [] };
+  const { stream, calls, rerun } = await study({
+    draftState,
+    interruptAt: '风险',
+  });
+  await assert.rejects(stream.next(), { name: 'APIConnectionTimeoutError' });
+  draftState.groups[1] = '## 市场现状\n\n错误信息。';
+  const saved = await Array.fromAsync(rerun());
+  assert.doesNotMatch(saved[0].contentChunk, /错误信息/);
+  assert.equal(calls.filter((c) => c === '市场现状').length, 2);
+  assert.equal(calls.at(-1), 'editor');
+});
+
+function reviewCorrection(mode) {
+  return (request, decision) => {
+    if (request.paragraphs) {
+      const [row] = request.paragraphs;
+      assert.equal(request.paragraphs.length, 1);
+      assert.ok(row.editable);
+      assert.match(request.numberedEvidence, /甲公司/);
+      if (mode === 'refuse') return { edits: [] };
+      return {
+        edits: [
+          {
+            line: mode === 'different' ? row.line + 2 : row.line,
+            replacement:
+              row.text +
+              (mode === 'invent'
+                ? '公司新签金额为39亿元[1]（PDF 第 2 页）。'
+                : '最终交付仍需核对验收单。'),
+            reason: '补充交付判断的依据。',
+          },
+        ],
+      };
+    }
+    const row = request.manuscript.find((line) =>
+      line.text.includes('中标公告只能划定入围结果'),
+    );
+    const finding = '第 ' + row.line + ' 行缺少交付确认的依据。';
+    if (request.outstanding) {
+      assert.deepEqual(request.outstanding, [finding]);
+      assert.match(row.text, /最终交付仍需核对验收单/);
+      if (mode !== 'repeat') return decision;
+    }
+    return {
+      ...decision,
+      blockers: [
+        mode === 'heading'
+          ? '第 1 行错误。'
+          : mode === 'vague'
+            ? '全文存在问题。'
+            : finding,
+      ],
+    };
+  };
+}
+
+test('an anchored blocker after a short review receives one targeted fix and a new whole-report check', async () => {
+  const { stream, calls } = await study({ onReview: reviewCorrection('ok') });
+  const saved = await Array.fromAsync(stream);
+  assert.equal(saved.length, 1);
+  assert.equal(
+    saved[0].contentChunk.match(/最终交付仍需核对验收单/g)?.length,
+    1,
+  );
+  assert.deepEqual(calls.slice(-3), ['editor', 'correction', 'editor']);
+});
+
+for (const mode of [
+  'heading',
+  'vague',
+  'different',
+  'invent',
+  'refuse',
+  'repeat',
+]) {
+  test(
+    'an unresolved editorial finding cannot publish any prose: ' + mode,
+    async () => {
+      const { stream, calls } = await study({
+        onReview: reviewCorrection(mode),
+      });
+      await assert.rejects(
+        stream.next(),
+        /Report verification failed|invalid research|Invalid structured|Research verification/i,
+      );
+      const changes = calls.filter((c) => c === 'correction').length;
+      if (['heading', 'vague'].includes(mode)) assert.equal(changes, 0);
+      else if (['invent', 'different'].includes(mode)) assert.equal(changes, 2);
+      else assert.equal(changes, 1);
+    },
+  );
+}
+
+test('table repair matches the audit’s Unicode minus without authorizing a sign change or a similar cell', async () => {
+  const row = '| 半年 | 112.08% [1] | −12.08% [1] |';
+  const revision = ['| 时间 | 甲 | 乙 |', '|---|---|---|', row].join('\n');
+  const fixed = '| 半年 | 112.08% [1] | 同比下降，幅度待核 [1] |';
+  // Isolate the row edit gate. Even if later checks do not catch a changed
+  // sign, the repair cannot substitute an unsigned or positive number.
+  const audit = (s) => (s.includes('−12.08%') ? ['-12.08%'] : []);
+  async function repair(replacement) {
+    const llm = {
+      async generateObject() {
+        return {
+          edits: [{ line: 3, replacement, reason: '原表仅能确认下降方向。' }],
+        };
+      },
+    };
+    return repairClaims(
+      { config: { llm }, followUp: '核实同期值' },
+      revision,
+      '',
+      audit,
+      audit(revision),
+      audit,
+    );
+  }
+  assert.equal((await repair(fixed)).content, revision.replace(row, fixed));
+  for (const other of [
+    fixed.replace('112.08%', '待核'),
+    row.replace('−12.08%', '12.08%'),
+    row.replace('−12.08%', '+12.08%'),
+    fixed.replace('半年', '全年'),
+    fixed.replace('待核 [1]', '待核'),
+  ])
+    assert.equal(await repair(other), undefined, other);
+});
+
+test('an invalid row proposal can be corrected once against the unchanged manuscript', async () => {
+  const row = '| 产品 | −4.1% [1] |';
+  const revision = ['| 类别 | 同比 |', '|---|---|', row].join('\n');
+  const fixed = '| 产品 | 已下降，幅度未核实 [1] |';
+  for (const scenario of ['retry', 'reject', 'decline']) {
+    let calls = 0;
+    const llm = {
+      async generateObject({ messages }) {
+        calls++;
+        assert.equal(JSON.parse(messages[1].content).paragraphs[0].text, row);
+        if (scenario === 'decline') return { edits: [] };
+        if (calls === 2)
+          assert.match(messages[2].content, /Invalid change at line 3/);
+        return {
+          edits: [
+            {
+              line: 3,
+              reason: '删除未经核实的幅度',
+              replacement:
+                calls === 2 && scenario === 'retry'
+                  ? fixed
+                  : row.replace('−4.1%', '4.1%'),
+            },
+          ],
+        };
+      },
+    };
+    const audit = (s) => (s.includes('−4.1%') ? ['-4.1%'] : []);
+    const result = await repairClaims(
+      { config: { llm }, followUp: '行业' },
+      revision,
+      '',
+      audit,
+      audit(revision),
+      audit,
+    );
+    assert.equal(calls, scenario === 'decline' ? 1 : 2);
+    assert.equal(
+      result?.content,
+      scenario === 'retry' ? revision.replace(row, fixed) : undefined,
+    );
+  }
 });

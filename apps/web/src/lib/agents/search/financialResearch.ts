@@ -28,15 +28,7 @@ function day(value: string) {
     : undefined;
 }
 
-// Only explicit information cutoffs restrict a historical study. Fiscal
-// 2024 accounts may legitimately be published in 2025.
-export function financialResearch(
-  request: string,
-  design?: Pick<ResearchDesign, 'method'>,
-  today = new Date().toISOString().slice(0, 10),
-): Finance | undefined {
-  if (!design) return;
-  const text = request.normalize('NFKC');
+function researchKind(text: string): Finance['kind'] | undefined {
   const intent = text
     .replace(
       /(?:无须|不做|无需|不要|不需要|禁止|不涉及|不提供)(?:给出|进行|做)?\s*(?:DCF\s*)?(?:估值|目标价|市盈率|信用分析|债券研究|业绩点评)(?:[、或和与 ]*(?:DCF\s*)?(?:估值|目标价|市盈率))*/gi,
@@ -50,30 +42,65 @@ export function financialResearch(
     /行业研报|行业研究|产业研究|行业趋势|sector research|industry analysis/i.test(
       intent,
     );
-  const kind =
-    /偿债|债券|信用分析|债务风险|credit research|debt service|bond analysis/i.test(
-      intent,
-    )
-      ? 'credit'
-      : /估值|目标价|市盈率|\b(?:valuation|price target|dcf)\b/i.test(intent)
-        ? 'valuation'
-        : sector
-          ? 'sector'
-          : /季报|业绩快报|业绩点评|业绩预告|财报点评|业绩复盘|\bearnings\b/i.test(
+  return /偿债|债券|信用分析|债务风险|credit research|debt service|bond analysis/i.test(
+    intent,
+  )
+    ? 'credit'
+    : /估值|目标价|市盈率|\b(?:valuation|price target|dcf)\b/i.test(intent)
+      ? 'valuation'
+      : sector
+        ? 'sector'
+        : /季报|业绩快报|业绩点评|业绩预告|财报点评|业绩复盘|\bearnings\b/i.test(
+              intent,
+            )
+          ? 'earnings'
+          : /基本面|个股|公司研究|首次覆盖|财报|年报|营业收入|经营现金流|equity research|fundamental analysis|initiating coverage/i.test(
                 intent,
               )
-            ? 'earnings'
-            : /基本面|个股|公司研究|首次覆盖|财报|年报|营业收入|经营现金流|equity research|fundamental analysis|initiating coverage/i.test(
-                  intent,
-                )
-              ? 'issuer'
-              : design.method === 'industry'
-                ? 'sector'
-                : undefined;
+            ? 'issuer'
+            : undefined;
+}
+
+const cutoff =
+  /(?:截至|截止(?:到|至|日|时间)?|as of|information through|cutoff)\s*(?:改为|更新为|[:为])?\s*((?:19|20)\d{2})[年./-](\d{1,2})(?:[月./-](\d{1,2}))?(?!\d)/i;
+const resetCutoff =
+  /截至(?:今天|今日|目前)|(?:更新|延长|放宽)(?:到|至)(?:今天|今日|最新|现在)|取消(?:资料|时间)?截止|as of today|update (?:through|to) today/i;
+
+// Only explicit information cutoffs restrict a historical study. Fiscal
+// 2024 accounts may legitimately be published in 2025.
+export function financialResearch(
+  request: string,
+  design?: Pick<ResearchDesign, 'method'>,
+  today = new Date().toISOString().slice(0, 10),
+  previous: string[] = [],
+): Finance | undefined {
+  if (!design) return;
+
+  const turns = [...previous, request].map((s) => s.normalize('NFKC'));
+  const latest = turns.at(-1)!;
+  // A change of mandate supersedes the prior one, including a request
+  // to stop a particular type of analysis.
+  let kind: Finance['kind'] | undefined;
+  for (let i = turns.length - 1; i >= 0; i--) {
+    kind = researchKind(turns[i]);
+    if (
+      kind ||
+      /(?:不要|不做|无需|不需要|no |without ).{0,10}(?:估值|信用分析|目标价|业绩点评|valuation|dcf|credit research)/i.test(
+        turns[i],
+      )
+    )
+      break;
+  }
+  if (!kind && design.method === 'industry') kind = 'sector';
   if (!kind) return;
-  const asOf = text.match(
-    /(?:截至|截止(?:到|至)?|as of|information through|cutoff)\s*[:为]?\s*((?:19|20)\d{2})[年./-](\d{1,2})(?:[月./-](\d{1,2}))?(?!\d)/i,
-  );
+  const scope = turns.findLast((s) => cutoff.test(s) || resetCutoff.test(s));
+  const asOf = scope?.match(cutoff);
+  const text =
+    turns.findLast((s) =>
+      /(?:19|20)\d{2}|历史回顾|历史研究|historical|目前|最新|当前|至今|现状|latest|current/i.test(
+        s,
+      ),
+    ) ?? latest;
   const date =
     asOf &&
     day(

@@ -5,7 +5,11 @@ import type SessionManager from '@/lib/session';
 import type { Chunk, ResearchBlock, ResearchBlockSubStep } from '@/lib/types';
 import type { SearchAgentConfig } from '../../../types';
 import Scraper from '@/lib/scraper';
-import { createDispatchFilter, unusablePage } from './webQuality.ts';
+import {
+  createDispatchFilter,
+  statisticalReadingQuery,
+  unusablePage,
+} from './webQuality.ts';
 import {
   isWebUrl,
   mixSources,
@@ -68,6 +72,11 @@ export async function executeSearch(input: SearchInput): Promise<Chunk[]> {
   if (!queries.length) throw new Error('Invalid research action');
   const started = Date.now();
   const batchId = crypto.randomUUID();
+  const prior = report
+    ? researchBlock.data.subSteps.flatMap((step) =>
+        step.type === 'searching' ? step.searching : [],
+      )
+    : [];
   traceEvent('search.batch', {
     batchId,
     researchBlockId: researchBlock.id,
@@ -133,7 +142,9 @@ export async function executeSearch(input: SearchInput): Promise<Chunk[]> {
           item,
           (url) => Scraper.scrape(url, input.session),
           budget,
-          item.metadata.query,
+          prior.length
+            ? statisticalReadingQuery(item.metadata, prior)
+            : item.metadata.query,
           (failure) => {
             reason = failure;
           },

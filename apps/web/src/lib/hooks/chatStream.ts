@@ -15,15 +15,32 @@ export function answerText(blocks: Block[]) {
     .join('\n\n');
 }
 
-export function completedHistory(messages: Message[]) {
-  const history: [string, string][] = [];
-  for (const message of messages) {
-    if (message.status !== 'completed') continue;
-    const text = answerText(message.responseBlocks);
-    if (text.trim())
-      history.push(['human', message.query], ['assistant', text]);
-  }
+// A mixed answer can quote an upload anywhere in its text. Decide from that
+// turn's sources, even after the user has removed the file from the chat.
+export function completedTurnHistory(query: string, blocks: Block[]) {
+  const text = answerText(blocks);
+  if (!text.trim()) return [];
+  const usesUploads = blocks.some(
+    (block) =>
+      block.type === 'source' &&
+      block.data.some(
+        ({ metadata }) =>
+          metadata?.fileId ||
+          metadata?.url === 'File' ||
+          /^file_id:\/\//i.test(metadata?.url),
+      ),
+  );
+  const history: [string, string][] = [['human', query]];
+  if (!usesUploads) history.push(['assistant', text]);
   return history;
+}
+
+export function completedHistory(messages: Message[]) {
+  return messages.flatMap((message) =>
+    message.status === 'completed'
+      ? completedTurnHistory(message.query, message.responseBlocks)
+      : [],
+  );
 }
 
 // /api/chat and /api/reconnect both carry UTF-8, newline-delimited JSON.

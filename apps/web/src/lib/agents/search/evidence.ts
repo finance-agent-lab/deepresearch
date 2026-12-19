@@ -8,6 +8,7 @@ import type { ChatTurnMessage, Chunk } from '@/lib/types';
 import {
   authority,
   createDispatchFilter,
+  topicWords,
   unusablePage,
 } from './researcher/actions/search/webQuality.ts';
 import type { ActionOutput, SearchAgentConfig } from './types';
@@ -35,17 +36,23 @@ export function checkedSearchOutput(
   return output;
 }
 
+export function historyExcerpt(text: string, size: number) {
+  if (text.length <= size) return text;
+  if (size < 5)
+    return text.slice(0, Math.max(0, size)).replace(/[\uD800-\uDBFF]$/, '');
+  const half = Math.floor((size - 3) / 2);
+  const head = text.slice(0, half).replace(/[\uD800-\uDBFF]$/, '');
+  const tail = text.slice(-(size - 3 - half)).replace(/^[\uDC00-\uDFFF]/, '');
+  return head + '\n…\n' + tail;
+}
+
 export function recentHistory(history: ChatTurnMessage[], remaining = 12000) {
   const selected: ChatTurnMessage[] = [];
   for (const msg of history.slice(-10).reverse()) {
     if (remaining <= 0) break;
     const size = Math.min(remaining, msg.role === 'user' ? 4000 : 3000);
-    const content =
-      msg.content.length <= size
-        ? msg.content
-        : msg.content.slice(0, Math.floor(size / 2)) +
-          '\n…\n' +
-          msg.content.slice(-Math.ceil(size / 2));
+    const content = historyExcerpt(msg.content, size);
+    if (!content.trim()) continue;
     selected.unshift({ role: msg.role, content });
     remaining -= content.length;
   }
@@ -70,7 +77,62 @@ function clip(text: string, size: number) {
   return head.replace(/(?:[+−-]?[\d,.，]+|[\uD800-\uDBFF])$/, '') + '…';
 }
 
-function fitEvidence({ content, metadata }: Chunk, size: number) {
+// Web excerpts already have physical paragraph labels. Re-running selectExcerpt
+// would number them again and could separate a table row from its header.
+function fitWebPassages(source: Chunk, query: string, size: number) {
+  const parts = evidencePassages(source);
+  if (
+    parts.length < 2 ||
+    parts.some((p) => !/^\[网页 第 [1-9]\d* 段\]\n/.test(p.content))
+  )
+    return;
+  const words = topicWords(query);
+  const score = (value: string) => {
+    const text = value.normalize('NFKC').toLowerCase();
+    return words.filter((word) => text.includes(word)).length;
+  };
+  const ranked = parts.map((part, index) => ({
+    index,
+    matches: score(part.text),
+    // webTableExtract pairs the matching row and header in one passage.
+    table: /^同表 \[网页 第 \d+ 段\]$/m.test(part.text),
+  }));
+  ranked.sort(
+    (a, b) => Number(b.table) - Number(a.table) || b.matches - a.matches,
+  );
+  const selected = new Set<number>();
+  let remaining = size;
+  for (const { index, matches, table } of ranked) {
+    if (!selected.size && !matches && !table) return;
+    const cost = parts[index].content.length + (selected.size ? 2 : 0);
+    if (cost > remaining) continue;
+    selected.add(index);
+    remaining -= cost;
+  }
+  if (!selected.size) return;
+  let excerpt = parts
+    .filter((_, i) => selected.has(i))
+    .map((part) => part.content)
+    .join('\n\n');
+  // A release often states its date and population in the lead. Fit complete
+  // sentences alongside the later result, without splicing them into it.
+  if (!selected.has(0) && remaining > 2 && !parts[0].text.includes(' | ')) {
+    const lead = parts[0].content
+      .slice(0, remaining - 2)
+      .match(/^[\s\S]*(?:[。！？]|[.!?](?=\s))/)?.[0];
+    if (lead && score(lead)) excerpt = lead + '\n\n' + excerpt;
+  }
+  // Keep an informative opening when the alternative covers no more of the
+  // query. A paired table is the exception: never cut through its data row.
+  const opening = clip(source.content, size);
+  return ranked.some((p) => p.table && selected.has(p.index)) ||
+    score(excerpt) > score(opening)
+    ? excerpt
+    : opening;
+}
+
+function fitEvidence(source: Chunk, size: number) {
+  const { content, metadata } = source;
   if (content.length <= size) return content;
   const { query, method, unverified } = metadata;
   // Search already ranked these passages, then put them back in page order.
@@ -80,12 +142,22 @@ function fitEvidence({ content, metadata }: Chunk, size: number) {
     query.trim() &&
     (!method || method === 'native') &&
     !unverified &&
-    !pdfNeedsReview(content) &&
-    /^\[PDF 第 [1-9]\d* 页\]\n/.test(content) &&
-    !/^\[(?:文件 第 \d+ 块|网页 第 \d+ 段)\]$/m.test(content)
+    !pdfNeedsReview(content)
   ) {
-    const excerpt = selectExcerpt(content, query, size);
-    if (excerpt) return excerpt;
+    if (
+      /^\[PDF 第 [1-9]\d* 页\]\n/.test(content) &&
+      !/^\[(?:文件 第 \d+ 块|网页 第 \d+ 段)\]$/m.test(content)
+    ) {
+      const excerpt = selectExcerpt(content, query, size);
+      if (excerpt) return excerpt;
+    } else if (
+      !metadata.fileId &&
+      isWebUrl(metadata.url) &&
+      content.startsWith('[网页 第 ')
+    ) {
+      const excerpt = fitWebPassages(source, query, size);
+      if (excerpt) return excerpt;
+    }
   }
   return clip(content, size);
 }
@@ -274,6 +346,19 @@ export function selectEvidence(
     ...source,
     content: fitEvidence(source, allocation[i]),
   }));
+}
+
+// Fact and figure selection work from passage lists, not the full records.
+// Keep provenance available there without forwarding signed URLs or file IDs.
+export function passageSource({ metadata: m }: Chunk) {
+  return {
+    title: m.title,
+    host: isWebUrl(m.url) ? new URL(m.url).hostname : undefined,
+    uploaded: m.fileId ? true : undefined,
+    publishedDate: m.publishedDate,
+    pdfPartial: m.pdfPartial,
+    retrievalRole: m.evidenceRole,
+  };
 }
 
 // JSON escaping keeps source text, including fake </result> markers, inside its record.

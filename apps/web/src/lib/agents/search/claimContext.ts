@@ -23,6 +23,8 @@ export function timeWindow(text: string) {
   const ranges = windows
     .filter(([re]) => re.test(compact))
     .map(([, range]) => range);
+  for (const [, end] of compact.matchAll(/前(1[0-2]|0?[1-9])个月/g))
+    ranges.push('1-' + Number(end));
   for (const [, start, end] of compact.matchAll(
     /(?<!\d)(1[0-2]|0?[1-9])月?[-—–至~](1[0-2]|0?[1-9])月/g,
   ))

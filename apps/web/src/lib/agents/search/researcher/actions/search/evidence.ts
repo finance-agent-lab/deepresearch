@@ -1,4 +1,9 @@
-import { pdfPartial, reviewLabel } from '../../../../../utils/pdfEvidence.ts';
+import {
+  pdfNeedsReview,
+  pdfPartial,
+  reviewLabel,
+} from '../../../../../utils/pdfEvidence.ts';
+import { filingContinuations } from '../../../financialTables.ts';
 import {
   authority,
   publicationHint,
@@ -192,6 +197,107 @@ type Passage = {
   header?: Passage;
 };
 
+// Keep each native part at its original position. Use the same checks as
+// the audit, so a second budget pass can select the heading and row again.
+function filingSpans(lines: string[], maxChars: number) {
+  const spans = new Map<
+    number,
+    { length: number; prior?: number; row?: boolean }
+  >();
+  const parts: {
+    start: number;
+    text: string;
+    page: number;
+    needsReview: boolean;
+  }[] = [];
+  for (let i = 0; i < lines.length;) {
+    const marker = lines[i++].trim().match(/^\[PDF 第 (\d+) 页\]$/);
+    if (!marker) continue;
+    while (i < lines.length && !lines[i].trim()) i++;
+    const start = i;
+    while (i < lines.length && !/^\s*\[PDF 第 \d+ 页\]/.test(lines[i])) i++;
+    const text = lines.slice(start, i).join('\n').trim();
+    parts.push({
+      start,
+      text,
+      page: Number(marker[1]),
+      needsReview: pdfNeedsReview(text),
+    });
+  }
+  for (const pair of filingContinuations(parts)) {
+    const title = parts[pair.first].start;
+    let start = pair.start;
+    const previous = parts[pair.previous].text.split('\n');
+    // Keep a short statement of operating results with the analysis
+    // that immediately follows it, including the original section title.
+    const results = previous
+      .slice(0, start)
+      .findLastIndex((line) => /报告期内主要经营情况$/.test(line.trim()));
+    if (results >= 0 && previous.slice(results, start).join('\n').length <= 200)
+      start = results;
+    const header = parts[pair.previous].start + start;
+    const row = parts[pair.index].start;
+    const length = pair.stop - start;
+    const cost = [
+      [title, 2, pair.first],
+      [header, length, pair.previous],
+      [row, pair.end, pair.index],
+    ].reduce(
+      (sum, [i, n, part]) =>
+        sum +
+        lines.slice(i, i + n).join('\n').length +
+        ('[PDF 第 ' + parts[part].page + ' 页]').length +
+        3,
+      0,
+    );
+    if (cost > maxChars || header < title + 2) continue;
+    spans.set(title, { length: 2 });
+    spans.set(header, { length, prior: title });
+    spans.set(row, { length: pair.end, prior: header, row: true });
+  }
+  // The half-year panel often follows a long block of contact details.
+  // Preserve the running title and denomination, including on a second
+  // pass where the intervening prose may already have been removed.
+  let title: (typeof parts)[number] | undefined;
+  for (const part of parts) {
+    if (part.page !== title?.page || part.needsReview) title = undefined;
+    if (part.needsReview) continue;
+    const body = part.text.split('\n').map((s) => s.trim());
+    if (/公司\s*\d{4}\s*年半年度报告(?:全文|摘要)?$/.test(body[0]))
+      title =
+        body[1]?.replace(/\s/g, '').split('/')[0] === String(part.page)
+          ? part
+          : undefined;
+    if (!title) continue;
+    const unit = body.findIndex(
+      (line, i) =>
+        /^单位[:：]\s*(?:千|万|百万|亿)?元\s*币种[:：]\s*人民币$/.test(line) &&
+        /^主要会计数据\s+本报告期/.test(body[i + 1] ?? ''),
+    );
+    if (unit < 0) continue;
+    const end = body.findIndex(
+      (line, i) =>
+        i > unit &&
+        /^(?:本报告期末|主要财务指标|[（(]二[）)]|表格 \|)/.test(line),
+    );
+    const panel = body.slice(unit, end < 0 ? undefined : end);
+    const text = panel.join('\n');
+    if (
+      !/营业收入/.test(text) ||
+      !/经营活动产生的现金流量净额/.test(text.replace(/\s/g, '')) ||
+      text.length + title.text.split('\n', 2).join('\n').length + 36 > maxChars
+    )
+      continue;
+    spans.set(title.start, { length: 2 });
+    spans.set(part.start + unit, {
+      length: panel.length,
+      prior: title.start,
+      row: true,
+    });
+  }
+  return spans;
+}
+
 // A first pass can end a native excerpt immediately after the table header.
 // Keep the explicit unit and year columns with the following same-page row.
 const tableHeader =
@@ -359,6 +465,11 @@ export function selectExcerpt(
     }
   }
   const lines = content.split(/\r?\n/);
+  const spans =
+    filing && content.includes('[PDF 第 ')
+      ? filingSpans(lines, maxChars)
+      : undefined;
+  const anchors = new Map<number, Passage>();
   // Put the strongest complete table extract before narrative text so a
   // second, narrower context budget retains the measurements and units.
   const table =
@@ -397,6 +508,24 @@ export function selectExcerpt(
       continue;
     }
     if (line === '[PDF 已截断]') continue;
+    const span = spans?.get(i);
+    if (span && !review && page) {
+      flush();
+      buffer = lines
+        .slice(i, i + span.length)
+        .map((s) => s.trim())
+        .join('\n');
+      const index = passages.length;
+      flush();
+      const passage = passages[index];
+      if (passage) {
+        anchors.set(i, passage);
+        if (span.prior !== undefined) passage.header = anchors.get(span.prior);
+        if (span.row && wantsCash) passage.score += 6;
+      }
+      i += span.length - 1;
+      continue;
+    }
     if (page && line.startsWith('表格 |') && !buffer.startsWith('表格 |'))
       flush();
     // Keep the denomination and first data rows together when the table
@@ -415,7 +544,10 @@ export function selectExcerpt(
       buffer &&
       buffer.length + line.length >
         Math.min(
-          filing && page && !review && /分产品|分行业|分业务|分部/.test(buffer)
+          filing &&
+            page &&
+            !review &&
+            /分产品|分行业|分业务|分部|项目\s+本报告期/.test(buffer)
             ? 1100
             : 600,
           maxChars - page.length - review.length - 4,
@@ -459,13 +591,17 @@ export function selectExcerpt(
       a.order - b.order,
   )) {
     if (selected.has(passage)) continue;
-    const { header } = passage;
-    const cost =
-      size(passage) + (header && !selected.has(header) ? size(header) : 0);
+    const group = [passage];
+    for (
+      let header = passage.header;
+      header && !selected.has(header);
+      header = header.header
+    )
+      group.push(header);
+    const cost = group.reduce((sum, part) => sum + size(part), 0);
     if (cost > remaining) continue;
     remaining -= cost;
-    if (header) selected.add(header);
-    selected.add(passage);
+    for (const part of group) selected.add(part);
   }
   const text = [...selected]
     .sort((a, b) => a.order - b.order)

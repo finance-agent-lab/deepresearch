@@ -17,8 +17,9 @@ import {
 // an editor's proposed interpretation for the author's actual paragraphs.
 import { createReadStream } from 'node:fs';
 import { createInterface } from 'node:readline';
-import { join } from 'node:path';
-import { readFile } from 'node:fs/promises';
+import { dirname, join, resolve } from 'node:path';
+import { lstat, readFile } from 'node:fs/promises';
+import { isDeepStrictEqual as same } from 'node:util';
 import {
   maskNonProse,
   scanCitations,
@@ -51,13 +52,9 @@ export async function readOptional(dir, name) {
 
 // Model and search payloads can be large and may contain private excerpts.
 // Only retain the decisions relevant to this review, one JSON line at a time.
-async function decisions(dir, issues) {
-  const last = new Map();
-  const completed = [];
-  const searches = [];
-  const webQueries = [];
+async function* events(dir, issues) {
+  const file = createReadStream(join(dir, 'events.jsonl'));
   try {
-    const file = createReadStream(join(dir, 'events.jsonl'));
     const lines = createInterface({ input: file, crlfDelay: Infinity });
     let n = 0;
     for await (const line of lines) {
@@ -70,57 +67,340 @@ async function decisions(dir, issues) {
         issues.push('运行记录第 ' + n + ' 行无法解析');
         continue;
       }
-      const { name, data } = event;
-      if (name === 'report.group.end') {
-        completed.push(data.group);
-        if (data.unresolved?.length) issues.push('分组仍有未解决项');
-      } else if (name === 'report.search.start' && data.name === 'web_search') {
-        webQueries.push(...(data.args?.queries ?? []));
-      } else if (name === 'report.search.end') {
-        searches.push({
-          round: data.round,
-          tool: data.name,
-          results: data.results.length,
-        });
-      } else if (name === 'report.rewrite' && data.accepted === false) {
-        issues.push('第 ' + data.group + ' 组修订未通过');
-        issues.push(...(data.issuesAfter ?? []));
-      } else if (
-        [
-          'report.plan',
-          'report.research.end',
-          'report.writer.start',
-          'report.review',
-          'report.editor',
-          'report.groups',
-          'report.final_review',
-          'report.writer.end',
-        ].includes(name)
-      ) {
-        last.set(name, data);
-      }
+      yield event;
     }
   } catch (error) {
     if (error.code !== 'ENOENT') throw error;
     issues.push('缺少 events.jsonl');
+  } finally {
+    file.destroy();
+  }
+}
+
+const searchSummary = ({ round, name, results }) => ({
+  round,
+  tool: name,
+  results: results.length,
+});
+
+async function decisions(dir, issues) {
+  const last = new Map();
+  const completed = [];
+  const searches = [];
+  const webQueries = [];
+  const resumes = [];
+  const reusedGroups = [];
+  let start, finish;
+  let count = 0;
+  let ordered = true;
+  for await (const { name, data, seq } of events(dir, issues)) {
+    if (++count !== seq || finish) ordered = false;
+    if (name === 'run.start' && count === 1) start = data;
+    else if (name === 'run.start' || name === 'run.failed') ordered = false;
+    else if (name === 'run.completed') finish = data;
+    else if (name === 'report.resume') resumes.push(data);
+    else if (name === 'report.group.resume') reusedGroups.push(data.group);
+    else if (name === 'report.group.end') {
+      completed.push(data.group);
+      if (data.unresolved?.length) issues.push('分组仍有未解决项');
+    } else if (name === 'report.search.start' && data.name === 'web_search') {
+      webQueries.push(...(data.args?.queries ?? []));
+    } else if (name === 'report.search.end') {
+      searches.push(searchSummary(data));
+    } else if (name === 'report.rewrite' && data.accepted === false) {
+      issues.push('第 ' + data.group + ' 组修订未通过');
+      issues.push(...(data.issuesAfter ?? []));
+    } else if (
+      [
+        'report.plan',
+        'report.research.end',
+        'report.writer.start',
+        'report.review',
+        'report.editor',
+        'report.groups',
+        'report.final_review',
+        'report.writer.end',
+      ].includes(name)
+    ) {
+      last.set(name, data);
+    }
   }
   return {
     last: (key) => last.get('report.' + key),
     completed,
     searches,
     webQueries,
+    resumes,
+    reusedGroups,
+    start,
+    finish,
+    count,
+    ordered,
+  };
+}
+
+async function regularTrace(path) {
+  if (!(await lstat(path)).isDirectory()) return false;
+  for (const name of [
+    'run.json',
+    'request.json',
+    'prompt.md',
+    'events.jsonl',
+    'sources.json',
+  ]) {
+    if (!(await lstat(join(path, name))).isFile()) return false;
+  }
+  return true;
+}
+
+function completedRetry(run, current) {
+  return (
+    current.ordered &&
+    current.count === run.events &&
+    current.start?.route === 'chat' &&
+    current.finish?.sources === run.sources &&
+    current.finish?.characters === run.characters &&
+    current.resumes.length === 1 &&
+    !current.last('plan') &&
+    !current.last('research.end') &&
+    !current.searches.length &&
+    !current.webQueries.length &&
+    run.route === 'chat' &&
+    run.status === 'completed' &&
+    nonempty(run.id)
+  );
+}
+
+// A retry can follow several disconnected sessions. Follow exactly one link
+// to the original failed chat and import only its retrieval decisions.
+async function originalEvidence(dir, run, current, prompt, sources) {
+  if (!completedRetry(run, current)) return;
+  const [resume] = current.resumes;
+  const {
+    evidenceTraceId: id,
+    evidenceSessionId,
+    previousSession,
+    groups,
+  } = resume;
+  const writer = current.last('writer.start');
+  const { sessionId } = current.start;
+  if (
+    run.id === id ||
+    !nonempty(sessionId) ||
+    !nonempty(previousSession) ||
+    !nonempty(evidenceSessionId) ||
+    sessionId === previousSession ||
+    sessionId === evidenceSessionId ||
+    typeof id !== 'string' ||
+    !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id) ||
+    groups !== current.reusedGroups.length ||
+    groups > current.completed.length ||
+    current.reusedGroups.some((group, i) => group !== i + 1) ||
+    resume.sources !== sources.length ||
+    writer?.sourceCount !== sources.length ||
+    !same(writer?.brief, resume.report)
+  )
+    return;
+
+  const here = resolve(dir);
+  const original = join(dirname(here), id);
+  // Reject linked directories and files before reading any sibling payload.
+  if (
+    original === here ||
+    !(await regularTrace(here)) ||
+    !(await regularTrace(original))
+  )
+    return;
+  const read = (name) => readFile(join(original, name), 'utf8');
+  const prior = JSON.parse(await read('run.json'));
+  const request = JSON.parse(await read('request.json'));
+  if (
+    prior.id !== id ||
+    prior.route !== 'chat' ||
+    prior.status !== 'failed' ||
+    prior.writeErrors ||
+    prior.characters !== 0 ||
+    prior.sources !== sources.length ||
+    !(Date.parse(prior.startedAt) <= Date.parse(run.startedAt)) ||
+    !nonempty(request.message?.chatId) ||
+    !nonempty(request.message?.messageId) ||
+    !nonempty(request.chatModel?.key) ||
+    !nonempty(request.chatModel?.providerId) ||
+    request.deepResearch === false ||
+    request.files?.length ||
+    !Array.isArray(request.history ?? []) ||
+    !Array.isArray(request.sources) ||
+    !request.sources.length ||
+    request.message.content !== prompt ||
+    (await read('prompt.md')) !== prompt ||
+    !same(
+      request,
+      JSON.parse(await readFile(join(here, 'request.json'), 'utf8')),
+    ) ||
+    !same(sources, JSON.parse(await read('sources.json')))
+  )
+    return;
+  return interruptedResearch(original, prior, resume, request, sources);
+}
+
+const toolSource = new Map([
+  ['web_search', 'web'],
+  ['scrape_url', 'web'],
+  ['academic_search', 'academic'],
+  ['social_search', 'discussions'],
+]);
+
+async function interruptedResearch(original, prior, resume, request, sources) {
+  const {
+    evidenceTraceId: id,
+    evidenceSessionId,
+    previousSession,
+    groups,
+  } = resume;
+  const issues = [];
+  const searches = [];
+  const webQueries = [];
+  const pending = new Set();
+  const found = new Set();
+  let count = 0;
+  let saved = 0;
+  let plan, research;
+  let selected = false;
+  let interrupted = false;
+  let failed = false;
+  for await (const { seq, name, data } of events(original, issues)) {
+    if (
+      seq !== ++count ||
+      failed ||
+      name === 'run.completed' ||
+      name === 'report.resume' ||
+      name === 'report.group.resume' ||
+      name === 'report.writer.end' ||
+      data?.reusedFrom !== undefined
+    )
+      return;
+    if (seq === 1) {
+      if (
+        name !== 'run.start' ||
+        data.route !== 'chat' ||
+        data.sessionId !== evidenceSessionId
+      )
+        return;
+    } else if (name === 'run.start') return;
+    else if (name === 'report.plan') {
+      if (plan || !data.plan?.sections?.length) return;
+      plan = data.plan;
+    } else if (name === 'report.search.start') {
+      const args =
+        data.name === 'scrape_url' ? data.args?.urls : data.args?.queries;
+      const key = data.round + ':' + data.name;
+      if (
+        !plan ||
+        selected ||
+        !request.sources.includes(toolSource.get(data.name)) ||
+        !Number.isSafeInteger(data.round) ||
+        data.round < 1 ||
+        pending.has(key) ||
+        !Array.isArray(args) ||
+        !args.length ||
+        !args.every(nonempty)
+      )
+        return;
+      pending.add(key);
+      if (data.name === 'web_search') webQueries.push(...args);
+    } else if (name === 'report.search.end') {
+      if (
+        !pending.delete(data.round + ':' + data.name) ||
+        !Array.isArray(data.results)
+      )
+        return;
+      searches.push(searchSummary(data));
+      for (const result of data.results)
+        if (result.evidenceType === 'excerpt' && nonempty(result.url))
+          found.add(result.url);
+    } else if (name === 'report.evidence') {
+      if (
+        selected ||
+        !searches.length ||
+        pending.size ||
+        !same(
+          data.selected,
+          sources.map((s, i) => ({ ...s, index: i + 1 })),
+        ) ||
+        !sources.every(
+          (s) =>
+            nonempty(s.content) &&
+            s.metadata?.evidenceType === 'excerpt' &&
+            found.has(s.metadata.url),
+        )
+      )
+        return;
+      selected = true;
+    } else if (name === 'report.research.end') {
+      if (
+        !selected ||
+        research ||
+        data.sourceCount !== sources.length ||
+        !same(data.report, resume.report) ||
+        !same(data.report.sections, plan.sections)
+      )
+        return;
+      research = data;
+    } else if (name === 'report.group.end') {
+      if (!research || interrupted || data.group !== ++saved) return;
+    } else if (name === 'report.interrupted') {
+      if (
+        !research ||
+        interrupted ||
+        data.evidenceTraceId !== id ||
+        data.evidenceSessionId !== evidenceSessionId ||
+        data.groups !== saved ||
+        data.groups > groups ||
+        (previousSession === evidenceSessionId && data.groups !== groups)
+      )
+        return;
+      interrupted = true;
+    } else if (name === 'run.failed') {
+      if (
+        !interrupted ||
+        data.characters !== 0 ||
+        data.sources !== sources.length ||
+        !data.error ||
+        !same(data.error, prior.error)
+      )
+        return;
+      failed = true;
+    }
+  }
+  if (!failed || count !== prior.events || issues.length) return;
+  return {
+    plan,
+    research,
+    searches,
+    webQueries,
+    resume: { evidenceTraceId: id, groups },
   };
 }
 
 export async function inspectResearch(dir, prompt, answer, sources) {
   const issues = [];
   const run = JSON.parse((await readOptional(dir, 'run.json')) ?? '{}');
-  const { last, completed, searches, webQueries } = await decisions(
-    dir,
-    issues,
-  );
-  const plan = last('plan')?.plan;
-  const research = last('research.end');
+  const current = await decisions(dir, issues);
+  const { last, completed } = current;
+  let original;
+  if (
+    current.resumes.length ||
+    current.reusedGroups.length ||
+    last('review')?.resumed
+  ) {
+    original = await originalEvidence(dir, run, current, prompt, sources).catch(
+      () => undefined,
+    );
+    if (!original) issues.push('无法核实断线恢复对应的原始检索与取证记录');
+  }
+  const { searches, webQueries } = original ?? current;
+  const plan = original?.plan ?? last('plan')?.plan;
+  const research = original?.research ?? last('research.end');
   const brief = research?.report ?? last('writer.start')?.brief ?? plan;
   const sections = brief?.sections ?? [];
   const design = brief?.design ?? plan?.design;
@@ -406,6 +686,7 @@ export async function inspectResearch(dir, prompt, answer, sources) {
   if (locatorIssues.length) issues.push('引文原文或页码无法核实');
   return {
     status: run.status,
+    resume: original?.resume,
     prose,
     financial,
     method: design?.method,
