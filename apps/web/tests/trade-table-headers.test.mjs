@@ -63,3 +63,43 @@ test('a shared citation does not permit swapping rates, flow, product, period or
   ])
     assert.ok(audit(table.replace(from, to)).length, from + ' → ' + to);
 });
+
+test('a cited trade heading supplies the year and commodity but never evidence for a cell', () => {
+  const separate = `| 2025年集成电路贸易 [1] | 数量（亿个） | 数量比上年增长 | 金额（亿元） | 金额比上年增长 |
+|---|---:|---:|---:|---:|
+| 出口 | 3495 [1] | 17.4% [1] | 14442 [1] | 27.4% [1] |
+| 进口 | 5917 [1] | 7.8% [1] | 30355 [1] | 10.7% [1] |`;
+  const check = createNumberAudit(
+    [content, content.split('\n\n')[1]].map((text) => ({
+      content: text,
+      metadata: { evidenceType: 'excerpt', url: 'https://example.gov.cn' },
+    })),
+    '研究产业趋势',
+    true,
+  );
+  assert.deepEqual(check(separate), []);
+  assert.deepEqual(check(table.replace('贸易流向', '贸易')), []);
+  for (const [from, to] of [
+    ['2025年', '2024年'],
+    ['2025年', '2025年1—11月'],
+    ['集成电路', '汽车'],
+  ])
+    assert.equal(check(separate.replace(from, to)).length, 8);
+  assert.equal(check(separate.replace('出口', '进口')).length, 4);
+  for (const [from, to, expected] of [
+    ['17.4% [1]', '17.4% [2]', '17.4%'],
+    ['27.4% [1]', '27.4%', '27.4%'],
+    ['3495 [1]', '3495 [2]', '3495亿个'],
+    ['17.4%', '27.4%', '27.4%'],
+    ['10.7%', '7.8%', '7.8%'],
+    ['7.8%', '17.4%', '17.4%'],
+    ['17.4%', '-17.4%', '-17.4%'],
+  ])
+    assert.deepEqual(check(separate.replace(from, to)), [expected]);
+  assert.deepEqual(check(separate.replace('亿个', '亿块')), [
+    '3495亿块',
+    '5917亿块',
+  ]);
+  const headerOnly = separate.replaceAll(/(?<=[\d%]) \[1\]/g, '');
+  assert.equal(check(headerOnly).length, 8);
+});

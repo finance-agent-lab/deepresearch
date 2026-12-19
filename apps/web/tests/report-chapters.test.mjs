@@ -392,7 +392,7 @@ async function study({
               ? '\n\n甲公司营业收入为12345亿元 [1]（PDF 第 2 页）。'
               : '') +
             (tableCase
-              ? '\n\n| 项目 | 预付款比例 | 状态 |\n|---|---|---|\n| 甲 | 比例待核 [1]（PDF 第 2 页） | 待签约 |'
+              ? '\n\n| 项目 | 预付款比例 | 状态 |\n|---|---|---|\n| 甲 | 具体比例未获核验 [1]（PDF 第 2 页） | 待签约 |'
               : '') +
             '\n\n## 竞争判断\n\n' +
             (invalidDraft ? '行业领先。' : gap + extraContext),
@@ -1582,11 +1582,12 @@ test('an explicit table blocker can restore only the unverified cell and keeps i
       tableCase: true,
       onReview(request, decision) {
         if (request.paragraphs) {
+          assert.equal(request.paragraphs.length, 1);
           const [row] = request.paragraphs;
           assert.deepEqual(row.table.withdrawn, [1]);
           assert.match(row.table.header, /预付款比例/);
           let replacement = row.text.replace(
-            '比例待核',
+            '具体比例未获核验',
             mode === 'invent' ? '19%' : '18%',
           );
           if (mode === 'relabel') replacement = replacement.replace('甲', '乙');
@@ -1618,7 +1619,13 @@ test('an explicit table blocker can restore only the unverified cell and keeps i
               reason: '保留验收边界。',
             },
           ],
-          blockers: ['第' + row.line + '行缺少预付款比较。'],
+          blockers: [
+            '第' +
+              row.line +
+              '行缺少预付款比较，与第' +
+              prose.line +
+              '行提及的中标条件有关。',
+          ],
         };
       },
     });

@@ -81,3 +81,110 @@ test('cash transitions reject incorrect dates, signs, units, columns and nearby 
   ])
     assert.ok(audit(invalid).length, invalid);
 });
+
+test('a cash comparison in either order cannot inherit revenue from its left-hand cell', () => {
+  const yuan = {
+    ...filing,
+    content: filing.content
+      .replaceAll('甲公司', '示例设备股份有限公司')
+      .replace(
+        '\n1\n',
+        '\n1\n证券代码：123456   证券简称：示例设备   公告编号：2026-049\n',
+      ),
+  };
+  const wan = {
+    metadata: {
+      evidenceType: 'excerpt',
+      title: '样本材料股份有限公司2026年半年度报告',
+    },
+    content: [
+      '[PDF 第 7 页]',
+      '样本材料股份有限公司2026年半年度报告',
+      '单位：万元 币种：人民币',
+      '主要会计数据   本报告期',
+      '（1－6月）   上年同期   本报告期比上年',
+      '同期增减（%）',
+      '营业收入   231,724.48   169,743.27   36.51',
+      '经营活动产生的现金流量净额   17,898.75   -46,184.96   不适用',
+    ].join('\n'),
+  };
+  const check = createNumberAudit([yuan, wan], '现金流核验', true);
+  const before = '上年同期-3,191,375,954.04元';
+  const after = '本期3,773,698,817.34元';
+  const beforeWan = '上年同期-46,184.96万元';
+  const afterWan = '本期17,898.75万元';
+  const secondCite = '[2]（PDF 第 7 页）';
+  const report = [
+    '| 公司（合并口径） | 比较期 | 营业收入同比 | 经营活动产生的现金流量净额 |',
+    '|---|---|---:|---|',
+    '| 示例设备 | 2026年1—6月对上年同期 | +24.90% ' +
+      cite +
+      ' | ' +
+      before +
+      '，' +
+      after +
+      ' ' +
+      cite +
+      '；原表列+218.25% ' +
+      cite +
+      ' |',
+    '| 样本材料 | 2026年1—6月对上年同期 | +36.51% ' +
+      secondCite +
+      ' | ' +
+      beforeWan +
+      '，' +
+      afterWan +
+      '（人民币） ' +
+      secondCite +
+      ' |',
+  ].join('\n');
+  assert.deepEqual(check(report), []);
+  const compact = [
+    '| 公司（合并口径） | 比较期 | 营业收入同比 | 经营活动现金流量净额 |',
+    '|---|---|---:|---|',
+    '| 示例设备 | 2026年1—6月对上年同期 | +24.90% | 由-3,191,375,954.04元转为3,773,698,817.34元；原表列+218.25% ' +
+      cite +
+      ' |',
+    '| 样本材料 | 2026年1—6月对上年同期 | +36.51% | 由-46,184.96万元转为17,898.75万元；原表同比列“不适用” ' +
+      secondCite +
+      ' |',
+  ].join('\n');
+  assert.deepEqual(check(compact), []);
+  for (const invalid of [
+    compact.replace('比较期', '其他说明'),
+    compact.replaceAll('对上年同期', '对上期'),
+    compact.replaceAll('1—6月', '1—9月'),
+    compact.replace('由-3,191', '由3,191'),
+    compact.replace('转为17,898', '转为-17,898'),
+    compact.replace('17,898.75万元', '17,898.75元'),
+    compact.replace(
+      '由-46,184.96万元转为17,898.75万元',
+      '由17,898.75万元转为-46,184.96万元',
+    ),
+    compact.replace('示例设备', '样本材料'),
+    compact.replace('第 7 页', '第 1 页'),
+  ])
+    assert.ok(check(invalid).length, invalid);
+  assert.deepEqual(
+    check(
+      report
+        .replace(before + '，' + after, after + '，' + before)
+        .replace(beforeWan + '，' + afterWan, afterWan + '，' + beforeWan),
+    ),
+    [],
+  );
+  for (const bad of [
+    report.replace(before, '本期-3,191,375,954.04元'),
+    report.replace(after, '上年同期3,773,698,817.34元'),
+    report.replace(beforeWan, '上年同期46,184.96万元'),
+    report.replace(afterWan, '本期-17,898.75万元'),
+    report.replace(before, '上年同期16,141,546,184.74元'),
+    report.replace(afterWan, '本期231,724.48万元'),
+    report.replace(afterWan, '本期17,898.75元'),
+    report.replace('示例设备', '样本材料'),
+    report.replace('样本材料', '示例设备'),
+    report.replace('2026年1—6月', '2025年1—6月'),
+    report.replaceAll('第 7 页', '第 1 页'),
+  ])
+    assert.ok(check(bad).length, bad);
+});

@@ -1,4 +1,5 @@
 import { claimContext, timeWindow } from './claimContext.ts';
+import { replaceCitations, scanCitations } from '../../utils/citations.ts';
 import type { evidencePassages } from '../../utils/pdfEvidence.ts';
 
 const month = '(?:1[0-2]|0?[1-9])';
@@ -32,7 +33,7 @@ const period = new RegExp('^(?:' + month + '月?[-—–至~])?' + month + '月$
 type Part = ReturnType<typeof evidencePassages>[number];
 
 const tradeHeading =
-  /^([\p{L}\d—–~-]{0,32}?)(?:贸易|进出口)?(?:流向|方向)\|(?:进口|出口)(?:\((?:统计公报|公报)?表(\d+)\))?\|/u;
+  /^([\p{L}\d—–~-]{0,32}?)(?:贸易|(?:贸易|进出口)?(?:流向|方向))\|(?:进口|出口)(?:\((?:统计公报|公报)?表(\d+)\))?\|/u;
 
 // In year-by-year comparisons each column names its own flow. A combined
 // 进出口 column must never stand in for either direction.
@@ -63,18 +64,30 @@ export function annualTradeColumns(headers: string[]) {
 // can supply a year and product, never the row's citations or any values.
 export function tradeTableRow(headers: string[], cells: string[]) {
   const compact = (s: string) => s.replace(/[\s*]/g, '');
-  const scope = compact(headers[0]);
+  const scope = compact(replaceCitations(headers[0], () => ''));
   if (!tradeHeading.test(scope + '|' + compact(cells[0]) + '|')) return;
-  return cells
-    .map((cell, i) => {
-      if (i === 0) return scope + ' | ' + cell;
-      const measure = compact(headers[i]).match(
-        /^(数量|金额)(同比(?:增长|增减|增速|增长率)?)?(?:\([^()]+\))?$/,
-      );
-      if (!measure || !/^\**[+-]?\d/.test(cell)) return cell;
-      return measure[1] + (measure[2] ? '同比' : '') + cell;
-    })
-    .join(' | ');
+  const bound = cells.map((cell, i) => {
+    if (i === 0) return scope + ' | ' + cell;
+    const measure = compact(headers[i]).match(
+      /^(数量|金额)(同比(?:增长|增减|增速|增长率)?|比上年增长)?(?:\([^()]+\))?$/,
+    );
+    if (!measure || !/^\**[+-]?\d/.test(cell)) return cell;
+    return measure[1] + (measure[2] ? '同比' : '') + cell;
+  });
+  // A single trailing citation covers the row. Once individual measures
+  // carry citations, no measure may borrow its neighbor's source.
+  if (!bound.slice(1, -1).some((cell) => scanCitations(cell).length))
+    return [bound.join(' | ')];
+  const shared = headers.at(-1) === '来源' ? bound.pop()! : '';
+  return bound
+    .slice(1)
+    .map(
+      (cell) =>
+        bound[0] +
+        ' | ' +
+        cell +
+        (scanCitations(cell).length ? '' : ' ' + shared),
+    );
 }
 
 // When a row explicitly names a commodity or table number, a match on the

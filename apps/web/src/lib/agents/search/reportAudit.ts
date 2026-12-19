@@ -394,14 +394,26 @@ function* sentences(markdown: string) {
             return changes[i] + cell;
           if (metricBefore(headers[i]) && /^同比[+-]?\d/.test(cell))
             return headers[i] + cell;
+          // Period labels can appear in either order in one cash-flow
+          // cell. Bind the first amount here, before the local comparison
+          // can inherit the preceding revenue column's metric.
+          if (
+            metricBefore(headers[i]) &&
+            /^(?:上年同期|去年同期|上期|本报告期|本期)(?:为|是|达)?\s*[+-]?\d/.test(
+              cell,
+            )
+          )
+            return headers[i] + cell;
           // The comparison period can be printed once in a separate
           // column. Do not assume a prior period for an undated transition.
           if (
             metricBefore(headers[i]) === 'operating_cash_flow' &&
             cells.some(
-              (s, j) => headers[j] === '对比期间' && /对上年同期$/.test(s),
+              (s, j) =>
+                /^(?:对比期间|比较期)$/.test(headers[j]) &&
+                /对上年同期$/.test(s),
             ) &&
-            /^由[+-]?[\d,.]+元转为[+-]?[\d,.]+元/.test(cell)
+            /^由[+-]?[\d,.]+(万?元)转为[+-]?[\d,.]+\1/.test(cell)
           )
             return headers[i] + cell.replace(/^由/, '由上年同期的');
           const amount =
@@ -440,7 +452,7 @@ function* sentences(markdown: string) {
           }
         }
         const trade = tradeTableRow(headers, bound);
-        if (trade) yield trade;
+        if (trade) yield* trade;
         else if (
           cells.length > 2 &&
           !changes[0] &&
@@ -769,6 +781,7 @@ export function createNumberAudit(
   query: string,
   strict = false,
 ) {
+  const listedNames = new Map<string, string>();
   const checkCodes =
     strict &&
     sources.some((source) => source.metadata.fileId) &&
@@ -785,6 +798,27 @@ export function createNumberAudit(
     )
       for (const part of parts) part.needsReview = true;
     const cells = financialCells(source, 'audit');
+    // A comparison may use the stock abbreviation instead of the full
+    // issuer. Bind only names printed beside a code on a native cover.
+    const cover = parts[0];
+    if (
+      strict &&
+      cover?.page === 1 &&
+      !cover.needsReview &&
+      !source.metadata.unverified
+    ) {
+      const name = normalize(cover.text).match(
+        /^(?:证券|公司)代码:\s*\d{6}[ \t]+(?:证券|公司)简称:\s*([\p{L}\d]{2,12})(?=\s|$)/mu,
+      )?.[1];
+      const issuer = claimContext(cover.text.split('\n', 1)[0]).issuer;
+      if (name && issuer && cells.some((c) => c.issuer === issuer)) {
+        const prior = listedNames.get(issuer);
+        listedNames.set(
+          issuer,
+          prior !== undefined && prior !== name ? '' : name,
+        );
+      }
+    }
     if (source.metadata.evidenceType === 'excerpt')
       cells.push(...parts.flatMap(quarterlyQuantities));
     const statistics = parts.map((part) => [
@@ -988,6 +1022,13 @@ export function createNumberAudit(
           issues,
         );
         const scope = strict ? claimContext(line) : {};
+        const company =
+          strict && !scope.issuer && /经营(?:活动(?:产生的)?)?现金流/.test(line)
+            ? line.match(
+                /^\s*\|?\s*([\p{L}\d]{2,12})\s*\|\s*(?:19|20)\d{2}年[^|]*对上年同期\s*\|/u,
+              )?.[1]
+            : undefined;
+        const listed = company && [...listedNames.values()].includes(company);
         for (const token of numeric(line)) {
           const { label, key, prefix } = token;
           const claim = observation(scope, strict, token);
@@ -1044,6 +1085,10 @@ export function createNumberAudit(
                     (!claim.metric ||
                       !item.metric ||
                       item.metric === claim.metric) &&
+                    (!company ||
+                      !item.issuer ||
+                      (!listed && !listedNames.get(item.issuer)) ||
+                      listedNames.get(item.issuer) === company) &&
                     (!strict ||
                       !item.continued ||
                       matchesContinuation(claim, item, prefix ?? '')) &&
