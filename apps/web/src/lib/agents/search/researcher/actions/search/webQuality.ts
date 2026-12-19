@@ -404,6 +404,52 @@ export function unusablePage(source: Chunk) {
     return 'off_topic';
 }
 
+// Some publishers flatten an entire monthly release into one paragraph.
+// Recover only a self-contained production grid with the printed month,
+// cumulative interval and two matching pairs of column labels. Never jump
+// over a missing cell, a new heading or a paragraph boundary to find a row.
+function flatProductionGrid(line: string) {
+  if (!line.includes('规模以上工业主要产品产量')) return;
+  const head = line.match(
+    /(?:^|\s)((?:19|20)\d\d年(1[0-2]|0?[2-9])月份?(?:全国)?规模以上工业生产主要数据)\s+指标\s+(\2月)\s+(1月?[-—–至~]\2月)\s+绝对量\s+(同比增长\s*[（(][%％][）)])\s+绝对量\s+(同比增长\s*[（(][%％][）)])\s+/,
+  );
+  if (!head) return;
+  const tail = line.slice(head.index! + head[0].length);
+  const section = tail.match(/^(.*?)规模以上工业主要产品产量\s+/);
+  if (!section || /指标|绝对量|同比|附注|[年月表|。]/.test(section[1])) return;
+  // The value-added section before production has no absolute quantities.
+  // Do not span free text or a separate statistical series.
+  if (
+    section[1] &&
+    !/^(?:[\p{L}、，：:]+(?:\s+[\p{L}、，：:]+)?\s+…\s+[+−-]?\d+(?:\.\d+)?\s+…\s+[+−-]?\d+(?:\.\d+)?\s+)+$/u.test(
+      section[1],
+    )
+  )
+    return;
+  const fields = tail.slice(section[0].length).trim().split(/\s+/);
+  const rows: string[] = [];
+  for (let i = 0; i + 4 < fields.length; i += 5) {
+    const cells = fields.slice(i, i + 5);
+    if (
+      !/^(?:其中[：:])?[\p{L}\d·-]{1,40}(?:[（(][\p{L}\d%％]{1,16}[）)])?[（(]\p{L}{1,8}[）)]$/u.test(
+        cells[0],
+      ) ||
+      !cells.slice(1).every((v) => /^[+−-]?\d+(?:\.\d+)?$/.test(v)) ||
+      /^[+−-]?\d/.test(fields[i + 5] ?? '')
+    )
+      break;
+    rows.push(cells.join(' | '));
+  }
+  return {
+    header: [
+      head[1],
+      ['指标', head[3], head[4]].join(' | '),
+      ['绝对量', head[5], '绝对量', head[6]].join(' | '),
+    ].join('\n'),
+    rows,
+  };
+}
+
 // A statistical bulletin can span hundreds of rows but mention the subject
 // just once. Preserve the matching row together with the table's own heading,
 // date and denomination before spending the remaining budget on prose. Use
@@ -415,13 +461,36 @@ export function webTableExtract(
 ) {
   const words = topicWords(query);
   if (!words.length) return '';
-  const matches: { head: number; end: number; row: number; score: number }[] =
-    [];
+  const matches: {
+    head: number;
+    end: number;
+    row: number;
+    score: number;
+    flat?: { header: string; text: string };
+  }[] = [];
   const row = (s: string) => s.includes(' | ');
   const heading =
     /指标|项目|品种|单位|名称|同比|环比|\b(?:item|commodity|product|unit|indicator|year.on.year|quantity|value|category|date)\b/i;
   const values = /\|\s*[-−+]?[\d,.]+(?:[%％])?\s*(?:\||$)/;
   for (let i = 0; i < lines.length; i++) {
+    const grid = flatProductionGrid(lines[i]);
+    if (grid) {
+      for (const [index, line] of grid.rows.entries()) {
+        const label = line.split('|', 1)[0].normalize('NFKC').toLowerCase();
+        const score = words.filter((word) => label.includes(word)).length;
+        if (!score) continue;
+        // Include nearby comparators with their own product name and unit.
+        for (let j = index; j >= Math.max(0, index - 3); j--)
+          matches.push({
+            head: i,
+            end: i,
+            row: i,
+            score: j === index ? score : 0,
+            flat: { header: grid.header, text: grid.rows[j] },
+          });
+      }
+      continue;
+    }
     if (!row(lines[i])) continue;
     const start = i;
     // Neighbouring HTML tables can be flattened with no blank paragraph.
@@ -485,22 +554,23 @@ export function webTableExtract(
   const seen = new Set<string>();
   const label = (n: number) => '[网页 第 ' + (n + 1) + ' 段]\n';
   for (const match of matches.sort((a, b) => b.score - a.score)) {
-    const { head, end, row } = match;
+    const { head, end, row, flat } = match;
     if (!lines[row]) continue;
-    const header = lines.slice(head, end).join('\n');
-    const key = header + '\n' + lines[row];
+    const header = flat?.header ?? lines.slice(head, end).join('\n');
+    const text = flat?.text ?? lines[row];
+    const key = header + '\n' + text;
     if (seen.has(key)) {
-      lines[row] = '';
+      if (!flat) lines[row] = '';
       continue;
     }
     // Retain both verbatim positions as one auditable passage. Independent
     // excerpts from the same web page must never inherit a table's units.
-    const block = label(head) + header + '\n同表 ' + label(row) + lines[row];
+    const block = label(head) + header + '\n同表 ' + label(row) + text;
     if (block.length + 2 > budget) continue;
     seen.add(key);
     blocks.push(block);
     budget -= block.length + 2;
-    lines[row] = '';
+    if (!flat) lines[row] = '';
     if (blocks.length === 6) break;
   }
   return blocks.join('\n\n');

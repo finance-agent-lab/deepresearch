@@ -150,6 +150,38 @@ test('a cash comparison in either order cannot inherit revenue from its left-han
       ' |',
   ].join('\n');
   assert.deepEqual(check(compact), []);
+  const mixed = [
+    '| 企业与报告期（合并口径） | 营业收入同比 | 经营活动现金流量净额同比或跨零变化 | 依据 |',
+    '|---|---:|---:|---|',
+    '| 示例设备，2026年1—6月 | 24.90% | ' +
+      before +
+      '；' +
+      after +
+      ' | ' +
+      cite +
+      ' |',
+    '| 样本材料，2026年1—6月 | 36.51% | ' +
+      beforeWan +
+      '；' +
+      afterWan +
+      ' | ' +
+      secondCite +
+      ' |',
+  ].join('\n');
+  assert.deepEqual(check(mixed), []);
+  for (const invalid of [
+    mixed.replace('上年同期', ''),
+    mixed.replace('上年同期', '上期'),
+    mixed.replace('上年同期', '本期'),
+    mixed.replace('上年同期-46', '上年同期46'),
+    mixed.replace('本期17,898.75万元', '本期17,898.75元'),
+    mixed.replace('1—6月', '1—9月'),
+    mixed.replace('样本材料', '示例设备'),
+    mixed.replace('示例设备', '样本材料'),
+    mixed.replace('经营活动现金流量净额', '营业收入'),
+    mixed.replace('第 7 页', '第 1 页'),
+  ])
+    assert.ok(check(invalid).length, invalid);
   for (const invalid of [
     compact.replace('比较期', '其他说明'),
     compact.replaceAll('对上年同期', '对上期'),

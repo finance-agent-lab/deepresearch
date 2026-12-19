@@ -474,7 +474,7 @@ export function selectExcerpt(
   // second, narrower context budget retains the measurements and units.
   const table =
     (content.length > Math.min(maxChars, 600) || content.includes('绝对量')) &&
-    content.includes(' | ') &&
+    (content.includes(' | ') || content.includes('规模以上工业主要产品产量')) &&
     !/^\[(?:PDF 第 |网页 第 |文件 第 |OCR |视觉识别 |文字层损坏 )/m.test(
       content,
     )

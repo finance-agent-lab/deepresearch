@@ -543,3 +543,34 @@ test('year-end balances and relative amounts retain their exact column basis', (
     0,
   );
 });
+
+test('a repeated half-year in a chart title or column must agree with the source period', () => {
+  const raw = [
+    '[PDF 第 6 页]',
+    '乙公司2026 年半年度报告',
+    '单位：元   币种：人民币',
+    '科目   本期数   上年同期数   变动比例（%）',
+    '营业收入   255   204   25.00',
+  ].join('\n');
+  const f = {
+    ...regional,
+    title: '乙公司2026年半年度（1－6月）营业收入同比比较',
+    metric: '营业收入',
+    unit: '元',
+    points: [pt('上年同期数', 204), pt('本期数（1—6月）', 255)],
+  };
+  assert.deepEqual(run([f], [source(raw)]).rejected, []);
+  for (const invalid of [
+    { ...f, title: f.title.replace('1－6', '1－9') },
+    { ...f, title: f.title.replace('半年度', '下半年') },
+    { ...f, title: f.title.replace('2026', '2024') },
+    { ...f, points: [f.points[0], pt('本期数（7—12月）', 255)] },
+    { ...f, points: [f.points[0], pt('本期数（1—6月）', 204)] },
+    { ...f, points: [f.points[0], pt('本期数（预测）', 255)] },
+  ])
+    assert.equal(run([invalid], [source(raw)]).accepted.length, 0);
+  assert.equal(
+    run([f], [source(raw.replace('半年度', '年度'))]).accepted.length,
+    0,
+  );
+});

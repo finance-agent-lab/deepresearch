@@ -119,18 +119,32 @@ const ambiguous =
 const timeToken =
   /(?<![\d.])(?:(?:19|20)\d{2}(?:年[度末底]?|(?!(?:[\d.元千兆万亿%])))(?:\d{1,2}月?-\d{1,2}月|\d{1,2}月|Q[1-4])?|\d{1,2}月?-\d{1,2}月|\d{1,2}月|Q[1-4])/gi;
 function normalizeDates(text: string) {
-  return compact(text)
-    .replace(/[–—‑~至到]/g, '-')
-    .replace(/前(\d+)个?月/g, '1-$1月')
-    .replace(/上半年|半年度/g, '1-6月')
-    .replace(/下半年/g, '7-12月')
-    .replace(/第?([1-4])季度/g, 'Q$1')
-    .replace(
-      /第?([一二三四])季度/g,
-      (_, n) => 'Q' + ('一二三四'.indexOf(n) + 1),
-    )
-    .replace(/H1/gi, '1-6月')
-    .replace(/H2/gi, '7-12月');
+  return (
+    compact(text)
+      .replace(/[–—‑~至到]/g, '-')
+      .replace(/前(\d+)个?月/g, '1-$1月')
+      .replace(/上半年|半年度/g, '1-6月')
+      .replace(/下半年/g, '7-12月')
+      .replace(/第?([1-4])季度/g, 'Q$1')
+      .replace(
+        /第?([一二三四])季度/g,
+        (_, n) => 'Q' + ('一二三四'.indexOf(n) + 1),
+      )
+      .replace(/H1/gi, '1-6月')
+      .replace(/H2/gi, '7-12月')
+      // "上半年（1—6月）" repeats one interval. Conflicting spans must
+      // remain visible to the regular title and period checks.
+      .replace(/(1-6月|7-12月)\(\1\)/g, '$1')
+  );
+}
+function relativeHeader(text: string) {
+  const label = compact(text);
+  if (isRelativeColumn(label)) return { label };
+  const match = normalizeDates(label).match(
+    /^([^()]+)\((\d{1,2}-\d{1,2}月)\)$/,
+  );
+  if (match && isRelativeColumn(match[1]))
+    return { label: match[1], span: match[2] };
 }
 function periods(text: string) {
   return Array.from(normalizeDates(text).matchAll(timeToken), (m) =>
@@ -242,7 +256,7 @@ function observation(
         nameKey(cell.metric + '(' + cell.unit + ')') === metric),
   );
   const label = compact(point.label);
-  const relative = isRelativeColumn(label);
+  const relative = relativeHeader(label);
   if (!rows.length)
     return relative ? undefined : prose(passage.text, point, figure);
   // Ratios printed beside period columns are not observations of the metric.
@@ -250,7 +264,12 @@ function observation(
   const matched = rows.filter((c) => {
     if (c.segment)
       return !date && !relative && !!c.period && compact(c.segment) === label;
-    if (relative) return compact(c.label) === label;
+    if (relative)
+      return (
+        compact(c.label) === relative.label &&
+        (!relative.span ||
+          (!!c.year && c.period === c.year + '-' + relative.span))
+      );
     return !!date && timeLabel(c.label) === date;
   });
   if (matched.length !== 1) return;
@@ -382,8 +401,9 @@ function validateFigure(
   const observations: Evidence[] = [];
   const dates = f.points.map((p) => timeLabel(p.label));
   const timeSeries = dates.every(Boolean);
-  const relative = labels.some(isRelativeColumn);
-  if (relative && (labels.length !== 2 || !labels.every(isRelativeColumn)))
+  const headers = labels.map(relativeHeader);
+  const relative = headers.some(Boolean);
+  if (relative && (labels.length !== 2 || !headers.every(Boolean)))
     return '同期对比只接受同一表的本期和上期对应列';
   if (!timeSeries && dates.some(Boolean)) return '分类与时期不可混用';
   if (f.type === 'line' && (!timeSeries || dates.length < 3))

@@ -184,12 +184,19 @@ function numeric(s: string) {
     const unit =
       left && right && left !== right ? left + '/' + right : left || right;
     // '同比下降 13%' is the negative observation printed as -13% in filings.
+    // In “甲和乙产量分别同比下降…%和…%” the same direction
+    // applies to both unsigned rates, not to the next independent claim.
+    const preceding = text.slice(Math.max(0, match.index - 40), match.index);
     const decline =
       (unit === '%' || unit === '个百分点') &&
       !/^[+-]/.test(value) &&
-      /(?:(?:下降|减少|下滑|降低|回落|下跌|收窄)了?|decreased by|declined by|fell by)\s*$/i.test(
-        text.slice(Math.max(0, match.index - 24), match.index),
-      );
+      (/(?:(?:下降|减少|下滑|降低|回落|下跌|收窄)了?|decreased by|declined by|fell by)\s*$/i.test(
+        preceding,
+      ) ||
+        (unit === '%' &&
+          /产量分别(?:同比)?(?:下降|减少)\s*\d+(?:\.\d+)?\s*%\s*[和与及、]\s*$/.test(
+            preceding,
+          )));
     tokens.push({
       label,
       prefix: text.slice(Math.max(0, match.index - 80), match.index),
@@ -377,7 +384,7 @@ function* sentences(markdown: string) {
         const name = cell
           .replace(/[\s*]/g, '')
           .match(
-            /^([\p{Script=Han}]{2,32})同比(?:增减|增长|或变化)?(?:\(%\))?$/u,
+            /^([\p{Script=Han}]{2,32})同比(?:增减|增长|或(?:跨零)?变化)?(?:\(%\))?$/u,
           )?.[1];
         return name && metricBefore(name) ? name : '';
       });
@@ -398,12 +405,13 @@ function* sentences(markdown: string) {
           // cell. Bind the first amount here, before the local comparison
           // can inherit the preceding revenue column's metric.
           if (
-            metricBefore(headers[i]) &&
+            (metricBefore(headers[i]) ||
+              (changes[i] && /上年同期|去年同期/.test(cell))) &&
             /^(?:上年同期|去年同期|上期|本报告期|本期)(?:为|是|达)?\s*[+-]?\d/.test(
               cell,
             )
           )
-            return headers[i] + cell;
+            return (changes[i] || headers[i]) + cell;
           // The comparison period can be printed once in a separate
           // column. Do not assume a prior period for an undated transition.
           if (
@@ -768,7 +776,7 @@ const segmentKey = (value: string) =>
 // observations. Resolve only explicit two-item comparisons in one clause.
 function pairedProduct(context: string, names: string[]) {
   const pair = context.match(
-    /([^,;|、]+?)(?:和|与|及|、)([^,;|、]+?)(?:销量|销售量|产量|生产量|库存量)分别(?:增长|增加|下降|减少|为)(?:[+-]?\d+(?:\.\d+)?%(?:和|与|及|、))?$/,
+    /([^,;|、]+?)(?:和|与|及|、)([^,;|、]+?)(?:销量|销售量|产量|生产量|库存量)分别(?:同比)?(?:增长|增加|下降|减少|为)(?:[+-]?\d+(?:\.\d+)?%(?:和|与|及|、))?$/,
   );
   if (!pair) return;
   const left = names.filter((n) => pair[1].endsWith(n));
@@ -1025,7 +1033,7 @@ export function createNumberAudit(
         const company =
           strict && !scope.issuer && /经营(?:活动(?:产生的)?)?现金流/.test(line)
             ? line.match(
-                /^\s*\|?\s*([\p{L}\d]{2,12})\s*\|\s*(?:19|20)\d{2}年[^|]*对上年同期\s*\|/u,
+                /^\s*\|?\s*([\p{L}\d]{2,12})\s*(?:\|\s*(?:19|20)\d{2}年[^|]*对上年同期|,\s*(?:19|20)\d{2}年\d{1,2}[-—至]\d{1,2}月)\s*\|/u,
               )?.[1]
             : undefined;
         const listed = company && [...listedNames.values()].includes(company);
