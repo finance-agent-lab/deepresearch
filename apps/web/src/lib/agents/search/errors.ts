@@ -45,6 +45,14 @@ const failures = new Map([
 
 export function searchError(error: unknown) {
   if (error instanceof ModelConfigError) return error.message;
+  if (
+    error instanceof Error &&
+    error.message === 'Invalid research plan' &&
+    'stage' in error &&
+    (error.stage === 'report.editor' ||
+      error.stage === 'report.editor.corrections')
+  )
+    return '全文审稿未能核对正文位置或引用依据，报告尚未发布。';
   const status = (error as { status?: number })?.status;
   if (status === 401 || status === 403)
     return 'OpenAI 鉴权失败，请检查密钥和模型权限。';

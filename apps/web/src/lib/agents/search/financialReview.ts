@@ -27,7 +27,7 @@ export const financialReviewInstructions = [
   'For each chapterCheck include finance. Test the most consequential claim on its chosen line.',
   'Give basis (scope, accounting basis, period, units and what the evidence actually proves) and reversal (a discriminating observation that would change this conclusion).',
   'For supported, supply an actual sourceIndex cited on that line, page (physical PDF page or 0 for web) and an exact continuous 8–180 character quote from that passage. Do not quote labels. Prefer primary documents.',
-  'Use disclosed_gap ONLY on a line explicitly naming the missing evidence AND its consequence, with treatment=evidence_gap. For this verdict set sourceIndex=page=0 and quote="".',
+  'Use disclosed_gap ONLY when the central conclusion is withheld. Select line from that chapter’s disclosedGapLines, where the saved paragraph explicitly names both missing evidence AND its consequence. With treatment=evidence_gap use that line for interpretationLine too. Quote the missing observation as argument.reason and the judgment it prevents as argument.judgment from that paragraph. Set sourceIndex=page=0 and quote="". If no such line exists, do not use disclosed_gap. A supported comparison or an inference that distinguishes two explanations can be analysis even if a wider estimate is unavailable. Verify its actual evidence. Never change a verdict merely to pass validation.',
   'Unsubstantiated claims, wrong or empty citations, missing material comparisons already available in the evidence, omitted denominators and mixed periods must be corrected or blocked. Never leave them in notes alone.',
   'Use correct only with an edit on that same line in pass 1. Otherwise use block with a blocker. For correct or block use 0, 0 and an empty quote.',
 ].join(' ');
@@ -54,6 +54,11 @@ export function invalidSource(source: Chunk | undefined, finance: Finance) {
     return '空页、目录或无有效正文';
 }
 
+export function hasDisclosedGap(line: string) {
+  const prose = maskNonProse(line);
+  return missing.test(prose) && consequence.test(prose);
+}
+
 export function checkFinancialLine(
   line: string,
   check: Check,
@@ -63,10 +68,7 @@ export function checkFinancialLine(
   if (!check.basis.trim() || !check.reversal.trim())
     return 'Give a basis and a reversal condition.';
   const { sourceIndex, page, quote } = check;
-  if (
-    check.verdict === 'disclosed_gap' &&
-    (!missing.test(maskNonProse(line)) || !consequence.test(maskNonProse(line)))
-  )
+  if (check.verdict === 'disclosed_gap' && !hasDisclosedGap(line))
     return 'Disclose the missing evidence and its impact on this line.';
   if (check.verdict !== 'supported') {
     if (sourceIndex !== 0 || page !== 0 || quote !== '')

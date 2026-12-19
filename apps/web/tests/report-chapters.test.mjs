@@ -210,6 +210,7 @@ async function study({
   invalidDraft = false,
   financeOverride,
   onReview,
+  extraContext = '',
   draftState,
   interruptAt,
 } = {}) {
@@ -344,7 +345,7 @@ async function study({
           ],
         })),
       };
-      return onReview?.(request, decision) ?? decision;
+      return onReview?.(request, decision, messages) ?? decision;
     },
     async *streamText({ messages }) {
       const prompt = messages[0].content;
@@ -381,7 +382,7 @@ async function study({
         yield {
           contentChunk:
             '## 市场现状\n\n甲公司已中标[1]（PDF 第 2 页），尚未签约[1]（PDF 第 5 页）。中标公告只能划定入围结果，供货的数量、单价以及交货安排仍需合同确认。把未签约项目直接计入销售额会混淆预期和已经执行的交易。\n\n采购方也可能将标段拆分给多个供应商，或者在议价环节修改数量。如果拿不到最终合同和各批次交货说明，就很难区分延迟签约和真实需求减少。跟踪时应以同一项目为单位，把中标通知书与最终合同核对，再按实际验收进度判断规模。\n\n## 竞争判断\n\n' +
-            (invalidDraft ? '行业领先。' : gap),
+            (invalidDraft ? '行业领先。' : gap + extraContext),
         };
       } else {
         assert.match(prompt, /Earlier chapter arguments/);
@@ -1433,4 +1434,48 @@ test('an invalid row proposal can be corrected once against the unchanged manusc
       scenario === 'retry' ? revision.replace(row, fixed) : undefined,
     );
   }
+});
+
+test('the editorial retry identifies the eligible disclosure and retains the rejected line for comparison', async () => {
+  let attempts = 0;
+  const { stream } = await study({
+    extraContext: '\n\n未提供买方实际支付记录。',
+    onReview(request, decision, messages) {
+      attempts++;
+      const market = request.chapters[0];
+      assert.deepEqual(market.disclosedGapLines, []);
+      const chapter = request.chapters[1];
+      const [valid] = chapter.disclosedGapLines;
+      assert.equal(request.manuscript[valid - 1].text, gap);
+      const wrong = chapter.eligibleLines.find((n) => n !== valid);
+      assert.ok(wrong);
+      if (attempts === 1) {
+        decision.chapterChecks[1].line = wrong;
+        return decision;
+      }
+      assert.equal(messages.at(-2).role, 'assistant');
+      assert.equal(
+        JSON.parse(messages.at(-2).content).chapterChecks[1].line,
+        wrong,
+      );
+      assert.match(messages.at(-1).content, /cannot establish disclosed_gap/);
+      assert.ok(messages.at(-1).content.includes(gap));
+      decision.chapterChecks[1].interpretationLine = valid;
+      return decision;
+    },
+  });
+  const chunks = await Array.fromAsync(stream);
+  assert.equal(chunks.length, 1);
+  assert.equal(attempts, 2);
+});
+
+test('a repeated bad editorial selection cannot publish or report a planning failure to the reader', async () => {
+  const { searchError } = await import('../src/lib/agents/search/errors.ts');
+  const { stream } = await study({ invalidReview: true });
+  await assert.rejects(stream.next(), (e) => {
+    assert.equal(e.stage, 'report.editor');
+    assert.match(searchError(e), /全文审稿/);
+    assert.doesNotMatch(searchError(e), /调研计划/);
+    return true;
+  });
 });

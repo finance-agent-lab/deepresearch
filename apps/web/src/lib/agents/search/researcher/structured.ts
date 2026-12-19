@@ -13,19 +13,27 @@ export async function researchObject<T extends z.ZodType>(
   check: (value: z.output<T>) => string | undefined,
 ) {
   let feedback = '';
+  let rejected: Message[] = [];
   for (let attempt = 1; attempt <= 2; attempt++) {
     try {
       const value = schema.parse(
         await llm.generateObject<T>({
           schema,
           messages: feedback
-            ? [...messages, { role: 'user', content: feedback }]
+            ? [...messages, ...rejected, { role: 'user', content: feedback }]
             : messages,
         }),
       );
       const issue = check(value);
       if (!issue) return value;
       feedback = issue;
+      // A second editorial response must see which lines it selected and
+      // why they failed. Keep this within the same private validation turn.
+      if (stage === 'report.editor') {
+        rejected = [{ role: 'assistant', content: JSON.stringify(value) }];
+        feedback +=
+          '\nCorrect the invalid review entries against the original manuscript. Preserve other verified findings and every unresolved material blocker. Return the full corrected review.';
+      }
     } catch (error) {
       if (!(error instanceof z.ZodError || error instanceof SyntaxError))
         throw error;
@@ -33,5 +41,5 @@ export async function researchObject<T extends z.ZodType>(
     }
     traceEvent('research.invalid_output', { stage, attempt, feedback });
   }
-  throw new Error('Invalid research plan');
+  throw Object.assign(new Error('Invalid research plan'), { stage });
 }
