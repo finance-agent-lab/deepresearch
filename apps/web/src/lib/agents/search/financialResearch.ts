@@ -141,6 +141,17 @@ export function financeInstructions(finance?: Finance) {
 const frequency =
   /产量|销量|出货量|进出口|出口额|销售额|零售额|生产量|发电量|装机容量|吞吐量|\b(?:output|shipments|sales|exports|imports|production)\b/i;
 
+// A range starting in January already denotes year-to-date. Normalize the
+// entire expression before removing dates so no dangling “1—11月” survives.
+function cumulativeMonth(query: string) {
+  return query
+    .normalize('NFKC')
+    .replace(
+      /((?:19|20)\d{2})\s*年\s*0?1\s*月?\s*(?:[-—–~]|至|到)\s*0?([1-9]|1[0-2])\s*月份?/g,
+      '$1年$2月 累计 ',
+    );
+}
+
 // Transform only a pre-screened public query. Previous month is a search
 // target, never evidence that a release exists or is the latest available.
 export function currentSeries(finance: Finance | undefined, queries: string[]) {
@@ -154,14 +165,17 @@ export function currentSeries(finance: Finance | undefined, queries: string[]) {
   const [year, month] = finance.cutoff.split('-').map(Number);
   const y = month === 1 ? year - 1 : year;
   const m = month === 1 ? 12 : month - 1;
-  const topic = base
+  const topic = cumulativeMonth(base)
     .replace(
       /(?:19|20)\d{2}(?:年(?:\d{1,2}月份?)?|[-/]\d{1,2})?|年度|全年|累计|同比|最新|\b(?:annual|yearly)\b/gi,
       ' ',
     )
     .replace(/\s+/g, ' ')
     .trim();
-  if (!topic || /(?:第?[一二三四1-4]季度|[上下]半年|\bQ[1-4]\b)/i.test(topic))
+  if (
+    !topic ||
+    /(?:第?[一二三四1-4]季度|[上下]半年|\bQ[1-4]\b|\d{1,2}\s*月)/i.test(topic)
+  )
     return;
   return /\p{Script=Han}/u.test(topic)
     ? y + '年' + m + '月 ' + topic + ' 累计 同比'
@@ -177,11 +191,12 @@ export function additionalSeries(finance: Finance, queries: string[]) {
   const month = target.match(/^(\d{4}年\d{1,2}月|\d{4}-\d{2})\s/)?.[1];
   if (!month) return target;
   const key = (s: string) => {
-    const text = s.normalize('NFKC').toLowerCase();
+    const text = cumulativeMonth(s).toLowerCase();
     if (!text.includes(month)) return;
     const topic = text.replace(month, ' ').trim();
     return /\p{Script=Han}/u.test(topic)
-      ? topic.replace(/\s+/g, '')
+      ? topic.replace(/\s+/g, '').replace(/累计/g, '') +
+          (topic.includes('累计') ? '累计' : '')
       : topic.replace(/\s+/g, ' ');
   };
   const expected = key(target);

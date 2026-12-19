@@ -65,6 +65,19 @@ test('a planned monthly query takes one slot, without losing distinct series or 
   const original = '国家统计局 2026年11月 集成电路 产量 亿块 累计同比';
   assert.equal(additionalSeries(mandate, [original]), undefined);
   assert.equal(additionalSeries(mandate, [base, original]), undefined);
+  for (const range of ['1—11月', '1月到11月', '01 至 11 月', '1-11月份']) {
+    const planned = '国家统计局 2026年' + range + ' 集成电路 产量 亿块 同比';
+    assert.equal(currentSeries(mandate, [planned]), requested);
+    assert.equal(additionalSeries(mandate, [planned]), undefined);
+    assert.equal(
+      additionalSeries(mandate, [planned.replace('2026', '2025')]),
+      requested,
+    );
+  }
+  assert.equal(
+    currentSeries(mandate, ['2026年4—11月 集成电路产量']),
+    undefined,
+  );
   for (const other of [
     original.replace('2026', '2025'),
     original.replace('11月', '10月'),
