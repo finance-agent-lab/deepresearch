@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import {
   financialResearch,
   currentSeries,
+  additionalSeries,
   published,
   financeInstructions,
 } from '../src/lib/agents/search/financialResearch.ts';
@@ -57,6 +58,28 @@ test('the financial mandate separates sector, earnings, issuer, credit and valua
       today,
     ).kind,
     'sector',
+  );
+});
+test('a planned monthly query takes one slot, without losing distinct series or dates', () => {
+  const requested = '2026年11月 国家统计局 集成电路 产量 亿块 累计 同比';
+  const original = '国家统计局 2026年11月 集成电路 产量 亿块 累计同比';
+  assert.equal(additionalSeries(mandate, [original]), undefined);
+  assert.equal(additionalSeries(mandate, [base, original]), undefined);
+  for (const other of [
+    original.replace('2026', '2025'),
+    original.replace('11月', '10月'),
+    original.replace('亿块', '万块'),
+    original.replace('产量', '销量'),
+    original.replace('累计', ''),
+    original.replace('集成电路', '上海集成电路'),
+  ])
+    assert.equal(additionalSeries(mandate, [base, other]), requested);
+  assert.equal(
+    additionalSeries(mandate, [
+      'chip output 2026-11',
+      '2026-11 chip output year to date',
+    ]),
+    undefined,
   );
 });
 test('keep historical observations, publication cutoffs and month rollover distinct', () => {

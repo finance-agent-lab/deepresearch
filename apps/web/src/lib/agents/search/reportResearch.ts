@@ -1,6 +1,6 @@
 import {
   financialResearch,
-  currentSeries,
+  additionalSeries,
   financeInstructions,
   published,
 } from './financialResearch.ts';
@@ -604,7 +604,7 @@ export async function researchReport(
   };
   const planned = planQueries(plan);
   if (finance && primary === 'web_search') {
-    const current = currentSeries(
+    const current = additionalSeries(
       finance,
       cleanQueries([plan.industry, plan.market]),
     );

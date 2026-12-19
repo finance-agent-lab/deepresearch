@@ -168,6 +168,26 @@ export function currentSeries(finance: Finance | undefined, queries: string[]) {
     : y + '-' + String(m).padStart(2, '0') + ' ' + topic + ' year to date';
 }
 
+// The planner may already have placed the target month inside its query.
+// Compare only the automatic addition, keeping the public wording unchanged.
+// Other periods, geographical scopes, units and cumulative qualifiers matter.
+export function additionalSeries(finance: Finance, queries: string[]) {
+  const target = currentSeries(finance, queries);
+  if (!target) return;
+  const month = target.match(/^(\d{4}年\d{1,2}月|\d{4}-\d{2})\s/)?.[1];
+  if (!month) return target;
+  const key = (s: string) => {
+    const text = s.normalize('NFKC').toLowerCase();
+    if (!text.includes(month)) return;
+    const topic = text.replace(month, ' ').trim();
+    return /\p{Script=Han}/u.test(topic)
+      ? topic.replace(/\s+/g, '')
+      : topic.replace(/\s+/g, ' ');
+  };
+  const expected = key(target);
+  if (!queries.some((q) => key(q) === expected)) return target;
+}
+
 export function published(source: Chunk) {
   const m = source.metadata;
   if (m.fileId) return;
