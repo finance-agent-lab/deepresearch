@@ -357,7 +357,7 @@ function checkSeries(
 }
 
 // Interpret a numeric table cell with its column's unit, never its neighbor's.
-function* sentences(markdown: string) {
+function* sentences(markdown: string, unresolved?: (cell: string) => void) {
   let headers: string[] = [];
   let flows: string[] | undefined;
   let units: string[] = [];
@@ -477,7 +477,8 @@ function* sentences(markdown: string) {
           }
         }
         const table =
-          tradeTableRow(headers, bound) ?? volumeTableRows(headers, bound);
+          tradeTableRow(headers, bound, unresolved) ??
+          volumeTableRows(headers, bound);
         if (table) yield* table;
         else if (
           cells.length > 2 &&
@@ -991,7 +992,13 @@ export function createNumberAudit(
     const prose = checkCodes
       ? text.replace(/`([A-Z][A-Z0-9]{0,23}-\d{3,12})`/g, '$1')
       : text;
-    for (const sentence of sentences(prose)) {
+    const unresolved = (cell: string) => {
+      if (!strict) return;
+      const issue = '无法核验贸易表的数值与单位 ' + cell.slice(0, 120);
+      issues.add(issue);
+      if (diagnostics && diagnostics.length < 24) diagnostics.push(issue);
+    };
+    for (const sentence of sentences(prose, unresolved)) {
       const disclosed = unverified.test(sentence);
       for (const line of claims(sentence)) {
         if (strict) {

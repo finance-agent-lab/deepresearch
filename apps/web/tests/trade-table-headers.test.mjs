@@ -121,7 +121,23 @@ test('annual levels and changes printed in one trade cell keep its own year, met
     true,
   );
   assert.deepEqual(check(compare), []);
+  assert.deepEqual(check(compare.replace('集成电路', '中国集成电路')), []);
+  for (const name of ['集成电路制造设备', '集成电路零部件', '其他集成电路'])
+    assert.equal(check(compare.replace('集成电路', name)).length, 8);
+  for (const form of [
+    '**5492**（+14.6%）',
+    '5492（ 同比 +14.6% ）',
+    '5492（ +14.6%）',
+    '5492',
+  ]) {
+    const formatted = compare.replace('5492（+14.6%）', form);
+    assert.deepEqual(check(formatted), []);
+    assert.ok(check(formatted.replace('5492', '9999')).length, form);
+  }
   for (const [from, to] of [
+    ['亿个', '亿枚'],
+    ['5492', '9999万'],
+    ['5492', '9999，88'],
     ['2024年', '2025年'],
     ['进口', '出口'],
     ['数量', '金额'],

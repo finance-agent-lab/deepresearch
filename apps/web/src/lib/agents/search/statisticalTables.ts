@@ -72,7 +72,11 @@ export function pairedTradeHeaders(headers: string[]) {
 // A report may put the direction in the first cell and each growth rate
 // in a separate column. Bind only explicitly named measures. The header
 // can supply a year and product, never the row's citations or any values.
-export function tradeTableRow(headers: string[], cells: string[]) {
+export function tradeTableRow(
+  headers: string[],
+  cells: string[],
+  unresolved?: (cell: string) => void,
+) {
   const compact = (s: string) => s.replace(/[\s*]/g, '');
   const scope = compact(replaceCitations(headers[0], () => ''));
   if (!tradeHeading.test(scope + '|' + compact(cells[0]) + '|')) return;
@@ -82,15 +86,27 @@ export function tradeTableRow(headers: string[], cells: string[]) {
     return cells.slice(1).flatMap((cell, i) => {
       const [, year, measure, unit] = headers[i + 1].match(pairedTrade)!;
       const prefix = year + scope + ' | ' + cells[0] + ' | ' + measure;
-      const pair = cell.match(
-        /^([\d,.]+)\s*\(([+-]?\d+(?:\.\d+)?%)\)(\s*(?:\[\d+\]\s*)*)$/,
-      );
-      if (!pair || !decimal.test(pair[1])) return [prefix + cell];
+      const pair = cell
+        .replace(/\*\*/g, '')
+        .trim()
+        .match(
+          /^([+-]?[\d,.]+)\s*(?:\(\s*(?:同比\s*)?([+-]?\d+(?:\.\d+)?%)\s*\))?(\s*(?:\[\d+\]\s*)*)$/,
+        );
+      // Bare numbers are normally ignored in prose. Never let a malformed
+      // trade cell or an unknown denomination bypass the numeric check.
+      const supported =
+        measure === '金额'
+          ? /^(?:万亿|亿|百万|万|千)?元$/
+          : /^(?:(?:万亿|亿|百万|万|千)个|(?:万亿|亿|百万|万|千)?(?:块|台|吨|片|辆|件|套|颗|架))$/;
+      if (!pair || !decimal.test(pair[1]) || !supported.test(unit)) {
+        if (/\d/.test(replaceCitations(cell, () => '')))
+          unresolved?.(headers[i + 1] + ' | ' + cell);
+        return [prefix + cell];
+      }
       const [, value, change, source] = pair;
-      return [
-        prefix + value + unit + ' ' + source,
-        prefix + '同比' + change + ' ' + source,
-      ];
+      const rows = [prefix + value + unit + ' ' + source];
+      if (change) rows.push(prefix + '同比' + change + ' ' + source);
+      return rows;
     });
   }
   const bound = cells.map((cell, i) => {
@@ -129,7 +145,14 @@ export function matchesTradeTable(
   if (row[2] && row[2] !== table) return false;
   const generic =
     /^(?:(?:19|20)\d{2}年|年度|全年|1月?[-—–至~]12月|我国|中国|全国|海关|主要商品)*$/;
-  return generic.test(row[1]) || (!!segment && row[1].includes(segment));
+  // A commodity name may itself prefix another product (e.g. integrated
+  // circuits and the machinery used to manufacture them).
+  return (
+    generic.test(row[1]) ||
+    (!!segment &&
+      row[1].endsWith(segment) &&
+      generic.test(row[1].slice(0, -segment.length)))
+  );
 }
 
 // The annual bulletin prints the year and trade direction in the table
