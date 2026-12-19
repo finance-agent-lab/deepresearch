@@ -1,0 +1,160 @@
+import type { Chunk } from '../../types';
+import type { ResearchDesign } from './reportDesign';
+
+const mandates = {
+  sector:
+    'Separate domestic output, addressable demand, imports/exports and sales by domicile. Give the original annual denominator and the latest available interim comparison. Test mix, inventory and export explanations. Never sum overlapping supply-chain revenues or extrapolate an issuer to a sector.',
+  issuer:
+    'Reconcile segment and consolidated results, volume, price and mix, margin, working capital, operating cash and capex. Test against comparable peers. Identify restatements and changes to consolidation before comparing.',
+  earnings:
+    'Separate quarter and YTD, reported and adjusted results, guidance and analyst estimates. Only claim a beat or miss with same-basis dated pre-release consensus. Test profits against cash conversion and one-offs.',
+  valuation:
+    'Separate reported actuals, issuer guidance, dated consensus and assumptions. Reconcile equity vs enterprise value, net debt, diluted shares, currency, reference date, peer basis, sensitivities and downside. Withhold targets when inputs or verified calculations are missing.',
+  credit:
+    'Evaluate cash available for debt service, restricted cash, maturity schedule, interest coverage, covenants and refinancing under stress. Do not infer solvency from earnings or a credit rating alone.',
+};
+
+export type Finance = {
+  kind: keyof typeof mandates;
+  cutoff: string;
+  current: boolean;
+};
+
+function day(value: string) {
+  const time = Date.parse(value);
+  return Number.isFinite(time) &&
+    new Date(time).toISOString().slice(0, 10) === value
+    ? value
+    : undefined;
+}
+
+// Only explicit information cutoffs restrict a historical study. Fiscal
+// 2024 accounts may legitimately be published in 2025.
+export function financialResearch(
+  request: string,
+  design?: Pick<ResearchDesign, 'method'>,
+  today = new Date().toISOString().slice(0, 10),
+): Finance | undefined {
+  if (!design) return;
+  const text = request.normalize('NFKC');
+  const intent = text
+    .replace(
+      /(?:无须|不做|无需|不要|不需要|禁止|不涉及|不提供)(?:给出|进行|做)?\s*(?:DCF\s*)?(?:估值|目标价|市盈率|信用分析|债券研究|业绩点评)(?:[、或和与 ]*(?:DCF\s*)?(?:估值|目标价|市盈率))*/gi,
+      '',
+    )
+    .replace(
+      /\b(?:no|without|exclude|avoid)\s+(?:a\s+)?(?:valuation|dcf|price target|credit research)\b/gi,
+      '',
+    );
+  const sector =
+    /行业研报|行业研究|产业研究|行业趋势|sector research|industry analysis/i.test(
+      intent,
+    );
+  const kind =
+    /偿债|债券|信用分析|债务风险|credit research|debt service|bond analysis/i.test(
+      intent,
+    )
+      ? 'credit'
+      : /估值|目标价|市盈率|\b(?:valuation|price target|dcf)\b/i.test(intent)
+        ? 'valuation'
+        : sector
+          ? 'sector'
+          : /季报|业绩快报|业绩点评|业绩预告|财报点评|业绩复盘|\bearnings\b/i.test(
+                intent,
+              )
+            ? 'earnings'
+            : /基本面|个股|公司研究|首次覆盖|财报|年报|营业收入|经营现金流|equity research|fundamental analysis|initiating coverage/i.test(
+                  intent,
+                )
+              ? 'issuer'
+              : design.method === 'industry'
+                ? 'sector'
+                : undefined;
+  if (!kind) return;
+  const asOf = text.match(
+    /(?:截至|截止(?:到|至)?|as of|information through|cutoff)\s*[:为]?\s*((?:19|20)\d{2})[年./-](\d{1,2})(?:[月./-](\d{1,2}))?(?!\d)/i,
+  );
+  const date =
+    asOf &&
+    day(
+      [
+        asOf[1],
+        asOf[2].padStart(2, '0'),
+        (
+          asOf[3] ??
+          String(
+            new Date(
+              Date.UTC(Number(asOf[1]), Number(asOf[2]), 0),
+            ).getUTCDate(),
+          )
+        ).padStart(2, '0'),
+      ].join('-'),
+    );
+  const current =
+    !!date ||
+    !/(?:19|20)\d{2}|历史回顾|历史研究|historical/i.test(text) ||
+    /目前|最新|当前|至今|现状|latest|current/i.test(text);
+  return { kind, cutoff: date && date < today ? date : today, current };
+}
+
+export function financeInstructions(finance?: Finance) {
+  if (!finance) return '';
+  return (
+    '\nFinancial research. Information cutoff ' +
+    finance.cutoff +
+    '. Follow explicit exclusions, constraints and the requested language. Undated sources cannot prove timeliness. ' +
+    mandates[finance.kind] +
+    (finance.current
+      ? ' Check for more recent primary publications through the cutoff. Distinguish unavailable in this corpus from not published.'
+      : ' Stay within requested observation periods.') +
+    ' Present an explicit thesis, the best disconfirming observation, and a measurable reversal condition. Distinguish observed facts, interpretation and assumptions. Prefer original tables and revised comparatives. State what cannot be inferred from any material gap. Do not invent financial advice, numbers, prices or estimates.\n'
+  );
+}
+
+const frequency =
+  /产量|销量|出货量|进出口|出口额|销售额|零售额|生产量|发电量|装机容量|吞吐量|\b(?:output|shipments|sales|exports|imports|production)\b/i;
+
+// Transform only a pre-screened public query. Previous month is a search
+// target, never evidence that a release exists or is the latest available.
+export function currentSeries(finance: Finance | undefined, queries: string[]) {
+  if (!finance?.current || finance.kind !== 'sector') return;
+  const base = queries.find(
+    (q) =>
+      frequency.test(q) &&
+      !/公司|年报|财报|股份|annual report|\b(?:inc|corp|ltd)\b/i.test(q),
+  );
+  if (!base) return;
+  const [year, month] = finance.cutoff.split('-').map(Number);
+  const y = month === 1 ? year - 1 : year;
+  const m = month === 1 ? 12 : month - 1;
+  const topic = base
+    .replace(
+      /(?:19|20)\d{2}(?:年(?:\d{1,2}月份?)?|[-/]\d{1,2})?|年度|全年|累计|同比|最新|\b(?:annual|yearly)\b/gi,
+      ' ',
+    )
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!topic || /(?:第?[一二三四1-4]季度|[上下]半年|\bQ[1-4]\b)/i.test(topic))
+    return;
+  return /\p{Script=Han}/u.test(topic)
+    ? y + '年' + m + '月 ' + topic + ' 累计 同比'
+    : y + '-' + String(m).padStart(2, '0') + ' ' + topic + ' year to date';
+}
+
+export function published(source: Chunk) {
+  const m = source.metadata;
+  if (m.fileId) return;
+  const date = day(String(m.publishedDate ?? '').slice(0, 10));
+  if (!URL.canParse(m.url)) return date;
+  const { hostname, pathname } = new URL(m.url);
+  const stamp =
+    hostname === 'static.cninfo.com.cn'
+      ? pathname.match(/^\/finalpage\/(\d{4}-\d\d-\d\d)\//)?.[1]
+      : /(?:^|\.)stats\.gov\.cn$/.test(hostname)
+        ? pathname
+            .match(/\/t(\d{8})_\d+\.html$/)?.[1]
+            ?.replace(/^(\d{4})(\d\d)(\d\d)$/, '$1-$2-$3')
+        : undefined;
+  const dated = stamp && day(stamp);
+  return dated && (!date || dated > date) ? dated : date;
+}

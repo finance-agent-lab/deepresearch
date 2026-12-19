@@ -10,6 +10,9 @@ import { reportMarkdown } from '../src/lib/utils/reportMarkdown.ts';
 const script = fileURLToPath(
   new URL('../../../scripts/inspect-report.mjs', import.meta.url),
 );
+const monitor = fileURLToPath(
+  new URL('../../../scripts/monitor-prose.mjs', import.meta.url),
+);
 const source = {
   content: '[PDF 第 7 页]\n同期空白样本也发生变化。',
   metadata: {
@@ -31,7 +34,10 @@ async function inspect(
     text = answer,
     treatment = 'analysis',
     interpretationLine = 3,
+    argument,
+    integration,
     old = false,
+    finance,
     final = true,
     flags = [],
   } = {},
@@ -97,9 +103,12 @@ async function inspect(
             'editor',
             {
               pass: 1,
+              integration,
               chapterChecks: [
                 {
                   line: 2,
+                  argument,
+                  finance,
                   finding: '存在共同变化',
                   limitation: '因果未明',
                   treatment,
@@ -143,7 +152,7 @@ async function inspect(
   assert.ok(status === 0 || status === 1, stderr);
   const review = JSON.parse(await readFile(join(dir, 'review.json'), 'utf8'));
   const md = await readFile(join(dir, 'review.md'), 'utf8');
-  return { status, review, md };
+  return { status, review, md, dir };
 }
 
 test('a short topic is checked against its own plan, source pages and final editor lines', async (t) => {
@@ -173,6 +182,66 @@ test('misplaced evidence, a missing chapter, descriptive prose or missing review
   }
 });
 
+const analysis = {
+  prompt: '根据对照实验判断变化能否归因于干预，并讨论可替代的解释。',
+  text: [
+    '## ' + section,
+    '同期空白样本也发生变化[1]（PDF 第 7 页）。',
+    '无法把全部变化归因于干预。即使不施加干预，环境波动也能改变测量结果。',
+    '若控制环境后两组仍有稳定差异，才有理由重新评估干预的独立作用。',
+  ].join('\n'),
+  argument: {
+    judgment: '无法把全部变化归因于干预',
+    reason: '即使不施加干预，环境波动也能改变测量结果',
+    challenge: '若控制环境后两组仍有稳定差异',
+  },
+  integration: null,
+};
+
+test('review and monitor verify excerpts in the published prose and detect a changed manuscript', async (t) => {
+  const { status, review, md, dir } = await inspect(t, analysis);
+  assert.equal(status, 0, review.issues.join(' '));
+  assert.equal(review.trace.prose.status, 'verified');
+  assert.match(md, /判断第 3 行，理由第 3 行，边界第 4 行/);
+  function run(expected) {
+    const out = spawnSync(process.execPath, [monitor, '--json', dir], {
+      encoding: 'utf8',
+    });
+    assert.equal(out.status, expected, out.stderr);
+    return JSON.parse(out.stdout);
+  }
+  const before = run(0);
+  assert.equal(before.ok, true);
+  assert.equal(before.totals.verified, 1);
+  assert.equal(before.totals.analyzed, 1);
+
+  // Keep length, citations and export consistent. Leave the cached pass stale.
+  const changed = analysis.text.replace('环境波动', '仪器偏差');
+  assert.equal(changed.length, analysis.text.length);
+  await writeFile(join(dir, 'answer.md'), changed);
+  await writeFile(join(dir, 'report.md'), reportMarkdown(changed, [source]));
+  const after = run(1);
+  assert.equal(after.ok, false);
+  assert.equal(after.totals.failed, 1);
+  assert.ok(after.totals.proseIssues > 0);
+});
+
+test('an editor note or a fabricated counterexample cannot replace an excerpt from the manuscript', async (t) => {
+  for (const change of [
+    { reason: '需要排除环境影响' },
+    { challenge: '若独立复现实验得到相反结果' },
+  ]) {
+    const { status, review } = await inspect(t, {
+      ...analysis,
+      argument: { ...analysis.argument, ...change },
+    });
+    assert.equal(status, 1);
+    assert.equal(review.trace.prose.status, 'failed');
+    assert.equal(review.trace.prose.analyzed, 0);
+    assert.ok(review.trace.prose.issues.length);
+  }
+});
+
 test('the exact power outline or explicit profile retains the specialist checks', async (t) => {
   const original =
     '双向赋能：人工智能与中国电力市场深度研究报告\n# 强制完整目录\n## 执行摘要\n1.3 三情景预测\n# 写作强制规则';
@@ -190,4 +259,29 @@ test('the exact power outline or explicit profile retains the specialist checks'
     (await inspect(t, { prompt: 'AI 与电力' })).review.profile,
     'general',
   );
+});
+
+test('financial replay checks the final line against its native evidence even after a clean editor decision', async (t) => {
+  const prompt = '行业研究，检查同期变化';
+  const finance = {
+    verdict: 'supported',
+    quote: '同期空白样本也发生变化。',
+    sourceIndex: 1,
+    page: 7,
+    basis: '同一批样本',
+    reversal: '改用独立对照组',
+  };
+  const ok = await inspect(t, { prompt, finance });
+  assert.equal(ok.status, 0);
+  assert.match(ok.md, /金融研究复核/);
+  for (const invalid of [
+    undefined,
+    { ...finance, quote: '另一个原始试验中的数据。' },
+    { ...finance, page: 4 },
+    { ...finance, verdict: 'correct' },
+  ]) {
+    const bad = await inspect(t, { prompt, finance: invalid });
+    assert.equal(bad.status, 1);
+    assert.match(bad.review.issues.join(' '), /金融/);
+  }
 });

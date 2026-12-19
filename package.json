@@ -15,6 +15,7 @@
     "typecheck": "pnpm -r run typecheck",
     "test:offline": "pnpm -r run test:offline",
     "trace:report": "node scripts/run-report.mjs",
+    "monitor:prose": "node scripts/monitor-prose.mjs",
     "trace:review": "node scripts/inspect-report.mjs",
     "test:report": "pnpm --filter @vane/web test:report",
     "test:vision": "pnpm --filter @vane/web test:vision",

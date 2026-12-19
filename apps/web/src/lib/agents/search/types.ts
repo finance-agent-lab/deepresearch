@@ -1,3 +1,4 @@
+import type { Finance } from './financialResearch';
 import type { ResearchDesign } from './reportDesign';
 import type z from 'zod';
 import type BaseLLM from '../../models/base/llm';
@@ -107,6 +108,7 @@ export type ResearcherOutput = {
     limitations: string[];
     sectionEvidence?: SectionEvidence[];
     design?: ResearchDesign;
+    finance?: Finance;
   };
 };
 

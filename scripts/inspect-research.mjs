@@ -1,3 +1,18 @@
+import { auditProse } from '../apps/web/src/lib/agents/search/reportProse.ts';
+import {
+  financialResearch,
+  currentSeries,
+} from '../apps/web/src/lib/agents/search/financialResearch.ts';
+import {
+  cashComparisons,
+  cashReversals,
+  missingComparison,
+  sectorBases,
+  baselineIssues,
+  checkFinancialLine,
+  financialCheck,
+  invalidSource,
+} from '../apps/web/src/lib/agents/search/financialReview.ts';
 // Offline trace checks. Inspect published text, never substitute drafts or
 // an editor's proposed interpretation for the author's actual paragraphs.
 import { createReadStream } from 'node:fs';
@@ -40,6 +55,7 @@ async function decisions(dir, issues) {
   const last = new Map();
   const completed = [];
   const searches = [];
+  const webQueries = [];
   try {
     const file = createReadStream(join(dir, 'events.jsonl'));
     const lines = createInterface({ input: file, crlfDelay: Infinity });
@@ -58,6 +74,8 @@ async function decisions(dir, issues) {
       if (name === 'report.group.end') {
         completed.push(data.group);
         if (data.unresolved?.length) issues.push('分组仍有未解决项');
+      } else if (name === 'report.search.start' && data.name === 'web_search') {
+        webQueries.push(...(data.args?.queries ?? []));
       } else if (name === 'report.search.end') {
         searches.push({
           round: data.round,
@@ -86,13 +104,21 @@ async function decisions(dir, issues) {
     if (error.code !== 'ENOENT') throw error;
     issues.push('缺少 events.jsonl');
   }
-  return { last: (key) => last.get('report.' + key), completed, searches };
+  return {
+    last: (key) => last.get('report.' + key),
+    completed,
+    searches,
+    webQueries,
+  };
 }
 
 export async function inspectResearch(dir, prompt, answer, sources) {
   const issues = [];
   const run = JSON.parse((await readOptional(dir, 'run.json')) ?? '{}');
-  const { last, completed, searches } = await decisions(dir, issues);
+  const { last, completed, searches, webQueries } = await decisions(
+    dir,
+    issues,
+  );
   const plan = last('plan')?.plan;
   const research = last('research.end');
   const brief = research?.report ?? last('writer.start')?.brief ?? plan;
@@ -144,6 +170,50 @@ export async function inspectResearch(dir, prompt, answer, sources) {
   );
   const checks = editor?.chapterChecks;
   const facts = review?.facts ?? [];
+  // Preserve the original run's as-of date on replay, including legacy traces.
+  const mandate =
+    brief?.finance ??
+    financialResearch(prompt, design, run.startedAt?.slice(0, 10));
+  let financial;
+  if (mandate) {
+    const bases = sectorBases(sources, facts, mandate);
+    const comparisons = cashComparisons(sources, mandate);
+    const target =
+      webQueries.length &&
+      plan &&
+      currentSeries(mandate, [plan.industry, plan.market].filter(nonempty));
+    const checked = (checks ?? []).filter((c) => c.finance).length;
+    const missingReversals = cashReversals(comparisons, facts).filter(
+      (s) => missingComparison(answer, s, sections) !== undefined,
+    );
+    financial = { mandate, bases, comparisons, checked, missingReversals };
+    if (checked !== substantive.length) issues.push('缺少逐章金融原文核对记录');
+    for (const issue of baselineIssues(answer, bases))
+      issues.push(
+        issue.replace(
+          'Restore the verified benchmark on one cited line: ',
+          '正文缺少已选定的同口径基准及引文 · ',
+        ),
+      );
+    if (
+      target &&
+      bases.some(
+        (b) =>
+          !webQueries.some(
+            (q) =>
+              q.includes(target.slice(0, 4)) &&
+              q.includes(b.segment) &&
+              /产量|销量|数量|累计|同比|工业生产/.test(q),
+          ) &&
+          !bases.some(
+            (a) => a.segment === b.segment && a.year === target.slice(0, 4),
+          ),
+      )
+    )
+      issues.push(
+        '未发现面向近期统计序列的检索或对应原表 · ' + target.slice(0, 4) + '年',
+      );
+  }
   const normalize = (s) => s.normalize('NFKC').replace(/\s+/g, ' ').trim();
   for (const fact of facts) {
     const source = sources[fact.sourceIndex - 1];
@@ -228,6 +298,21 @@ export async function inspectResearch(dir, prompt, answer, sources) {
       /\p{L}/u.test(replaceCitations(lines[n - 1], () => ''));
     const gapOnly = check?.treatment === 'evidence_gap';
     if (line && substantive.includes(id)) {
+      if (mandate && check?.finance) {
+        const parsed = financialCheck.safeParse(check.finance);
+        if (
+          !parsed.success ||
+          !['supported', 'disclosed_gap'].includes(check.finance.verdict) ||
+          (check.finance.verdict === 'disclosed_gap' && !gapOnly) ||
+          checkFinancialLine(
+            lines[check.line - 1] ?? '',
+            check.finance,
+            sources,
+            mandate,
+          )
+        )
+          issues.push('逐章金融复核与定稿引文或原文不符 · ' + section);
+      }
       if (!cited.length && !gapOnly && !(gap && !design && prose(check?.line)))
         issues.push('章节缺少引文或可定位的证据缺口说明 · ' + section);
       if (
@@ -272,13 +357,34 @@ export async function inspectResearch(dir, prompt, answer, sources) {
         : undefined,
     };
   });
+  const prose = design
+    ? auditProse(
+        answer,
+        sections.map((section, i) => ({
+          section,
+          gap: brief.sectionEvidence?.[i]?.gap ?? '',
+          supporting: [],
+          counter: facts.filter(
+            (f) => f.sectionIndex === i + 1 && f.role === 'counter',
+          ),
+        })),
+        prompt,
+        checks,
+        editor?.integration,
+        (editor?.protectedLines ?? [])
+          .filter((n) => Number.isSafeInteger(n) && n > 0 && n <= raw.length)
+          .map((n) => raw[n - 1]),
+      )
+    : undefined;
+  if (prose) issues.push(...prose.issues);
   const locatorIssues = [];
   for (const { index, ids, pages } of scanCitations(answer)) {
     for (const id of ids) {
       const source = sources[id - 1];
       if (!source) continue; // Shown in the common out-of-range diagnostics.
       const problem =
-        !source.content?.trim() ||
+        (mandate && invalidSource(source, mandate)) ||
+        (!source.content?.trim() ||
         source.metadata?.evidenceType === 'snippet' ||
         !sourceReference(source)
           ? '缺原文或来源位置'
@@ -288,7 +394,7 @@ export async function inspectResearch(dir, prompt, answer, sources) {
                 (source.metadata.page ||
                   /\[PDF 第 \d+ 页\]/.test(source.content))
               ? '缺少 PDF 页码'
-              : '';
+              : '');
       if (problem)
         locatorIssues.push({
           id,
@@ -300,6 +406,8 @@ export async function inspectResearch(dir, prompt, answer, sources) {
   if (locatorIssues.length) issues.push('引文原文或页码无法核实');
   return {
     status: run.status,
+    prose,
+    financial,
     method: design?.method,
     question: design?.question,
     scope: design?.scope,

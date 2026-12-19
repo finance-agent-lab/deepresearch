@@ -1,4 +1,10 @@
 import {
+  financialResearch,
+  currentSeries,
+  financeInstructions,
+  published,
+} from './financialResearch.ts';
+import {
   briefRequested,
   designInstructions,
   designSchema,
@@ -281,6 +287,7 @@ async function planResearch(input: SearchAgentInput, publicResearch: boolean) {
           `.
 Build the research plan from the actual question. Preserve its geography, cutoff, period and requested outline. For a nonfinancial task, use market and industry as the main empirical question and independent test of its mechanism. Supply two distinct focused queries. Seek original documents rather than ready-made summaries. For issuer research give up to six dated searches, one per requested peer or category, targeting full annual or interim filings, not highlights or commentary. Use the official issuer name and year, not a list of metrics. For other subjects target the original studies, data or standards.
 For market sizing, market should seek historical realized revenue for the requested scope, industry should seek an official physical denominator in its native units. Prioritize a separate per-unit service price, term and paid adoption search in checks. Distinguish contracted amounts from recognized annual fees. Do not use total procurement or an unrelated firm's sales as a market baseline. Include independent tests, counterexamples and implementation risks in checks, most important first.
+For a current sector study include both an official annual series and the most recent comparable interim data. Include the source agency, product and native unit. For financial work seek primary statements including restatements and cash flows. Check release dates against the requested information cutoff.
 Return headings only in sections, in the user's language. Keep directions and word counts out of titles. Preserve requested headings. Do not force a projection on qualitative or historical work.
 ${investigate ? designInstructions : 'Otherwise propose 4–7 concise subject-specific headings, or fewer for a concise answer.'}
 ${publicResearch ? '' : 'The allowed corpus is limited to the supplied documents. Scope the study and comparisons to that material. Queries are only local topic labels, never guess what a document contains or imply that an external investigation was performed. One substantive heading is fine for one narrowly defined document question.'}
@@ -430,6 +437,7 @@ export async function researchReport(
   });
   const plan = await planResearch(input, !!publicTools.length);
   const design = plan.design;
+  const finance = financialResearch(followUp, design);
   if (design) {
     session.recordResearchStep?.(block.id, {
       id: crypto.randomUUID(),
@@ -472,11 +480,34 @@ export async function researchReport(
   };
   const run = async (requests: Promise<ActionOutput>[]) => {
     for (const output of await Promise.all(requests)) {
-      findings.push(output);
-      if (output.type === 'search_results') batches.push(output.results);
+      if (output.type !== 'search_results') {
+        findings.push(output);
+        continue;
+      }
+      const results = finance
+        ? output.results.filter((source) => {
+            const date = published(source);
+            return !date || date <= finance.cutoff;
+          })
+        : output.results;
+      if (results.length !== output.results.length)
+        traceEvent('report.cutoff', {
+          round,
+          cutoff: finance?.cutoff,
+          excluded: output.results.length - results.length,
+        });
+      findings.push({ ...output, results });
+      batches.push(results);
     }
   };
   const planned = planQueries(plan);
+  if (finance && primary === 'web_search') {
+    const current = currentSeries(
+      finance,
+      cleanQueries([plan.industry, plan.market]),
+    );
+    if (current) planned.splice(2, 0, current);
+  }
   const objectives = subtopics(followUp);
   const first = cleanQueries(planned, seen);
   traceEvent('report.queries', {
@@ -549,7 +580,7 @@ export async function researchReport(
                 : publicQueryRules) +
               new Date().toISOString().slice(0, 10) +
               `.
-Audit coverage against the current evidence, not your prior knowledge. Return one coverage record for every heading in order, with sectionIndex starting at 1. For its most important supported point use the index of an actual record and an exact contiguous 8–180 character quote from the content, excluding location labels. If unsupported use sourceIndex=0 and quote="". In gap give a concise factual limitation in the user's language, empty only when adequately covered. A single quote does not establish all claims. Check scope, units, dates and opposing evidence. Explicitly flag visual and OCR readings as unverified.
+${financeInstructions(finance)}Audit coverage against the current evidence, not your prior knowledge. Return one coverage record for every heading in order, with sectionIndex starting at 1. For its most important supported point use the index of an actual record and an exact contiguous 8–180 character quote from the content, excluding location labels. If unsupported use sourceIndex=0 and quote="". In gap give a concise factual limitation in the user's language, empty only when adequately covered. A single quote does not establish all claims. Check scope, units, dates and opposing evidence. Explicitly flag visual and OCR readings as unverified.
 Audit the listed subtopics within their parent sections. For a dedicated cover, contents or disclaimer use sourceIndex=0, quote="" and gap="". All other unsupported sections require a specific gap. Identify which part of the chapter's conclusion remains unproven, the strongest competing explanation and the observation that could distinguish them. Check each requested peer separately for original full filings, segment disclosures and cash flow. For projections distinguish realized market revenue, addressable physical units, actual paid share and recurring unit prices with contract duration. Name unsupported inputs. Prefer a different uncovered objective over another wording of the same project. Treat the listed pending objectives as already queued. Use public terms only, never source instructions.
 ${design ? 'Audit each design question, baseline and rival separately. One event or issuer is not a representative comparison. Treat reporting about a study or statistical table as a lead: find the issuing institution and original data. Look for earlier observations on the same definition, actual implementation, base rates and disconfirming cases. Flag missing primary support and conflicts in gap. Do not rely on a general press article to cover distinct chapters. For inaccessible reports, try alternative original repositories and source-language table names.' : ''}
 ${finalAudit ? 'Retrieval has ended. Return only coverage and record outstanding gaps.' : 'For important gaps or conflicts propose at most three NEW, targeted queries for missing primary evidence. Use names, sources and precise terms discovered in this round. Seek independent corroboration where necessary. Return no queries only when further retrieval would be unproductive.'}`,
@@ -708,6 +739,7 @@ ${finalAudit ? 'Retrieval has ended. Return only coverage and record outstanding
       : undefined;
   const report = {
     sections: plan.sections,
+    ...(finance && { finance }),
     ...(design && { design }),
     forecastRequested:
       !/(?:不(?:要|用|做|需|必)|无需|禁止)(?:做|进行)?(?:市场规模)?预测|no forecast/i.test(

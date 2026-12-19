@@ -205,7 +205,11 @@ test('section checks exclude headings and code, allow explicit gaps and distingu
   );
 });
 
-async function study({ invalidReview = false, invalidDraft = false } = {}) {
+async function study({
+  invalidReview = false,
+  invalidDraft = false,
+  financeOverride,
+} = {}) {
   const calls = [];
   const llm = {
     async generateObject({ schema, messages }) {
@@ -277,10 +281,50 @@ async function study({ invalidReview = false, invalidDraft = false } = {}) {
         edits: [],
         blockers: [],
         notes: ['已区分中标与签约。'],
+        integration: {
+          opening: '中标公告只能划定入围结果',
+          conclusion: '不能直接按项目延误的时长推算现金缺口',
+          connections: [
+            {
+              fromLine: chapters[0].eligibleLines[0],
+              phrase: '不能由中标日期推算',
+            },
+            {
+              fromLine: chapters[2].eligibleLines[0],
+              phrase: '若客户采用预付款',
+            },
+          ],
+        },
         chapterChecks: chapters.map((c, i) => ({
+          argument: [
+            {
+              judgment: '中标公告只能划定入围结果',
+              reason: '采购方也可能将标段拆分给多个供应商',
+              challenge: '就很难区分延迟签约和真实需求减少',
+            },
+            {
+              judgment: '无法判断谁拥有议价权',
+              reason: '未披露同类项目实付价格',
+              challenge: '',
+            },
+            {
+              judgment: '不能直接按项目延误的时长推算现金缺口',
+              reason: '验收和付款之间也可能存在明显时间差',
+              challenge: '若客户采用预付款',
+            },
+          ][i],
           treatment: i === 1 ? 'evidence_gap' : 'analysis',
           interpretationLine: c.proseLines.at(-1),
           interpretation: '签约前，不能确定现金流。',
+          finance: {
+            verdict: i === 1 ? 'disclosed_gap' : 'supported',
+            sourceIndex: i === 1 ? 0 : 1,
+            page: [2, 0, 5][i],
+            quote: [primary, '', counter][i],
+            basis: '项目公告只说明中标，缺签约记录',
+            reversal: '取得合同和客户验收记录后重新判断',
+            ...(i === 0 && financeOverride),
+          },
           line: invalidReview
             ? chapters[0].eligibleLines[0]
             : c.eligibleLines[0],
@@ -325,6 +369,8 @@ async function study({ invalidReview = false, invalidDraft = false } = {}) {
             (invalidDraft ? '行业领先。' : gap),
         };
       } else {
+        assert.match(prompt, /Earlier chapter arguments/);
+        assert.match(prompt, /拿不到最终合同/);
         yield {
           contentChunk:
             '## 风险\n\n尚未安排验收[1]（PDF 第 5 页）。尚无验收时间表时，收入确认与回款的时点都不能由中标日期推算。应进一步核对客户的交货安排及其与合同付款义务之间的联系。\n\n即使客户按时签约，生产准备、发货、验收和付款之间也可能存在明显时间差。若后续取得客户签收记录却始终缺少验收单，应检查合同中付款是否以验收为前提。若客户采用预付款，则应重新评估回款风险，不能直接按项目延误的时长推算现金缺口。\n\n## 免责声明\n\n仅供研究。',
@@ -678,7 +724,12 @@ test('deep writing rewrites a news digest and requires the editor to locate anal
     '测量对象是地表温度。记录将同一时段有树荫与没有树荫的区域配对，但没有提供行人的热暴露读数[1]。比较时间一致可以减少日照随时段变化带来的干扰，不能排除测点材质或通风条件的差异。',
     '即使两处路面受热程度不同，也不能把它直接解释为行人体感改善。树冠会改变入射辐射，行人实际承受的热量还取决于周围气流和湿度。若要区分这些解释，应同步测量同高度的辐射与风速，比较植树前后相似街段的变动。',
   ].join('\n\n');
-  for (const outcome of ['analysis', 'descriptive_only', 'wrongLine']) {
+  for (const outcome of [
+    'analysis',
+    'descriptive_only',
+    'wrongLine',
+    'inventedReason',
+  ]) {
     let drafts = 0,
       editorCalls = 0;
     const llm = {
@@ -716,8 +767,17 @@ test('deep writing rewrites a news digest and requires the editor to locate anal
         const { chapters } = JSON.parse(messages[1].content);
         assert.deepEqual(chapters[0].proseLines, [3, 5]);
         return {
+          integration: null,
           chapterChecks: [
             {
+              argument: {
+                judgment: '不能把它直接解释为行人体感改善',
+                reason:
+                  outcome === 'inventedReason'
+                    ? '建筑朝向同时改变了入射角和风向'
+                    : '行人实际承受的热量还取决于周围气流和湿度',
+                challenge: '不能排除测点材质或通风条件的差异',
+              },
               line: 3,
               finding: '配对',
               limitation: '样本',
@@ -814,4 +874,238 @@ test('bounded repair preserves table identity, supported columns, citations and 
   ])
     assert.equal(await run(wrong), undefined, wrong);
   assert.equal(await run(fixed, () => ['未达到章节要求']), undefined);
+});
+
+test('a fabricated financial passage, substituted page or unresolved correction cannot reach the stream', async () => {
+  for (const financeOverride of [
+    { page: 5 },
+    { quote: counter },
+    { verdict: 'correct', sourceIndex: 0, page: 0, quote: '' },
+    { verdict: 'block', sourceIndex: 0, page: 0, quote: '' },
+    { verdict: 'disclosed_gap', sourceIndex: 0, page: 0, quote: '' },
+  ]) {
+    const { stream, calls } = await study({ financeOverride });
+    await assert.rejects(stream.next(), /Invalid research plan/);
+    assert.equal(calls.filter((x) => x === 'editor').length, 2);
+  }
+});
+
+test('an open sector study reserves a recent official query and excludes future releases before coverage and writing', async () => {
+  const calls = [];
+  const content = '电池累计产量同比增长，统计范围为规模以上生产企业。';
+  const input = {
+    followUp: '截至2025年4月16日，简要研究电池产业',
+    chatHistory: [],
+    config: {
+      mode: 'quality',
+      fileIds: [],
+      sources: ['web'],
+      deepResearch: true,
+      llm: {
+        async generateObject({ schema, messages }) {
+          if (schema.shape.design)
+            return {
+              ...plan,
+              market: '电池行业销售收入 2024',
+              industry: '国家统计局 2024 电池 产量',
+              sections: ['供应量'],
+              design: {
+                question: '电池供应量是否增长？',
+                scope: '截至四月中旬',
+                method: 'industry',
+                chapters: [
+                  {
+                    question: '变化属于销量还是产量？',
+                    comparison: '去年同期',
+                    alternative: '库存变动',
+                    evidence: '全国原始统计',
+                    query: '电池 产量 最新',
+                  },
+                ],
+              },
+            };
+          assert.doesNotMatch(JSON.stringify(messages), /截止日后发布的资料/);
+          return {
+            coverage: [
+              { sectionIndex: 1, sourceIndex: 1, quote: content, gap: '' },
+            ],
+            queries: [],
+          };
+        },
+      },
+    },
+  };
+  const result = await researchReport(
+    { emitBlock() {} },
+    input,
+    async (_, tool, args) => {
+      assert.equal(tool, 'web_search');
+      calls.push(args.queries);
+      const record = (date, text) => ({
+        content: text,
+        metadata: {
+          url: 'https://example.org/' + date,
+          title: '工业统计',
+          publishedDate: date,
+          evidenceType: 'excerpt',
+        },
+      });
+      return {
+        type: 'search_results',
+        results: [
+          record('2025-04-17', '截止日后发布的资料'),
+          record('2025-04-16', content),
+        ],
+      };
+    },
+  );
+  assert.deepEqual(calls[0], [
+    '电池行业销售收入 2024',
+    '国家统计局 2024 电池 产量',
+    '2025年3月 国家统计局 电池 产量 累计 同比',
+  ]);
+  assert.equal(result.report.finance.cutoff, '2025-04-16');
+  assert.equal(result.searchFindings.length, 1);
+  assert.doesNotMatch(JSON.stringify(result), /截止日后发布的资料/);
+});
+
+test('a good annual benchmark survives an otherwise valid editorial attempt to remove both measured values', async () => {
+  const section = '产业供给';
+  const table =
+    '2025年12月份规模以上工业生产主要数据\n指标 | 12月 | 1—12月\n绝对量 | 同比增长 （%） | 绝对量 | 同比增长 （%）\n同表 [网页 第 79 段]\n集成电路（亿块） | 481 | 12.9 | 4843 | 10.9';
+  const row = {
+    metadata: {
+      title: '规模以上工业生产主要数据',
+      url: 'https://www.stats.gov.cn/sj/zxfb/202601/t20260119_1962329.html',
+      evidenceType: 'excerpt',
+    },
+    content: '[网页 第 19 段]\n' + table,
+  };
+  const brief = {
+    sections: [section],
+    limitations: [],
+    forecastRequested: false,
+    finance: { kind: 'sector', current: true, cutoff: '2026-12-16' },
+    sectionEvidence: [{ section, gap: '', supporting: [], counter: [] }],
+    design: {
+      question: '能否说明需求增长？',
+      method: 'industry',
+      scope: '中国规上工业',
+      chapters: [
+        {
+          question: '实物供给增长多少？',
+          comparison: '去年同期',
+          alternative: '库存变化',
+          evidence: '原表',
+          query: '产量',
+        },
+      ],
+    },
+  };
+  let decisions = 0;
+  const llm = {
+    async generateObject({ messages, schema }) {
+      if (schema.shape.synthesis)
+        return {
+          facts: [
+            {
+              subject: '集成电路',
+              metric: '产量',
+              sourceIndex: 1,
+              passageIndex: 1,
+              sectionIndex: 1,
+              role: 'supporting',
+            },
+          ],
+          forecast: null,
+          synthesis: {
+            answer: '供给增长',
+            tension: '库存变化',
+            chapters: [
+              {
+                sectionIndex: 1,
+                finding: '生产增加',
+                explanation: '销量待查',
+                challenge: '备货',
+                implication: '核查库存',
+                sourceIndices: [1],
+              },
+            ],
+          },
+        };
+      decisions++;
+      if (decisions === 2)
+        assert.match(
+          messages.at(-1).content,
+          /Restore the verified benchmark.*4843/,
+        );
+      return {
+        notes: ['注意产量口径'],
+        integration: null,
+        blockers: [],
+        edits:
+          decisions === 1
+            ? [
+                {
+                  line: 3,
+                  reason: '精简表述',
+                  replacement: '集成电路产量同比增长 [1]。',
+                },
+              ]
+            : [],
+        chapterChecks: [
+          {
+            line: 3,
+            finding: '产量增长',
+            argument: {
+              judgment: '从当月值不能反推全年需求',
+              reason: '产量增加的同时若库存积压，而下游出货持续放缓',
+              challenge: '如果库存下降且终端交付持续增加',
+            },
+            limitation: '不能推断价格',
+            interpretationLine: 5,
+            interpretation: '供给与需求需要分别核查',
+            treatment: 'analysis',
+            finance: {
+              verdict: 'supported',
+              sourceIndex: 1,
+              page: 0,
+              quote: '集成电路（亿块） | 481 | 12.9 | 4843 | 10.9',
+              basis: '全年原表',
+              reversal: '下游库存下降并且出货增长',
+            },
+          },
+        ],
+      };
+    },
+    async *streamText({ messages }) {
+      assert.match(
+        messages[0].content,
+        /Retain each selected official benchmark.*4843/,
+      );
+      yield {
+        contentChunk:
+          '## 产业供给\n\n2025年1—12月，集成电路产量为4843亿块，同比增长10.9% [1]。从当月值不能反推全年需求，企业扩大生产既可能是为满足新订单，也可能是在提前备货。这里衡量的是生产规模，无法识别最终购买者，更不能由此推算销售收入。\n\n若要区分这两种解释，需要再看相同范围内的销售、出口和库存数据。产量增加的同时若库存积压，而下游出货持续放缓，就应削弱需求普遍改善的判断。相反，如果库存下降且终端交付持续增加，需求改善的解释就会更有说服力。',
+      };
+    },
+  };
+  const out = await Array.fromAsync(
+    writeReport(
+      {
+        followUp: '纯文本行业研究',
+        config: {
+          llm,
+          mode: 'quality',
+          deepResearch: true,
+          systemInstructions: '',
+        },
+        chatHistory: [],
+      },
+      [row],
+      brief,
+    ),
+  );
+  assert.equal(decisions, 2);
+  assert.equal(out.length, 1);
+  assert.match(out[0].contentChunk, /4843亿块，同比增长10\.9% \[1\]/);
 });

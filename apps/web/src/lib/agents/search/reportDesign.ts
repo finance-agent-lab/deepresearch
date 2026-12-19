@@ -183,6 +183,19 @@ export function synthesisIssues(
       );
       continue;
     }
+    const roles = [c.finding, c.explanation, c.challenge, c.implication].map(
+      (s) =>
+        s
+          .normalize('NFKC')
+          .replace(/[\s\p{P}]/gu, '')
+          .toLowerCase(),
+    );
+    if (new Set(roles).size < roles.length)
+      issues.push(
+        'Chapter ' +
+          c.sectionIndex +
+          ' repeats an assertion across roles. Explain why the observed comparison favors or weakens one explanation and what that changes.',
+      );
     const ids = supported(c.sectionIndex);
     if (
       (ids.size && !c.sourceIndices.length) ||
@@ -199,6 +212,7 @@ export function synthesisIssues(
 
 export const synthesisInstructions = `
 Develop a concise, provisional synthesis from the selected passages in the user's language. Do not draft a news digest. In answer give the most defensible answer to the central question. In tension reconcile the two most important observations that appear inconsistent, or explain why they cannot be compared. Do not import outside facts or numbers.
+Treat the strongest counterexample as an input to your answer. When selecting passages, prefer a matched comparator that can actually distinguish competing explanations over a second account of the same event. Rank the explanations by fit. If they cannot be separated, say why, then state the narrower result that does survive. Avoid repeating the same uncertainty across unrelated sections.
 For each substantive section index in the supplied order, give a finding, an explanation of the mechanism using its baseline, a challenge from contradictory evidence or another plausible interpretation, and the implication including an observation that would change the finding. Distinguish direct observations from inferences and assumptions. In sourceIndices cite only source IDs from facts selected for that same section. If evidence is missing leave the sources empty and identify the missing comparison and how it limits the inference. The design is a set of questions, not evidence. The primary question may be ill-posed. Correct it if the evidence warrants.`;
 
 const methods: Record<ResearchDesign['method'], string> = {
@@ -221,7 +235,11 @@ export function depthInstructions(design: ResearchDesign, request: string) {
 Write in the language of the user. A short topic asks for a complete study unless the user specifies a short answer. ${methods[design.method]}
 Lead the first substantive chapter with the direct answer, its strongest evidence, a limiting observation and why it matters. State the actual evidence cutoff and inferred scope. Give the report a specific title. Do not open with an announcement, generic industry history, or list of recent events.
 Build each chapter around its own question. Put comparable observations side by side, interpret the difference and test at least one rival explanation. Describe a concrete transmission mechanism or worked example. When different primary datasets are relevant, bring them together in the same analysis. Distinguish the scope of each source, especially when they disagree. Isolated event summaries or a list of company profiles are inadequate. Separate reported facts, your inferences and conditional scenarios. A reported view is evidence of that view only. Use descriptive subheadings and, when appropriate, cited comparison tables followed by interpretation. Do not print internal field names or a repeated checklist.
-Close the last substantive chapter by answering the central question across chapters. Identify decision-relevant tradeoffs, the most important uncertainty, what to monitor, where and when to check, and which observations would reverse the conclusion. Do not merely recap. Avoid repeated claims and unsupported forecasts.
+Write a research argument, not commentary underneath a table. When two observations point in different directions, identify the link in the causal chain which could reconcile them. Say which explanation fits better and why, how the strongest competing interpretation would change the outcome and what would distinguish it. Do not infer causation from co-movement. For weak evidence give the narrow conclusion that survives before naming the unresolved comparison. Do not end every paragraph with a list of missing data. Integrate analysis into natural prose, not recurring rubric headings.
+For the central dispute, change one plausible condition while holding the rest fixed. State which result would still follow and which would become uncertain or reverse. Use a qualitative direction when verified calculations are absent. Never invent a threshold or present the scenario as an observed outcome. If even the direction is ambiguous, explain the missing link. Do not repeat this exercise as a template in every chapter.
+Keep the evidence next to the inference it supports. Separate a dense concluding comparison from the paragraph on what to check next. Prefer one decisive comparison with explicit subjects, periods and units to successive recitals of a table.
+For example, explaining that faster collections could reflect prior invoices rather than stronger current demand, and comparing aging with new orders to separate them, adds information. Repeating that cash rose or saying only “more data needed” adds none. This is a method illustration, never a fact for this report.
+Close the last substantive chapter by answering the central question across chapters. Identify decision-relevant tradeoffs, the most important uncertainty, what to monitor, where and when to check, and which observations would reverse the conclusion. Bring together evidence already cited in at least two different chapters when available. Make explicit which observation carries more weight and how a prior contradiction narrows the opening thesis. Identify a single high-value check and say what opposite results would change. Leave no major inference solely in a caption or appendix. Do not merely recap. Avoid repeated claims and unsupported forecasts.
 ${hasLengthRequest(request) ? 'The user’s length and format limits take priority.' : 'Aim for 800–1200 Chinese characters or 450–700 English words of analysis per substantive chapter when evidence permits. Give the executive synthesis less space than core analysis. Use distinct developed paragraphs for the evidence, its interpretation and the strongest limitation. If evidence is thin explain exactly what remains unproved and why. Never pad to a length.'}
 `;
 }

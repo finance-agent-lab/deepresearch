@@ -1,3 +1,11 @@
+import { financeInstructions, type Finance } from './financialResearch.ts';
+import {
+  financialCheck,
+  financialReviewInstructions,
+  checkFinancialLine,
+  baselineIssues,
+  type sectorBases,
+} from './financialReview.ts';
 import { z } from 'zod';
 import { hasLengthRequest, type ResearchDesign } from './reportDesign';
 import { traceEvent } from '@/lib/trace';
@@ -22,8 +30,16 @@ import {
   selectReportFigures,
   type ReportFigure,
 } from './reportFigures';
-import { type createNumberAudit, hasCitation, titleKey } from './reportAudit';
-import { isFormatSection } from './reportResearch';
+import { type createNumberAudit, hasCitation } from './reportAudit';
+import {
+  chapterLines,
+  argumentSchema,
+  integrationSchema,
+  auditProse,
+  proseInstructions,
+  narrativeScope,
+  digestIssue,
+} from './reportProse.ts';
 import type { createReportWorkspace } from './reportWorkspace';
 import type { SearchAgentInput, SectionEvidence } from './types';
 
@@ -172,63 +188,24 @@ const chapterReviewSchema = reviewSchema.extend({
 });
 
 const analyticalReviewSchema = chapterReviewSchema.extend({
+  integration: integrationSchema,
   chapterChecks: z.array(
     chapterReviewSchema.shape.chapterChecks.element.extend({
       treatment: z.enum(['analysis', 'evidence_gap', 'descriptive_only']),
       interpretationLine: z.number(),
       interpretation: z.string(),
+      argument: argumentSchema,
     }),
   ),
 });
 
-// A gap-only chapter must name what is missing and the effect on its
-// conclusion. The editor still checks the actual claim, including overreach
-// in prose that happens to contain a citation or a caveat.
-const missing =
-  /缺少|缺乏|欠缺|缺口|未(?:能)?(?:见|获|找到|披露|提供|取得|查到|查明|查证|列示|给出|公开|覆盖)|尚无|查不到|没有(?:找到|可用|足够|公开|提供|披露)|(?:资料|材料|证据|数据)不足|\b(?:lacks?|lacking|missing|no (?:usable |public |reliable )?(?:data|evidence|records?|figures?|disclosures?)|not (?:available|disclosed?|provided?|report(?:ed)?|cover|found)|unavailable|insufficient)\b/i;
-const consequence =
-  /不能|无法|难以|无从|不足以|不支持|暂不|不(?:作|做|宜|予)|待核|需(?:要|补|查|核|验证)|\b(?:cannot|can['’]t|unable|inconclusive|uncertain|requires?|would need|does not (?:establish|support)|not enough)\b/i;
-
-function chapterLines(text: string, sections: SectionEvidence[]) {
-  if (!sections.length) return [];
-  const chapters = sections.map((row) => ({
-    ...row,
-    citationLines: [] as number[],
-    gapLines: [] as number[],
-    proseLines: [] as number[],
-    limited: false,
-  }));
-  // Preserve saved line numbers, excluding code, math and link labels.
-  const lines = maskNonProse(text).split('\n');
-  const original = text.split('\n');
-  let current = -1;
-  for (const [i, line] of lines.entries()) {
-    if (/^ {0,3}#{1,6}[ \t]/.test(line)) {
-      // A requested heading may itself contain a link or inline code.
-      const heading = original[i].replace(/[ \t]*#*[ \t]*$/, '');
-      const next = chapters[current + 1];
-      if (next && titleKey(heading) === titleKey(next.section)) current++;
-      continue;
-    }
-    const chapter = chapters[current];
-    if (!chapter) continue;
-    if (
-      !/^\s*(?:[|>]|\[\[VANE_)/.test(line) &&
-      /\p{L}/u.test(replaceCitations(line, () => ''))
-    )
-      chapter.proseLines.push(i + 1);
-    if (hasCitation(line)) chapter.citationLines.push(i + 1);
-    if (missing.test(line)) chapter.gapLines.push(i + 1);
-    if (consequence.test(line)) chapter.limited = true;
-  }
-  return chapters
-    .filter((c) => !isFormatSection(c.section))
-    .map(({ citationLines, gapLines, limited, ...row }) => ({
-      ...row,
-      eligibleLines:
-        citationLines.length || !limited ? citationLines : gapLines,
-    }));
-}
+const financialReviewSchema = analyticalReviewSchema.extend({
+  chapterChecks: z.array(
+    analyticalReviewSchema.shape.chapterChecks.element.extend({
+      finance: financialCheck,
+    }),
+  ),
+});
 
 export function sectionEvidenceIssues(
   text: string,
@@ -251,7 +228,7 @@ export function developmentIssues(
   sections: SectionEvidence[],
   request: string,
 ) {
-  if (hasLengthRequest(request)) return [];
+  const fixedLength = hasLengthRequest(request);
   const lines = maskNonProse(text).split('\n');
   const seen = new Set<string>();
   const issues: string[] = [];
@@ -259,7 +236,20 @@ export function developmentIssues(
     const evidence = [...c.supporting, ...c.counter].filter(
       (p) => !p.needsReview,
     );
-    if (!evidence.length || (!c.proseLines.length && c.gap)) continue;
+    if (digestIssue(c.proseLines.map((n) => lines[n - 1]))) {
+      issues.push(
+        'News digest in ' +
+          c.section +
+          '. Compare the observations and explain why one interpretation survives, with an alternative and a meaningful implication.',
+      );
+      continue;
+    }
+    if (
+      fixedLength ||
+      (!evidence.length && !c.citationLines.length) ||
+      (!c.proseLines.length && c.gap)
+    )
+      continue;
     const prose = c.proseLines
       .map((n) =>
         replaceCitations(lines[n - 1], () => '')
@@ -288,10 +278,14 @@ export function developmentIssues(
 
 type Edit = z.infer<typeof reviewSchema>['edits'][number];
 type Decision = z.infer<typeof reviewSchema> & {
+  integration?: z.infer<typeof integrationSchema>;
   chapterChecks?: (z.infer<
     typeof chapterReviewSchema
-  >['chapterChecks'][number] &
-    Partial<z.infer<typeof analyticalReviewSchema>['chapterChecks'][number]>)[];
+  >['chapterChecks'][number] & {
+    finance?: z.infer<typeof financialCheck>;
+  } & Partial<
+      z.infer<typeof analyticalReviewSchema>['chapterChecks'][number]
+    >)[];
 };
 
 // Only isolated, ordinary paragraphs are editable. Line numbers are generated
@@ -478,23 +472,41 @@ export async function reviewManuscript(
   protectedText: string[],
   sections: SectionEvidence[] = [],
   design?: ResearchDesign,
+  financial?: {
+    mandate: Finance;
+    sources: Chunk[];
+    bases: ReturnType<typeof sectorBases>;
+  },
 ) {
   const notes: string[] = [];
   for (const pass of [1, 2]) {
     const report = ws.readReport();
     const lines = editableLines(report, protectedText);
-    const chapters = chapterLines(report, sections);
+    const chapters = chapterLines(report, sections, protectedText);
+    const narrative = narrativeScope(chapters, input.followUp);
+    let verifiedProse: ReturnType<typeof auditProse> | undefined;
     if (chapters.some((c) => !c.eligibleLines.length))
-      return { notes, issues: sectionEvidenceIssues(report, sections) };
+      return {
+        notes,
+        issues: chapters
+          .filter((c) => !c.eligibleLines.length)
+          .map(
+            (c) =>
+              'Missing evidence outside generated graphics in section ' +
+              c.section,
+          ),
+      };
     traceEvent('report.editor.start', { pass, lines: lines.length });
     const decision: Decision = await researchObject(
       input.config.llm,
       'report.editor',
-      design && chapters.length
-        ? analyticalReviewSchema
-        : chapters.length
-          ? chapterReviewSchema
-          : reviewSchema,
+      financial && chapters.length
+        ? financialReviewSchema
+        : design && chapters.length
+          ? analyticalReviewSchema
+          : chapters.length
+            ? chapterReviewSchema
+            : reviewSchema,
       [
         {
           role: 'system',
@@ -506,6 +518,12 @@ export async function reviewManuscript(
             (design
               ? 'Check the actual text against the design. Find the sentence that goes beyond reporting what happened. interpretationLine must be an actual line from that chapter’s proseLines (use 0 if absent). In interpretation state what the author infers from the comparison and why it matters. Mark treatment=analysis only for a developed comparison, mechanism or implication grounded in the evidence. Mark evidence_gap only when a specific material absence is explained and the conclusion is appropriately withheld. Mark a news digest, list of announcements, unsupported generalization or repeated boilerplate descriptive_only. Do not supply missing interpretation in your notes alone. If descriptive_only, correct a paragraph of that chapter on the first pass or include a blocker. Check that the opening gives an answer and the conclusion synthesizes implications across chapters. '
               : '') +
+            (design ? proseInstructions + ' ' : '') +
+            (financial
+              ? financeInstructions(financial.mandate) +
+                financialReviewInstructions +
+                ' '
+              : '') +
             (pass === 1
               ? 'For a demonstrable material error, propose up to five targeted corrections on editable lines only. Supply line number and complete replacement paragraph in the report language, preserving verified figures and their original units. Cite each factual sentence before its own punctuation and retain the exact physical pages. Correct only the faulty proposition without weakening the rest of the analysis. Use original evidence only, no new numbers or markup. Return edits=[] for sound prose.'
               : 'This is the confirmation pass after corrections. Return edits=[] and put any unresolved material errors in blockers.'),
@@ -514,7 +532,7 @@ export async function reviewManuscript(
           role: 'user',
           content: JSON.stringify({
             question: input.followUp,
-            ...(design && { design }),
+            ...(design && { design, narrative }),
             manuscript: lines,
             ...(chapters.length && { chapters }),
             numberedEvidence: context,
@@ -543,6 +561,31 @@ export async function reviewManuscript(
         if (design) {
           for (const [i, check] of (result.chapterChecks ?? []).entries()) {
             const chapter = chapters[i];
+            if (financial) {
+              const f = check.finance;
+              if (!f)
+                return 'Supply the financial evidence check for each chapter.';
+              const line = lines[check.line - 1].text;
+              const issue = checkFinancialLine(
+                line,
+                f,
+                financial.sources,
+                financial.mandate,
+              );
+              if (issue) return chapter.section + ' ' + issue;
+              if (
+                f.verdict === 'disclosed_gap' &&
+                check.treatment !== 'evidence_gap'
+              )
+                return 'Disclose the specific gap and its consequence in the manuscript line, or correct or block.';
+              if (
+                f.verdict === 'correct' &&
+                !result.edits.some((edit) => edit.line === check.line)
+              )
+                return 'Correct the highlighted financial issue on that exact line, or block.';
+              if (f.verdict === 'block' && !result.blockers.length)
+                return 'Unresolved material financial issues must appear in blockers.';
+            }
             if (
               !check.interpretation?.trim() ||
               (check.interpretationLine !== 0 &&
@@ -569,10 +612,47 @@ export async function reviewManuscript(
               );
           }
         }
-        return checkEdits(result.edits, lines, audit);
+        if (design && !result.blockers.length && !result.edits.length) {
+          const prose = auditProse(
+            report,
+            sections,
+            input.followUp,
+            result.chapterChecks,
+            result.integration,
+            protectedText,
+          );
+          traceEvent('report.prose', { pass, ...prose });
+          if (prose.status !== 'verified')
+            return (
+              'Locate actual analysis in the saved prose. Only copy exact excerpts. If missing, correct the paragraphs on the first pass or block. ' +
+              prose.issues.slice(0, 8).join(' / ')
+            );
+          verifiedProse = prose;
+        }
+        const error = checkEdits(result.edits, lines, audit);
+        if (error || !financial || !result.edits.length) return error;
+        const revised = lines
+          .map(
+            (row) =>
+              result.edits.find((e) => e.line === row.line)?.replacement ??
+              row.text,
+          )
+          .join('\n');
+        return baselineIssues(revised, financial.bases)[0];
       },
     );
-    traceEvent('report.editor', { pass, ...decision });
+    // Replay the same exclusions offline without archiving another copy of
+    // generated tables, forecasts or captions in the editorial record.
+    const generated = new Set(
+      protectedText.flatMap((t) => t.split('\n')).filter(Boolean),
+    );
+    traceEvent('report.editor', {
+      pass,
+      ...decision,
+      protectedLines: lines
+        .filter((l) => generated.has(l.text))
+        .map((l) => l.line),
+    });
     notes.push(
       ...(decision.chapterChecks?.map(
         (c, i) =>
@@ -583,6 +663,12 @@ export async function reviewManuscript(
           c.finding +
           ' ' +
           c.limitation +
+          (c.finance
+            ? ' · 口径与依据 ' +
+              c.finance.basis +
+              ' · 反证条件 ' +
+              c.finance.reversal
+            : '') +
           (c.interpretation
             ? ' · 分析依据第 ' +
               c.interpretationLine +
@@ -594,8 +680,36 @@ export async function reviewManuscript(
         (n) => (pass === 1 ? '独立审稿 · ' : '修订复核 · ') + n,
       ),
     );
-    if (decision.blockers.length || !decision.edits.length)
+    if (decision.blockers.length || !decision.edits.length) {
+      if (verifiedProse && !decision.blockers.length) {
+        const prose = verifiedProse;
+        notes.push(
+          '正文定位 · ' +
+            prose.analyzed +
+            ' 章有分析，' +
+            prose.gaps +
+            ' 章明确保留判断。' +
+            (narrative.bridge
+              ? '结尾联系了 ' + prose.linkedChapters + ' 章的依据。'
+              : ''),
+          ...prose.results
+            .filter((r) => r.verified)
+            .map(
+              (r) =>
+                r.section +
+                ' · 判断第 ' +
+                r.judgmentLine +
+                ' 行，理由第 ' +
+                r.reasonLine +
+                ' 行' +
+                (r.challengeLine ? '，边界第 ' + r.challengeLine + ' 行' : ''),
+            ),
+          ...prose.warnings,
+        );
+        return { notes, issues: prose.issues };
+      }
       return { notes, issues: decision.blockers };
+    }
     let start = 1;
     for (const [i] of groups.entries()) {
       const section = ws.readGroup(i + 1).split('\n');

@@ -122,11 +122,25 @@ const endpoint = createServer(async (req, res) => {
       ? {
           edits: [],
           notes: ['同一口径下的条件测算。'],
+          integration: null,
           blockers: [],
           chapterChecks: [
             {
               line: 3,
               finding: '基期取自样本',
+              argument: {
+                judgment: '不能把样本份额外推到全国',
+                reason: '如果增长来自单价提升而销量停滞',
+                challenge: '降价也可能抵消新增销量',
+              },
+              finance: {
+                verdict: 'supported',
+                sourceIndex: 1,
+                page: 0,
+                quote: fixtureText,
+                basis: '仅为附件样本年销售额',
+                reversal: '对照实际购买量与样本价格',
+              },
               limitation: '覆盖范围不完整',
               treatment: 'analysis',
               interpretationLine: 5,

@@ -183,7 +183,15 @@ export function createDispatchFilter() {
 }
 
 export function unusablePage(source: Chunk) {
-  const body = webBody(source);
+  const body =
+    webBody(source) ??
+    (!source.metadata.query &&
+    /^https?:/.test(source.metadata.url) &&
+    !source.metadata.fileId &&
+    !source.content.includes('[PDF 第 ') &&
+    source.metadata.evidenceType === 'excerpt'
+      ? source.content.replace(/^\[网页 第 \d+ 段\]$/gm, '').trim()
+      : '');
   if (!body) return;
   const lines = body.split(/\n(?:免责声明|disclaimer\b)/i, 1)[0].split(/\n+/);
   if (
@@ -196,7 +204,10 @@ export function unusablePage(source: Chunk) {
     lines.every(
       (line) =>
         /javascript/i.test(line) ||
-        source.metadata.title?.includes(line.trim()),
+        (source.metadata.title ?? '')
+          .normalize('NFKC')
+          .replace(/\s/g, '')
+          .includes(line.normalize('NFKC').replace(/\s/g, '')),
     )
   )
     return 'template';
@@ -205,6 +216,7 @@ export function unusablePage(source: Chunk) {
     !lines.some((line) => line.length > 80 && !line.includes('{{'))
   )
     return 'template';
+  if (!source.metadata.query) return;
   // Some catalogues render only a copyright block. Company lookup sites
   // can instead contain hundreds of characters of app, licence and contact
   // boilerplate. Retain even a short data statement, table or actual answer.

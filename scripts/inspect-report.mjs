@@ -353,6 +353,97 @@ const md = [
     (r) => '- 行 ' + r.line + '　#' + r.id + '　' + r.problem,
   ),
   '',
+  ...(trace.financial
+    ? [
+        '## 金融研究复核',
+        '',
+        '信息截止日 ' +
+          cell(trace.financial.mandate.cutoff) +
+          '，已记录 ' +
+          trace.financial.checked +
+          ' 章原文核对，匹配到 ' +
+          trace.financial.bases.length +
+          ' 条统计基准。',
+        '',
+        ...trace.financial.missingReversals.map(
+          (s) => '- 建议补齐单季与累计的反向对照　' + cell(s.text),
+        ),
+        ...trace.financial.bases.map(
+          (b) =>
+            '- ' +
+            cell(
+              b.year +
+                '年1—' +
+                b.end +
+                '月 ' +
+                b.segment +
+                ' ' +
+                b.value +
+                b.unit +
+                '，同比 ' +
+                b.growth +
+                '%　#' +
+                b.sourceIndex,
+            ),
+        ),
+        '',
+        ...(trace.financial.comparisons.length
+          ? [
+              '同表披露的同比增速仅用于检查期间差异，不能解释具体回款原因。',
+              '',
+              '| 来源 | 原表期间 | 营收同比 | 经营现金流净额同比 |',
+              '|---|---|---:|---:|',
+              ...trace.financial.comparisons.map(
+                (r) =>
+                  '| #' +
+                  r.sourceIndex +
+                  ' 第 ' +
+                  r.page +
+                  ' 页 | ' +
+                  cell(r.period) +
+                  ' | ' +
+                  r.revenueGrowth +
+                  '% | ' +
+                  r.cashGrowth +
+                  '% |',
+              ),
+              '',
+            ]
+          : []),
+      ]
+    : []),
+  ...(trace.prose
+    ? [
+        '## 正文论证复核',
+        '',
+        trace.prose.status === 'legacy'
+          ? '历史记录缺少论证摘录，本次只做文本诊断。'
+          : '实质章节 ' +
+            trace.prose.chapters +
+            '，定位分析 ' +
+            trace.prose.analyzed +
+            ' 章，保留判断 ' +
+            trace.prose.gaps +
+            ' 章，结尾联系 ' +
+            trace.prose.linkedChapters +
+            ' 章。原句定位不能代替专业判断。',
+        ...trace.prose.results
+          .filter((r) => r.verified)
+          .map(
+            (r) =>
+              '- ' +
+              cell(r.section) +
+              '　判断第 ' +
+              r.judgmentLine +
+              ' 行，理由第 ' +
+              r.reasonLine +
+              ' 行' +
+              (r.challengeLine ? '，边界第 ' + r.challengeLine + ' 行' : ''),
+          ),
+        ...trace.prose.warnings.map((w) => '- 待复查　' + cell(w)),
+        '',
+      ]
+    : []),
   '## 目录与引文',
   '',
   `检出 ${outline.filter((h) => h.line).length} / ${outline.length} 个指定标题。字符数不含空白和代码块。`,
