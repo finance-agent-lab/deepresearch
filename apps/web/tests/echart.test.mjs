@@ -519,3 +519,57 @@ test('electric charts match energy quantities and never substitute power, dates 
   assert.ok(check('MWh', [317, 50], batch).error);
   assert.ok(check('MW', [48.75, 50], batch).error);
 });
+
+test('report SVG keeps every product name and separates trough labels from line segments', async () => {
+  const { options } =
+    await import('../src/components/MessageRenderer/EChart/engine.ts');
+  const { init, use } = await import('echarts/core');
+  const { SVGRenderer } = await import('echarts/renderers');
+  use([SVGRenderer]);
+  const names = [
+    '存储芯片',
+    '微控制器',
+    '传感器',
+    '模拟产品',
+    '技术服务及其他收入',
+  ];
+  const bars = {
+    xAxis: { data: names },
+    yAxis: { name: '元' },
+    series: [
+      {
+        type: 'bar',
+        name: '收入',
+        data: [6700000000, 1800000000, 390000000, 330000000, 4200000],
+      },
+    ],
+  };
+  const chart = init(null, undefined, {
+    renderer: 'svg',
+    ssr: true,
+    width: 780,
+    height: 340,
+  });
+  try {
+    chart.setOption({ ...options(bars, false, false, true), animation: false });
+    const svg = chart.renderToSVGString().replace(/<[^>]+>/g, '');
+    for (const name of names) assert.ok(svg.includes(name), name);
+    const withDip = {
+      xAxis: { data: ['甲', '乙', '丙'] },
+      series: [{ type: 'line', data: [64000000, -57000000, -9000000] }],
+    };
+    const printed = options(withDip, false, false, true);
+    assert.equal(printed.series[0].data[1].label.position, 'bottom');
+    assert.ok(
+      printed.xAxis.axisLabel.margin > 2 * printed.xAxis.axisLabel.lineHeight,
+    );
+    assert.deepEqual(
+      printed.series[0].data.map((point) => point.value),
+      withDip.series[0].data,
+    );
+    chart.setOption({ ...printed, animation: false }, true);
+    assert.match(chart.renderToSVGString(), /-57,000,000/);
+  } finally {
+    chart.dispose();
+  }
+});

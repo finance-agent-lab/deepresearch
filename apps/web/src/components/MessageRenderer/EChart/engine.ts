@@ -17,7 +17,7 @@ import {
   TooltipComponent,
 } from 'echarts/components';
 import { CanvasRenderer } from 'echarts/renderers';
-import { comparison, type ChartData } from './parse';
+import { comparison, type ChartData } from './parse.ts';
 
 registerCharts([
   BarChart,
@@ -114,6 +114,13 @@ export function options(
   const down = dark ? '#30caa1' : '#00866a';
   const labels =
     !legend && !data.yAxis?.data && first.data.length <= (compact ? 5 : 9);
+  // Printed charts have no hover state. Keep all categories in small
+  // comparisons and wrap longer names inside their share of the SVG grid.
+  const categories = data.xAxis?.data?.length ?? 0;
+  const printCategories =
+    print && !candles && categories > 0 && categories <= 8;
+  const printLine =
+    print && labels && first.type === 'line' && !first.areaStyle;
   const axis = (spec: ChartData['xAxis'], vertical: boolean) => ({
     type: spec?.data ? 'category' : 'value',
     name: spec?.name === '人民币元' ? '人民币（元）' : spec?.name,
@@ -142,6 +149,16 @@ export function options(
       hideOverlap: true,
       overflow: 'truncate',
       width: compact ? 66 : 112,
+      ...(printCategories && !vertical
+        ? {
+            interval: 0,
+            hideOverlap: false,
+            margin: printLine ? 34 : 8,
+            overflow: 'breakAll',
+            width: Math.floor(550 / categories),
+            lineHeight: 15,
+          }
+        : {}),
     },
     axisTick: { show: false },
     axisLine: { show: !!spec?.data, lineStyle: { color: border } },
@@ -157,7 +174,10 @@ export function options(
     left: 6,
     right: 10,
     top: 30,
-    bottom: (legend ? 40 : 6) + (zoom ? 32 : 0) + (data.xAxis?.name ? 24 : 0),
+    bottom:
+      (legend ? 40 : printLine ? 26 : 6) +
+      (zoom ? 32 : 0) +
+      (data.xAxis?.name ? 24 : 0),
     outerBoundsMode: 'same',
     outerBoundsContain: 'axisLabel',
   };
@@ -328,12 +348,34 @@ export function options(
         case 'line':
           return {
             ...common,
+            ...(printLine && {
+              data: s.data.map((value, i) => {
+                if (value === null) return null;
+                const left = s.data[i - 1];
+                const right = s.data[i + 1];
+                const trough =
+                  left != null &&
+                  right != null &&
+                  value < left &&
+                  value < right;
+                return {
+                  value,
+                  label: { position: trough ? 'bottom' : 'top' },
+                };
+              }),
+            }),
             stack: s.stack,
             yAxisIndex: s.yAxisIndex,
             label: {
               show: labels && !s.areaStyle,
               position: 'top',
               color: text,
+              ...(printLine && {
+                backgroundColor: '#f8fbfc',
+                padding: [1, 3],
+                formatter: ({ value }: { value: number }) =>
+                  value.toLocaleString('zh-CN', { maximumFractionDigits: 4 }),
+              }),
             },
             areaStyle: s.areaStyle ? { opacity: 0.18 } : undefined,
             smooth: s.smooth,

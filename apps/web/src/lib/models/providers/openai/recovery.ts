@@ -8,7 +8,11 @@ const transient = new Set([
   'EAI_AGAIN',
   'ENETUNREACH',
   'EHOSTUNREACH',
+  'ETIMEDOUT',
   'UND_ERR_SOCKET',
+  'UND_ERR_CONNECT_TIMEOUT',
+  'UND_ERR_HEADERS_TIMEOUT',
+  'UND_ERR_BODY_TIMEOUT',
   'ERR_STREAM_PREMATURE_CLOSE',
 ]);
 
@@ -16,8 +20,11 @@ const transient = new Set([
 // undici. Never classify a provider's HTTP error or message as a socket error.
 function connectionLoss(error: unknown): string | undefined {
   for (let depth = 0; depth < 5 && error instanceof Error; depth++) {
+    // A socket can time out before our overall model deadline. The SDK drops
+    // its cause and exposes this class for such failures before headers.
+    if (error instanceof OpenAI.APIConnectionTimeoutError)
+      return 'connection_timeout';
     if (
-      error instanceof OpenAI.APIConnectionTimeoutError ||
       (error instanceof OpenAI.APIError &&
         !(error instanceof OpenAI.APIConnectionError)) ||
       error.name === 'AbortError' ||
@@ -59,10 +66,15 @@ export class ModelRecovery {
     const signal = cancel
       ? AbortSignal.any([cancel, expiry.signal])
       : expiry.signal;
+    const checkDeadline = () => {
+      // The event loop may resume a request before an overdue timer fires.
+      if (Date.now() >= deadline) expiry.abort();
+      signal.throwIfAborted();
+    };
     const invoke = async () => {
-      signal.throwIfAborted();
+      checkDeadline();
       const result = await send(signal);
-      signal.throwIfAborted();
+      checkDeadline();
       return result;
     };
     try {

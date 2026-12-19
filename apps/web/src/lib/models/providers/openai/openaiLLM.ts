@@ -58,6 +58,21 @@ export default class OpenAILLM extends BaseLLM<OpenAIConfig> {
       apiKey: config.apiKey,
       baseURL: assertOpenAIBaseURL(config.baseURL ?? OPENAI_BASE_URL),
       ...officialTransport(timeouts().model),
+      // The SDK otherwise converts even an independent fetch abort into a
+      // retryable connection timeout. Leave its own signal handling intact.
+      fetch: async (url, init) => {
+        try {
+          return await fetch(url, init);
+        } catch (error) {
+          if (
+            error instanceof Error &&
+            error.name === 'AbortError' &&
+            !init?.signal?.aborted
+          )
+            throw new OpenAI.APIUserAbortError();
+          throw error;
+        }
+      },
     });
   }
 

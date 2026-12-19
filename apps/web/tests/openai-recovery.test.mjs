@@ -14,6 +14,12 @@ const reset = (code = 'ECONNRESET') =>
   new TypeError('fetch failed', {
     cause: Object.assign(new Error(), { code }),
   });
+const connectTimeout = () =>
+  new TypeError('fetch failed', {
+    cause: Object.assign(new Error('Connect Timeout Error'), {
+      code: 'UND_ERR_CONNECT_TIMEOUT',
+    }),
+  });
 
 function stream(parts, broken = false) {
   return new Response(
@@ -85,6 +91,54 @@ test('persistent stream failure never releases a partial draft and only replays 
   }, /terminated/);
   assert.deepEqual(parts, []);
   assert.equal(fetch.mock.callCount(), 2);
+});
+
+test('an early SDK connection timeout can replay a private rewrite before the first chunk', async (t) => {
+  const requests = [];
+  t.mock.method(globalThis, 'fetch', async (_, { body }) => {
+    requests.push(body);
+    if (requests.length === 1) throw connectTimeout();
+    return stream([['revised'], ['', 'stop']]);
+  });
+
+  const parts = await Array.fromAsync(model().streamText(draft));
+  assert.deepEqual(
+    parts.map((part) => part.contentChunk),
+    ['revised'],
+  );
+  assert.equal(requests.length, 2);
+  assert.equal(requests[0], requests[1]);
+});
+
+test('structured requests share a retry limit across SDK and native socket timeouts', async (t) => {
+  let attempt = 0;
+  const fetch = t.mock.method(globalThis, 'fetch', async () => {
+    attempt++;
+    if (attempt === 3) throw reset('ETIMEDOUT');
+    if (attempt !== 2) throw connectTimeout();
+    return Response.json({
+      choices: [{ message: { content: '{"ok":true}' }, finish_reason: 'stop' }],
+    });
+  });
+  const llm = model();
+  const run = () =>
+    llm.generateObject({ ...input, schema: z.object({ ok: z.boolean() }) });
+  assert.deepEqual(await run(), { ok: true });
+  await assert.rejects(run(), OpenAI.APIConnectionTimeoutError);
+  assert.equal(fetch.mock.callCount(), 4);
+  await assert.rejects(run(), OpenAI.APIConnectionTimeoutError);
+  assert.equal(fetch.mock.callCount(), 5);
+});
+
+test('a timeout before the first chunk still cannot replay public chat', async (t) => {
+  const fetch = t.mock.method(globalThis, 'fetch', async () => {
+    throw connectTimeout();
+  });
+  await assert.rejects(
+    Array.fromAsync(model().streamText(input)),
+    OpenAI.APIConnectionTimeoutError,
+  );
+  assert.equal(fetch.mock.callCount(), 1);
 });
 
 test('an already public stream cannot replay or duplicate a prefix', async (t) => {
@@ -186,6 +240,45 @@ test('the model deadline includes the response body and cancels in-flight work',
     new ModelRecovery().run('stream', 40, undefined, async (signal) => {
       attempts++;
       await delay(2_000, undefined, { signal });
+    }),
+    OpenAI.APIConnectionTimeoutError,
+  );
+  assert.equal(attempts, 1);
+});
+
+test('SDK timeouts cannot override caller cancellation or the original deadline', async () => {
+  const timeout = new OpenAI.APIConnectionTimeoutError();
+  const cancel = new AbortController();
+  const reason = new Error('cancelled');
+  const recovery = new ModelRecovery();
+  let attempts = 0;
+  await assert.rejects(
+    recovery.run('completion', 600_000, cancel.signal, async () => {
+      attempts++;
+      cancel.abort(reason);
+      throw timeout;
+    }),
+    (error) => error === reason,
+  );
+  await assert.rejects(
+    recovery.run('stream', 200, undefined, async () => {
+      attempts++;
+      throw timeout;
+    }),
+    (error) => error === timeout,
+  );
+  assert.equal(attempts, 2);
+});
+
+test('a late private draft cannot escape when the deadline timer is delayed', async (t) => {
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  let attempts = 0;
+  await assert.rejects(
+    new ModelRecovery().run('stream', 600_000, undefined, async () => {
+      attempts++;
+      now += 600_001;
+      return 'late draft';
     }),
     OpenAI.APIConnectionTimeoutError,
   );
