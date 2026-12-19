@@ -17,8 +17,10 @@ import {
 } from './financialTables.ts';
 import {
   annualBulletinCells,
+  matchesTradeTable,
   statisticalCells,
   statisticalWindow,
+  tradeTableRow,
 } from './statisticalTables.ts';
 import { monthlyTradeComparison, tradeNarrative } from './tradeNarrative.ts';
 import { evidencePassages } from '../../utils/pdfEvidence.ts';
@@ -341,6 +343,7 @@ function checkSeries(
 
 // Interpret a numeric table cell with its column's unit, never its neighbor's.
 function* sentences(markdown: string) {
+  let headers: string[] = [];
   let units: string[] = [];
   let changes: string[] = [];
   // Resolve protected spans before splitting sentences. Keep amounts in math
@@ -366,15 +369,20 @@ function* sentences(markdown: string) {
         const name = cell
           .replace(/[\s*]/g, '')
           .match(
-            /^([\p{Script=Han}]{2,32})同比(?:增减|增长)?(?:\(%\))?$/u,
+            /^([\p{Script=Han}]{2,32})同比(?:增减|增长|或变化)?(?:\(%\))?$/u,
           )?.[1];
         return name && metricBefore(name) ? name : '';
       });
       if (labels.some(Boolean) || metrics.some(Boolean)) {
+        headers = cells;
         units = labels;
         changes = metrics;
       } else if (units.length === cells.length) {
         const bound = cells.map((cell, i) => {
+          // A signed prior-to-current comparison can occupy a single
+          // financial column. Keep its metric with both monetary amounts.
+          if (changes[i] && /^(?:由|从)(?:上年同期|去年同期|上期)/.test(cell))
+            return changes[i] + cell;
           const amount =
             changes[i] && cell.match(/^\**([+-]?[\d,.]+)(%?)\**\s*(?=\[|$)/);
           if (
@@ -396,7 +404,9 @@ function* sentences(markdown: string) {
             ? cell.replace(value, value + units[i])
             : cell;
         });
-        if (
+        const trade = tradeTableRow(headers, bound);
+        if (trade) yield trade;
+        else if (
           cells.length > 2 &&
           !changes[0] &&
           !scanCitations(cells[0]).length &&
@@ -441,6 +451,7 @@ type Observation = ClaimContext & {
   statistical?: boolean;
   restated?: FinancialCell['restated'];
   trade?: string;
+  table?: string;
 };
 
 // “本报告期” and “年初至报告期末” can share the same dated
@@ -581,7 +592,7 @@ function observation(
   // In "销量由上年同期的…万片增至…万片" the prior marker modifies only
   // the first value. Filings may insert a growth rate before the endpoint.
   const transition = local.match(
-    /^(.*)(?:由|从)(?:上年同期|去年同期|上期)的?(?:人民币)?[+-]?\d+(?:\.\d+)?(?:%|(?:百万|亿|万|千)?(?:元|吨|台|辆|件|套|块|片|颗|架))(?:(?:上升|下降|增长|增加|减少|升|降|增|减)(?:[\d.]+%)?至|变为)(?:本期的?)?$/,
+    /^(.*)(?:由|从)(?:上年同期|去年同期|上期)的?(?:人民币)?[+-]?\d+(?:\.\d+)?(?:%|(?:百万|亿|万|千)?(?:元|吨|台|辆|件|套|块|片|颗|架))(?:(?:上升|下降|增长|增加|减少|升|降|增|减)(?:[\d.]+%)?至|变为|转为)(?:本期的?)?$/,
   );
   const change =
     /(?:%|个百分点)$/.test(token.label) &&
@@ -795,7 +806,13 @@ export function createNumberAudit(
             typeof cell.metric === 'string' &&
             (cell.metric === 'output'
               ? { metric: cell.metric }
-              : { trade: cell.metric })),
+              : {
+                  trade: cell.metric,
+                  table:
+                    'table' in cell && typeof cell.table === 'string'
+                      ? cell.table
+                      : undefined,
+                })),
           year: cell.year,
           window: cell.window,
           column: cell.change ? 'change' : 'current',
@@ -972,6 +989,12 @@ export function createNumberAudit(
                     (!strict ||
                       (item.trade
                         ? claim.trade === item.trade &&
+                          (!item.statistical ||
+                            matchesTradeTable(
+                              context,
+                              item.segment,
+                              item.table,
+                            )) &&
                           (!datedTrade || (!!item.year && !!item.window))
                         : !tradeRows.length)) &&
                     (!segment || !item.segment || item.segment === segment),

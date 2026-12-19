@@ -211,6 +211,7 @@ async function study({
   financeOverride,
   onReview,
   extraContext = '',
+  disputed = '',
   draftState,
   interruptAt,
 } = {}) {
@@ -381,7 +382,15 @@ async function study({
         assert.doesNotMatch(prompt, /伪造的主体|伪造的标签/);
         yield {
           contentChunk:
-            '## 市场现状\n\n甲公司已中标[1]（PDF 第 2 页），尚未签约[1]（PDF 第 5 页）。中标公告只能划定入围结果，供货的数量、单价以及交货安排仍需合同确认。把未签约项目直接计入销售额会混淆预期和已经执行的交易。\n\n采购方也可能将标段拆分给多个供应商，或者在议价环节修改数量。如果拿不到最终合同和各批次交货说明，就很难区分延迟签约和真实需求减少。跟踪时应以同一项目为单位，把中标通知书与最终合同核对，再按实际验收进度判断规模。\n\n## 竞争判断\n\n' +
+            '## 市场现状\n\n甲公司已中标[1]（PDF 第 2 页），尚未签约[1]（PDF 第 5 页）。中标公告只能划定入围结果，供货的数量、单价以及交货安排仍需合同确认。把未签约项目直接计入销售额会混淆预期和已经执行的交易。\n\n采购方也可能将标段拆分给多个供应商，或者在议价环节修改数量。如果拿不到最终合同和各批次交货说明，就很难区分延迟签约和真实需求减少。跟踪时应以同一项目为单位，把中标通知书与最终合同核对，再按实际验收进度判断规模。' +
+            (disputed &&
+            (disputed === 'persistent' ||
+              !messages
+                .at(-1)
+                .content.includes('Reconcile the complete assigned group'))
+              ? '\n\n甲公司营业收入为12345亿元 [1]（PDF 第 2 页）。'
+              : '') +
+            '\n\n## 竞争判断\n\n' +
             (invalidDraft ? '行业领先。' : gap + extraContext),
         };
       } else {
@@ -1478,4 +1487,72 @@ test('a repeated bad editorial selection cannot publish or report a planning fai
     assert.doesNotMatch(searchError(e), /调研计划/);
     return true;
   });
+});
+
+test('a disputed table percentage keeps its header for diagnosis and replacement, without affecting a count or a second table', async () => {
+  const header = '| 产品 | 产量（亿个） | 数量同比（％） | 来源 |';
+  const divider = '|---|---:|---:|---|';
+  const row = '| 甲 | 17.4 | 17.4 | [1] |';
+  const fixed = '| 甲 | 17.4 | 同比口径待核 | [1] |';
+  const other = '| 产品 | 产量（亿个） | 金额（亿元） | 来源 |';
+  const revision = [header, divider, row, '', other, divider, row].join('\n');
+  const audit = (text) =>
+    text.includes(header) && text.split(other)[0].includes(row)
+      ? ['17.4%']
+      : [];
+  for (const replacement of [
+    fixed,
+    fixed.replace('17.4', '库存待核'),
+    fixed.replace('甲', '乙'),
+    fixed.replace('[1]', ''),
+    fixed.replace('同比口径待核', '12.8'),
+  ]) {
+    const llm = {
+      async generateObject({ messages }) {
+        const { paragraphs } = JSON.parse(messages[1].content);
+        assert.equal(paragraphs.length, 1);
+        assert.equal(paragraphs[0].header, header);
+        assert.equal(paragraphs[0].line, 3);
+        return {
+          edits: [{ line: 3, replacement, reason: '来源缺少可比较的同期数。' }],
+        };
+      },
+    };
+    const result = await repairClaims(
+      { config: { llm }, followUp: '行业' },
+      revision,
+      '',
+      audit,
+      audit(revision),
+      audit,
+    );
+    assert.equal(
+      result?.content,
+      replacement === fixed ? revision.replace(row, fixed) : undefined,
+    );
+  }
+});
+
+test('one group can reconcile an unverified amount against its evidence, without releasing an invalid revision', async () => {
+  for (const disputed of ['corrected', 'persistent']) {
+    const { stream, calls } = await study({
+      disputed,
+      onReview(request, decision) {
+        if (request.paragraphs) return { edits: [] };
+        return decision;
+      },
+    });
+    if (disputed === 'corrected') {
+      const parts = await Array.fromAsync(stream);
+      assert.equal(parts.length, 1);
+      assert.doesNotMatch(parts[0].contentChunk, /12345亿元/);
+      assert.match(parts[0].contentChunk, /甲公司已中标/);
+      assert.equal(calls.at(-1), 'editor');
+    } else {
+      await assert.rejects(stream.next(), /Report verification failed/);
+      assert.ok(!calls.includes('editor'));
+    }
+    assert.equal(calls.filter((x) => x === '市场现状').length, 3);
+    assert.equal(calls.filter((x) => x === 'correction').length, 1);
+  }
 });

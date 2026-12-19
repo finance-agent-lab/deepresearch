@@ -33,7 +33,12 @@ import {
   selectReportFigures,
   type ReportFigure,
 } from './reportFigures';
-import { type createNumberAudit, hasCitation, normalize } from './reportAudit';
+import {
+  columnUnit,
+  type createNumberAudit,
+  hasCitation,
+  normalize,
+} from './reportAudit';
 import {
   chapterLines,
   argumentSchema,
@@ -319,11 +324,13 @@ function plainParagraph(line: string) {
   );
 }
 
+type TableIssue = { header: string; hits: string[] };
+
 function checkEdits(
   edits: Edit[],
   lines: ReturnType<typeof editableLines>,
   audit: ReturnType<typeof createNumberAudit>,
-  tables = new Map<number, string[]>(),
+  tables = new Map<number, TableIssue>(),
 ) {
   if (
     edits.length > 5 ||
@@ -336,11 +343,12 @@ function checkEdits(
   for (const edit of edits) {
     const original = lines[edit.line - 1];
     const replacement = edit.replacement;
+    const table = tables.get(edit.line);
     if (
       !original ||
       !edit.reason.trim() ||
-      !(tables.has(edit.line)
-        ? validRowEdit(original.text, replacement, tables.get(edit.line)!)
+      !(table
+        ? validRowEdit(original.text, replacement, table)
         : original.editable && plainParagraph(replacement)) ||
       original.text.trim() === replacement.trim() ||
       replacement.length > Math.max(800, original.text.length * 2)
@@ -359,7 +367,9 @@ function checkEdits(
           '. A cited paragraph must still cite relevant evidence. Preserve supported claims with their citations. Never attach an unrelated source. If a material error cannot be corrected, use blockers.',
       );
     }
-    const unsupported = audit(replacement);
+    const unsupported = audit(
+      table ? table.header + '\n' + replacement : replacement,
+    );
     if (unsupported.length)
       problems.push(
         'Unsupported revision at line ' +
@@ -373,13 +383,19 @@ function checkEdits(
 
 // For a failed table row the repair may withdraw a claim, but never
 // move a value to another column, relabel the row or edit the header.
-function validRowEdit(original: string, replacement: string, hits: string[]) {
-  const cells = (row: string) =>
-    row
-      .trim()
-      .slice(1, -1)
-      .split('|')
-      .map((s) => s.trim());
+const cells = (row: string) =>
+  row
+    .trim()
+    .slice(1, -1)
+    .split('|')
+    .map((s) => s.trim());
+
+function validRowEdit(
+  original: string,
+  replacement: string,
+  { hits, header }: TableIssue,
+) {
+  const units = cells(normalize(header)).map(columnUnit);
   const before = cells(original);
   const after = cells(replacement);
   if (
@@ -398,7 +414,13 @@ function validRowEdit(original: string, replacement: string, hits: string[]) {
     if (cell === before[i]) return true;
     if (!plainParagraph(cell) || (hasCitation(before[i]) && !hasCitation(cell)))
       return false;
-    const originalCell = compact(before[i]);
+    const value = compact(
+      replaceCitations(before[i], () => '').replace(/\*/g, ''),
+    );
+    const originalCell =
+      units[i] && /^[+-]?\d+(?:\.\d+)?$/.test(value)
+        ? value + compact(units[i])
+        : compact(before[i]);
     const affected = hits.some((hit) => {
       const token = compact(hit);
       const at = originalCell.indexOf(token);
@@ -430,21 +452,49 @@ export async function repairClaims(
   if (!issues.length || issues.length > 12) return;
   const lines = editableLines(revision, []);
   const visible = withoutFences(revision).split('\n');
-  const tables = new Map<number, string[]>();
+  const tables = new Map<number, TableIssue>();
+  // The same number can represent a count, an amount or a growth rate.
+  // Carry only the header of this contiguous, well-formed Markdown table.
+  let header = '';
+  let width = 0;
   const faulty = lines.flatMap((l, i) => {
-    const row =
+    const tabular =
       visible[i] === l.text &&
       /^\s*\|[^|]+\|.+\|\s*$/.test(l.text) &&
-      /^\s*\|/.test(visible[i - 1] ?? '') &&
-      !/^\s*\|\s*:?-+/.test(visible[i + 1] ?? '') &&
       !l.text.includes('\\|');
+    if (!tabular) header = '';
+    if (tabular && cells(l.text).every((cell) => /^:?-+:?$/.test(cell))) {
+      const prev = visible[i - 1] ?? '';
+      width = cells(l.text).length;
+      header =
+        /^\s*\|.*\|\s*$/.test(prev) &&
+        !prev.includes('\\|') &&
+        cells(prev).length === width
+          ? prev
+          : '';
+      return [];
+    }
+    if (tabular && cells(l.text).length !== width) header = '';
+    const row = tabular && !!header;
     if (!l.editable && !row) return [];
 
     const diagnostics: string[] = [];
-    const hits = audit(l.text, diagnostics).filter((i) => issues.includes(i));
-    if (row && hits.length) tables.set(l.line, hits);
+    const hits = audit(
+      row ? header + '\n' + l.text : l.text,
+      diagnostics,
+    ).filter((i) => issues.includes(i));
+    if (row && hits.length) tables.set(l.line, { header, hits });
     return hits.length
-      ? [{ line: l.line, text: l.text, hits, diagnostics, row }]
+      ? [
+          {
+            line: l.line,
+            text: l.text,
+            hits,
+            diagnostics,
+            row,
+            ...(row && { header }),
+          },
+        ]
       : [];
   });
   if (

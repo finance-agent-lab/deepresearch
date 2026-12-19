@@ -885,7 +885,11 @@ export function financialCells(
         reset();
         report = heading;
         interim = quarterReport;
-        issuer = claimContext(text).issuer;
+        // A cover can repeat the running heading on two lines. Accept
+        // the split issuer only if both lines reproduce that same title.
+        const splitTitle =
+          i > 0 && compact(lines[i - 1]) + text === compact(lines[0]);
+        issuer = claimContext(splitTitle ? compact(lines[0]) : text).issuer;
         continue;
       }
       if (report && page && text.startsWith('主要产品')) {

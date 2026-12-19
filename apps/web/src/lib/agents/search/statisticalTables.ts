@@ -31,6 +31,43 @@ const period = new RegExp('^(?:' + month + '月?[-—–至~])?' + month + '月$
 
 type Part = ReturnType<typeof evidencePassages>[number];
 
+const tradeHeading =
+  /^([\p{L}\d—–~-]{0,32}?)(?:贸易|进出口)?(?:流向|方向)\|(?:进口|出口)(?:\((?:统计公报|公报)?表(\d+)\))?\|/u;
+
+// A report may put the direction in the first cell and each growth rate
+// in a separate column. Bind only explicitly named measures. The header
+// can supply a year and product, never the row's citations or any values.
+export function tradeTableRow(headers: string[], cells: string[]) {
+  const compact = (s: string) => s.replace(/[\s*]/g, '');
+  const scope = compact(headers[0]);
+  if (!tradeHeading.test(scope + '|' + compact(cells[0]) + '|')) return;
+  return cells
+    .map((cell, i) => {
+      if (i === 0) return scope + ' | ' + cell;
+      const measure = compact(headers[i]).match(
+        /^(数量|金额)(同比(?:增长|增减|增速|增长率)?)?(?:\([^()]+\))?$/,
+      );
+      if (!measure || !/^\**[+-]?\d/.test(cell)) return cell;
+      return measure[1] + (measure[2] ? '同比' : '') + cell;
+    })
+    .join(' | ');
+}
+
+// When a row explicitly names a commodity or table number, a match on the
+// same direction and numeric value elsewhere in the bulletin is insufficient.
+export function matchesTradeTable(
+  context: string,
+  segment?: string,
+  table?: string,
+) {
+  const row = context.replace(/\*/g, '').match(tradeHeading);
+  if (!row) return true;
+  if (row[2] && row[2] !== table) return false;
+  const generic =
+    /^(?:(?:19|20)\d{2}年|年度|全年|1月?[-—–至~]12月|我国|中国|全国|海关|主要商品)*$/;
+  return generic.test(row[1]) || (!!segment && row[1].includes(segment));
+}
+
 // The annual bulletin prints the year and trade direction in the table
 // title. A commodity row carries its own physical unit but the currency
 // comes from the amount column. Never reuse a unit across these two pairs.
@@ -43,10 +80,10 @@ export function annualBulletinCells(part: Part) {
   const title = lines[0]
     .replace(/\s/g, '')
     .match(
-      /^表\d+((?:19|20)\d\d)年(?:规模以上工业主要产品产量|主要商品(进口|出口)数量、金额)及其增长速度(?:\[\d+\])?$/,
+      /^表(\d+)((?:19|20)\d\d)年(?:规模以上工业主要产品产量|主要商品(进口|出口)数量、金额)及其增长速度(?:\[\d+\])?$/,
     );
   if (!title) return [];
-  const [, year, direction] = title;
+  const [, table, year, direction] = title;
   const labels = split(lines[1]);
   const [segment, unit, ...values] = split(lines[3]);
   const expected = direction
@@ -69,6 +106,7 @@ export function annualBulletinCells(part: Part) {
   )
     return [];
   return values.map((value, i) => ({
+    table,
     year,
     window: '1-12',
     segment,
