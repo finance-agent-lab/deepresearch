@@ -59,6 +59,16 @@ export function annualTradeColumns(headers: string[]) {
     return columns;
 }
 
+const pairedTrade = /^((?:19|20)\d{2}年)(数量|金额)\(([\p{L}]{1,8})\)及同比$/u;
+
+export function pairedTradeHeaders(headers: string[]) {
+  return (
+    headers.length > 1 &&
+    headers[0].endsWith('贸易') &&
+    headers.slice(1).every((header) => pairedTrade.test(header))
+  );
+}
+
 // A report may put the direction in the first cell and each growth rate
 // in a separate column. Bind only explicitly named measures. The header
 // can supply a year and product, never the row's citations or any values.
@@ -66,6 +76,23 @@ export function tradeTableRow(headers: string[], cells: string[]) {
   const compact = (s: string) => s.replace(/[\s*]/g, '');
   const scope = compact(replaceCitations(headers[0], () => ''));
   if (!tradeHeading.test(scope + '|' + compact(cells[0]) + '|')) return;
+  // A comparison can print the year in each header and put the change in
+  // parentheses. Keep both claims with that cell's own source and year.
+  if (pairedTradeHeaders(headers) && !/\d/.test(scope)) {
+    return cells.slice(1).flatMap((cell, i) => {
+      const [, year, measure, unit] = headers[i + 1].match(pairedTrade)!;
+      const prefix = year + scope + ' | ' + cells[0] + ' | ' + measure;
+      const pair = cell.match(
+        /^([\d,.]+)\s*\(([+-]?\d+(?:\.\d+)?%)\)(\s*(?:\[\d+\]\s*)*)$/,
+      );
+      if (!pair || !decimal.test(pair[1])) return [prefix + cell];
+      const [, value, change, source] = pair;
+      return [
+        prefix + value + unit + ' ' + source,
+        prefix + '同比' + change + ' ' + source,
+      ];
+    });
+  }
   const bound = cells.map((cell, i) => {
     if (i === 0) return scope + ' | ' + cell;
     const measure = compact(headers[i]).match(

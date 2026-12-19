@@ -103,3 +103,34 @@ test('a cited trade heading supplies the year and commodity but never evidence f
   const headerOnly = separate.replaceAll(/(?<=[\d%]) \[1\]/g, '');
   assert.equal(check(headerOnly).length, 8);
 });
+
+test('annual levels and changes printed in one trade cell keep its own year, metric and citation', () => {
+  const compare = `| 集成电路贸易 | 2024年数量（亿个）及同比 | 2024年金额（亿元）及同比 | 2025年数量（亿个）及同比 | 2025年金额（亿元）及同比 |
+|---|---:|---:|---:|---:|
+| 进口 | 5492（+14.6%）[2] | 27445（+11.7%）[2] | 5917（+7.8%）[1] | 30355（+10.7%）[1] |`;
+  const prior = content
+    .split('\n\n')[1]
+    .replace('2025年', '2024年')
+    .replace('5917 | 7.8 | 30355 | 10.7', '5492 | 14.6 | 27445 | 11.7');
+  const check = createNumberAudit(
+    [content, prior].map((text) => ({
+      content: text,
+      metadata: { evidenceType: 'excerpt', url: 'https://example.gov.cn' },
+    })),
+    '集成电路贸易',
+    true,
+  );
+  assert.deepEqual(check(compare), []);
+  for (const [from, to] of [
+    ['2024年', '2025年'],
+    ['进口', '出口'],
+    ['数量', '金额'],
+    ['亿个', '亿块'],
+    ['14.6%', '11.7%'],
+    ['+7.8%', '-7.8%'],
+    ['[2]', '[1]'],
+    ['[2]', ''],
+    ['集成电路', '汽车'],
+  ])
+    assert.ok(check(compare.replace(from, to)).length, from + ' → ' + to);
+});

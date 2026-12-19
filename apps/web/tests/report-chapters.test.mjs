@@ -213,6 +213,7 @@ async function study({
   extraContext = '',
   tableCase = false,
   disputed = '',
+  nextDispute = '',
   draftState,
   interruptAt,
 } = {}) {
@@ -402,7 +403,15 @@ async function study({
         assert.match(prompt, /拿不到最终合同/);
         yield {
           contentChunk:
-            '## 风险\n\n尚未安排验收[1]（PDF 第 5 页）。尚无验收时间表时，收入确认与回款的时点都不能由中标日期推算。应进一步核对客户的交货安排及其与合同付款义务之间的联系。\n\n即使客户按时签约，生产准备、发货、验收和付款之间也可能存在明显时间差。若后续取得客户签收记录却始终缺少验收单，应检查合同中付款是否以验收为前提。若客户采用预付款，则应重新评估回款风险，不能直接按项目延误的时长推算现金缺口。\n\n## 免责声明\n\n仅供研究。',
+            '## 风险\n\n尚未安排验收[1]（PDF 第 5 页）。尚无验收时间表时，收入确认与回款的时点都不能由中标日期推算。应进一步核对客户的交货安排及其与合同付款义务之间的联系。\n\n即使客户按时签约，生产准备、发货、验收和付款之间也可能存在明显时间差。若后续取得客户签收记录却始终缺少验收单，应检查合同中付款是否以验收为前提。若客户采用预付款，则应重新评估回款风险，不能直接按项目延误的时长推算现金缺口。' +
+            (nextDispute &&
+            (nextDispute === 'persistent' ||
+              !messages
+                .at(-1)
+                .content.includes('Reconcile the complete assigned group'))
+              ? '\n\n客户预付款为65432万元 [1]（PDF 第 5 页）。'
+              : '') +
+            '\n\n## 免责声明\n\n仅供研究。',
         };
       }
     },
@@ -1726,5 +1735,31 @@ test('a misplaced citation can be repeated on the exact numerical sentence only 
       result?.content,
       replacement === corrected ? corrected : undefined,
     );
+  }
+});
+
+test('two disputed groups can be reconciled independently without streaming a failed second correction', async () => {
+  for (const nextDispute of ['corrected', 'persistent']) {
+    const { stream, calls } = await study({
+      disputed: 'corrected',
+      nextDispute,
+      onReview(request, decision) {
+        if (request.paragraphs) return { edits: [] };
+        return decision;
+      },
+    });
+    if (nextDispute === 'corrected') {
+      const saved = await Array.fromAsync(stream);
+      assert.equal(saved.length, 1);
+      assert.doesNotMatch(saved[0].contentChunk, /12345|65432/);
+      assert.match(saved[0].contentChunk, /若客户采用预付款/);
+      assert.equal(calls.at(-1), 'editor');
+    } else {
+      await assert.rejects(stream.next(), /Report verification failed/);
+      assert.ok(!calls.includes('editor'));
+    }
+    assert.equal(calls.filter((v) => v === '市场现状').length, 3);
+    assert.equal(calls.filter((v) => v === '风险').length, 3);
+    assert.equal(calls.filter((v) => v === 'correction').length, 2);
   }
 });

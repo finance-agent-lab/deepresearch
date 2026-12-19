@@ -19,11 +19,13 @@ import {
   annualBulletinCells,
   annualTradeColumns,
   matchesTradeTable,
+  pairedTradeHeaders,
   statisticalCells,
   statisticalWindow,
   tradeTableRow,
 } from './statisticalTables.ts';
 import { monthlyTradeComparison, tradeNarrative } from './tradeNarrative.ts';
+import { volumeRowProduct, volumeTableRows } from './productVolumes.ts';
 import { evidencePassages } from '../../utils/pdfEvidence.ts';
 import {
   withoutFences,
@@ -393,7 +395,12 @@ function* sentences(markdown: string) {
           )?.[1];
         return name && metricBefore(name) ? name : '';
       });
-      if (horizontal || labels.some(Boolean) || metrics.some(Boolean)) {
+      if (
+        horizontal ||
+        labels.some(Boolean) ||
+        metrics.some(Boolean) ||
+        pairedTradeHeaders(cells)
+      ) {
         flows = horizontal;
         headers = cells;
         units = labels;
@@ -404,6 +411,11 @@ function* sentences(markdown: string) {
           // financial column. Keep its metric with both monetary amounts.
           if (changes[i] && /^(?:由|从)(?:上年同期|去年同期|上期)/.test(cell))
             return changes[i] + cell;
+          if (
+            changes[i] &&
+            /^(?:增长|上升|增加|下降|下滑|减少)\s*\d+(?:\.\d+)?%/.test(cell)
+          )
+            return changes[i] + '同比' + cell;
           if (metricBefore(headers[i]) && /^同比[+-]?\d/.test(cell))
             return headers[i] + cell;
           // Period labels can appear in either order in one cash-flow
@@ -464,8 +476,9 @@ function* sentences(markdown: string) {
             continue;
           }
         }
-        const trade = tradeTableRow(headers, bound);
-        if (trade) yield* trade;
+        const table =
+          tradeTableRow(headers, bound) ?? volumeTableRows(headers, bound);
+        if (table) yield* table;
         else if (
           cells.length > 2 &&
           !changes[0] &&
@@ -781,6 +794,7 @@ const segmentContext = (value: string) =>
   normalize(value)
     .replace(/\s/g, '')
     .toLowerCase()
+    .replace(/(?<=\d)毫米/g, 'mm')
     .replace(/(?:集成电路)?晶圆(?:制造)?代工/g, '晶圆代工');
 const segmentKey = (value: string) =>
   segmentContext(value).replace(/^(.{2,})业务$/, '$1');
@@ -1043,6 +1057,7 @@ export function createNumberAudit(
           issues,
         );
         const scope = strict ? claimContext(line) : {};
+        const product = strict ? volumeRowProduct(line) : undefined;
         const company =
           strict && !scope.issuer && /经营(?:活动(?:产生的)?)?现金流/.test(line)
             ? line.match(
@@ -1065,6 +1080,17 @@ export function createNumberAudit(
             if (!part.keys.has(key)) return false;
             const observations = part.observations.get(key);
             const context = segmentContext(prefix ?? '');
+            if (product)
+              return observations?.some(
+                (item) =>
+                  item.segment === segmentKey(product) &&
+                  !!claim.year &&
+                  !!item.year &&
+                  !!item.metric &&
+                  item.metric === claim.metric &&
+                  (!claim.column || item.column === claim.column) &&
+                  compatibleScope(claim, item),
+              );
             // Resolve overlapping product names by the last complete label,
             // preferring the longer one when two end at the same position.
             let segment = '',

@@ -3,6 +3,7 @@ import { evidencePassages } from '../../utils/pdfEvidence.ts';
 import { scalePattern } from '../../utils/measurement.ts';
 import { claimContext, timeWindow } from './claimContext.ts';
 import { financialSegments, reportPeriod } from './financialSegments.ts';
+import { wrappedVolumeRow } from './productVolumes.ts';
 
 export type FinancialCell = {
   partIndex: number;
@@ -340,6 +341,35 @@ function quarterlyDisclosures(
       panel = undefined;
       continue;
     }
+    // A complete dated sentence in the reasons column can wrap inside
+    // “个百分点”. Never turn the panel's percentage column into points.
+    if (
+      scope === 'audit' &&
+      panel === 'change' &&
+      issuer &&
+      indices[i] === indices[i + 1] &&
+      /^百分点[。；;]$/.test(lines[i + 1])
+    ) {
+      const change = row.match(
+        /^(前三季度|上半年|第[一二三四]季度)[，,]\s*公司(毛利率|净利率|营业利润率)同比(提升|上升|增加|下降|减少|降低)\s*(\d+(?:\.\d+)?)\s*个$/,
+      );
+      const window = change && timeWindow(change[1]);
+      if (change && window?.endsWith('-' + endMonth))
+        output.push({
+          row,
+          partIndex: indices[i],
+          issuer,
+          year,
+          tableId,
+          continued: true,
+          metric: change[2],
+          label: '同比增减',
+          period: year + '-' + window + '月',
+          value: (/下降|减少|降低/.test(change[3]) ? '-' : '') + change[4],
+          unit: '个百分点',
+        });
+      continue;
+    }
     const [name, value, prior, ...rest] = split(row);
     if (!number.test(value)) continue;
     const origin = { row, partIndex: indices[i], issuer, tableId };
@@ -515,12 +545,14 @@ function filingContinuation(
   // A split heading is admissible only within one native excerpt.
   const start = before
     .slice(0, stop)
-    .findLastIndex((line) =>
-      compact(line).startsWith(interim ? '项目名称' : '单位:'),
+    .findLastIndex(
+      (line) =>
+        compact(line).startsWith('单位:') ||
+        (!!interim && compact(line).startsWith('项目名称')),
     );
   if (start < 0 || stop - start > 60) return;
   const rows: FinancialCell[] = [];
-  if (interim) {
+  if (interim && compact(before[start]).startsWith('项目名称')) {
     const end = wrappedEnd(before, start, changeHeading);
     if (end === undefined) return;
     const tail = before.slice(end + 1, stop);
@@ -573,7 +605,10 @@ function filingContinuation(
   )?.[1];
   if (!unit || start + 1 >= stop) return;
   const names = split(before[start + 1]);
-  const wrapped = wrappedColumns(names, before, start + 1);
+  const wrapped = interim
+    ? quarterlyColumns(before, start + 1)
+    : wrappedColumns(names, before, start + 1);
+  if (interim && !wrapped) return;
   const labels = wrapped?.header ?? columns(names);
   const first = (wrapped?.end ?? start + 1) + 1;
   const prior = String(Number(year) - 1);
@@ -582,7 +617,8 @@ function filingContinuation(
   if (
     !labels ||
     first >= stop ||
-    (!analysis &&
+    (!interim &&
+      !analysis &&
       labels.join('|') !==
         [year + '年', prior + '年', '本年比上年增减(%)', earlier + '年'].join(
           '|',
@@ -624,6 +660,30 @@ function filingContinuation(
     fragment += name;
     if (!metrics.some((m) => m.startsWith(fragment))) return;
     if (!values.length) continue;
+    // The two quarterly cells are explicitly unavailable. Only carry the
+    // printed cumulative pair under the complete four-column heading.
+    if (interim) {
+      if (
+        fragment !== operatingCash ||
+        values.length !== 4 ||
+        values[0] !== '不适用' ||
+        values[1] !== '不适用' ||
+        !number.test(values[2]) ||
+        !number.test(values[3])
+      )
+        return;
+      for (const j of [2, 3])
+        rows.push({
+          ...origin,
+          row: after[i],
+          metric: fragment,
+          label: labels[j],
+          period: year + '-1-' + interim.endMonth + '月',
+          value: values[j],
+          unit: j === 3 ? '%' : unit,
+        });
+      return { title, previousFolio, start, stop, end: i + 1, rows };
+    }
     if (
       !metrics.includes(fragment) ||
       values.length !== labels.length ||
@@ -711,8 +771,9 @@ export function* filingContinuations(
       parts.slice(first, previous + 1).some(
         (p) =>
           p.needsReview ||
-          p.text.split('\n').some((line) => {
+          p.text.split('\n').some((line, i, lines) => {
             const text = compact(line);
+            if (i && compact(lines[i - 1]) + text === pair.title) return false;
             return (
               text !== pair.title &&
               (reportPeriod(text) || quarterHeading(text))
@@ -753,10 +814,12 @@ function productVolumes(
   }
   const cells: FinancialCell[] = [];
   for (; j < lines.length; j++) {
+    const wrapped = wrappedVolumeRow(lines, j, quantityUnit);
+    if (wrapped) j = wrapped.end;
     const row = lines[j];
-    const [segment, unit, ...amounts] = row.includes('|')
-      ? split(row)
-      : row.split(/\s+/).map(compact);
+    const [segment, unit, ...amounts] =
+      wrapped?.fields ??
+      (row.includes('|') ? split(row) : row.split(/\s+/).map(compact));
     if (
       amounts.length !== metrics.length * 2 ||
       !/^[\p{L}\d·()/-]{1,60}$/u.test(segment) ||
