@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { selectReportFigures } from '../src/lib/agents/search/reportFigures.ts';
 import { createNumberAudit } from '../src/lib/agents/search/reportAudit.ts';
 
 // These three rows share one citation in the annual bulletin. Direction,
@@ -209,4 +210,143 @@ test('a broad monthly bulletin keeps the earlier product only for local ranking 
     { ...metadata, query: '国家统计局 2026年 规模以上工业生产 产量表' },
   ])
     assert.equal(statisticalReadingQuery(item, history), item.query);
+});
+
+test('value-added release titles retain a same-month product in the excerpt without changing the provider query', async () => {
+  const { statisticalReadingQuery, webTableExtract } =
+    await import('../src/lib/agents/search/researcher/actions/search/webQuality.ts');
+  const { readEvidence } =
+    await import('../src/lib/agents/search/researcher/actions/search/evidence.ts');
+  const { evidenceContext } =
+    await import('../src/lib/agents/search/evidence.ts');
+  const query = '国家统计局 2026年11月份规模以上工业增加值 主要产品产量';
+  const title = '2026年11月份规模以上工业增加值增长4.6%';
+  const release = source('', {
+    query,
+    title,
+    url: 'https://example.gov/releases',
+  });
+  const targeted = '国家数据 2026年11月 主要工业产品产量 动力电池 累计增长';
+  const history = [
+    '2026年11月 钢材 产量',
+    targeted,
+    '2026年11月 工业增加值 主要产品产量 本月止累计',
+    '2026年10月 钢材 产量',
+  ];
+  const read = (q) =>
+    statisticalReadingQuery({ ...release.metadata, query: q }, history);
+  assert.equal(read(query), query + ' ' + targeted);
+  const lines = [
+    '2026年11月份规模以上工业生产主要数据',
+    '指标 | 11月 | 1—11月',
+    '绝对量 | 同比增长 （%） | 绝对量 | 同比增长 （%）',
+    '规模以上工业增加值 | … | 4.6 | … | 5.2',
+    '钢材（万吨） | 100 | 5 | 2000 | 6',
+    '动力电池（亿块） | 62 | -1.2 | 861 | 2.1',
+  ];
+  const explicit = query + ' 钢材';
+  assert.equal(read(explicit), explicit);
+  const selected = webTableExtract([...lines], read(explicit), 160);
+  assert.ok(selected.includes(lines[4]));
+  assert.doesNotMatch(selected, /动力电池/);
+  const page = { title, content: ['前言'.repeat(500), ...lines].join('\n') };
+  const record = await readEvidence(
+    release,
+    async () => page,
+    4000,
+    read(query),
+  );
+  assert.equal(record.metadata.query, query);
+  const snippet = JSON.parse(evidenceContext([record], 320)).content;
+  assert.match(snippet, /^\[网页 第 2 段\]/);
+  assert.match(snippet, /同表 \[网页 第 7 段\]/);
+  const check = createNumberAudit(
+    [{ ...record, content: snippet }],
+    query,
+    true,
+  );
+  const claim = '2026年1—11月动力电池产量为861亿块，同比增长2.1% [1]。';
+  assert.deepEqual(check(claim), []);
+  assert.deepEqual(check(claim.replace('1—11月', '11月')), ['861亿块', '2.1%']);
+  assert.deepEqual(check(claim.replace('亿块', '亿个')), ['861亿个']);
+});
+
+test('annual charts require exact bulletin rows, years, flows and original scales', () => {
+  const previous = source(
+    production
+      .replace('2025年', '2024年')
+      .replace('4842.8', '4514.2')
+      .replace('10.9', '22.2'),
+    {
+      title: '中华人民共和国2024年国民经济和社会发展统计公报',
+      url: 'https://www.stats.gov.cn/previous',
+    },
+  );
+  const levels = {
+    title: '2024年与2025年中国规模以上工业集成电路产量',
+    type: 'bar',
+    groupIndex: 1,
+    metric: '集成电路',
+    unit: '亿块',
+    points: [
+      { label: '2024年', value: 4514.2, sourceIndex: 1, passageIndex: 1 },
+      { label: '2025年', value: 4842.8, sourceIndex: 2, passageIndex: 1 },
+    ],
+  };
+  const trade = {
+    ...levels,
+    title: '2025年中国集成电路进口与出口金额',
+    unit: '亿元',
+    points: [
+      { label: '进口', value: 30355, sourceIndex: 2, passageIndex: 3 },
+      { label: '出口', value: 14442, sourceIndex: 2, passageIndex: 2 },
+    ],
+  };
+  const check = (figures, first = previous) =>
+    selectReportFigures({ figures }, [first, source(bulletin)], 1);
+  const { accepted, rejected } = check([levels, trade]);
+  assert.deepEqual(rejected, []);
+  assert.deepEqual(
+    accepted.map((f) => f.sourceIndices),
+    [[1, 2], [2]],
+  );
+  assert.deepEqual(accepted[1].data.series[0].data, [30355, 14442]);
+  const wrong = (f, patch) => ({
+    ...f,
+    points: [{ ...f.points[0], ...patch }, f.points[1]],
+  });
+  for (const invalid of [
+    wrong(levels, { sourceIndex: 2 }),
+    wrong(levels, { label: '2023年' }),
+    wrong(levels, { value: 22.2 }),
+    { ...levels, unit: '亿个' },
+    { ...levels, title: levels.title.replace('产量', '进口量') },
+    { ...trade, title: trade.title.replace('2025', '2024') },
+    { ...trade, title: trade.title.replace('金额', '数量') },
+    { ...trade, metric: '手机' },
+    wrong(trade, { passageIndex: 2 }),
+    wrong(trade, { label: '出口', value: 14442 }),
+    wrong(trade, { value: 5917 }),
+    {
+      ...trade,
+      points: trade.points.map((p, i) => ({
+        ...p,
+        label: i ? '进口' : '出口',
+      })),
+    },
+  ])
+    assert.equal(check([invalid]).accepted.length, 0);
+  for (const patch of [
+    { method: 'ocr' },
+    { url: 'https://other.example.cn/year' },
+    { title: '省级统计公报' },
+    { unverified: true },
+  ])
+    assert.equal(
+      check(
+        [levels],
+        source(previous.content, { ...previous.metadata, ...patch }),
+      ).accepted.length,
+      0,
+    );
 });

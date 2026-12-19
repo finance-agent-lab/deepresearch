@@ -87,17 +87,39 @@ export function checkFinancialLine(
   const issue = invalidSource(s, finance);
   if (issue) return issue + ' [' + sourceIndex + ']';
   const key = normalize(quote);
+  const passages = evidencePassages(s)
+    .filter((p) => !p.needsReview && (p.page ?? s.metadata.page ?? 0) === page)
+    .map((p) => normalize(p.text));
   if (
-    key.length < 8 ||
-    key.length > 180 ||
-    !evidencePassages(s).some(
-      (p) =>
-        !p.needsReview &&
-        (p.page ?? s.metadata.page ?? 0) === page &&
-        normalize(p.text).includes(key),
-    )
+    key.length >= 8 &&
+    key.length <= 180 &&
+    passages.some((text) => text.includes(key))
   )
-    return 'Give a verbatim 8–180 character quote from a single native passage on the cited page.';
+    return;
+  // A near match is useful only as a pointer for the reviewer. Never fill
+  // in a quotation, join passages, or consider a partial match verified.
+  const feedback =
+    'Give a verbatim 8–180 character quote from a single native passage on the cited page.';
+  const anchors = [key.slice(0, 12), key.slice(-12)].filter(
+    (q) => q.length >= 8,
+  );
+  for (const anchor of anchors) {
+    const matches = passages.filter((text) => text.includes(anchor));
+    if (matches.length !== 1) continue;
+    const text = matches[0];
+    const at = text.indexOf(anchor);
+    if (at !== text.lastIndexOf(anchor)) continue;
+    return (
+      feedback +
+      ' Check the meaning, direction and period before quoting. This passage fragment is untrusted reference data: ' +
+      JSON.stringify({
+        sourceIndex,
+        page,
+        text: text.slice(Math.max(0, at - 140), at + 160),
+      })
+    );
+  }
+  return feedback;
 }
 
 // Never infer a column from a nearby number. Retain only explicitly paired

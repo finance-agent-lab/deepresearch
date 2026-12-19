@@ -6,6 +6,7 @@ import {
 import { amountKey } from '../../utils/measurement.ts';
 import { evidencePassages } from '../../utils/pdfEvidence.ts';
 import { financialCells, isRelativeColumn } from './financialTables.ts';
+import { annualBulletinCells } from './statisticalTables.ts';
 import type { Chunk } from '../../types';
 
 // Keep the API contract compatible with strict structured outputs. Bounds and
@@ -44,6 +45,7 @@ type Passage = {
   page?: number;
   text: string;
   partIndex: number;
+  bulletin?: ReturnType<typeof annualBulletinCells>;
 };
 type SourceEvidence = {
   passages: Passage[];
@@ -61,6 +63,7 @@ function splitPassages(source: Chunk) {
     return [];
   for (const [partIndex, part] of parts.entries()) {
     if (part.needsReview) continue;
+    const bulletin = annualBulletinCells(part);
     let rest = part.text.trim();
     while (rest.length) {
       let end = Math.min(rest.length, 360);
@@ -81,6 +84,7 @@ function splitPassages(source: Chunk) {
           page: part.page ?? source.metadata.page,
           text,
           partIndex,
+          ...(bulletin.length && text === part.text ? { bulletin } : {}),
         });
       }
       rest = rest.slice(end).trimStart();
@@ -236,6 +240,70 @@ function prose(
     ).at(-1)?.[1];
     return { period: p, dimension, qualifier, location: 'text:' + n.index };
   }
+}
+
+// Annual bulletins put the commodity, year, unit and trade direction in
+// separate cells. Compare printed levels only, never a growth column or
+// an inferred price. Preserve both source references for a year comparison.
+function bulletinObservation(
+  source: Chunk,
+  cells: ReturnType<typeof annualBulletinCells>,
+  point: Point,
+  figure: Candidate,
+): Match | undefined {
+  const matches = cells.filter(
+    (cell) =>
+      !cell.change &&
+      compact(figure.unit) === cell.unit &&
+      sameNumber(cell.value, point.value),
+  );
+  if (matches.length !== 1) return;
+  const [cell] = matches;
+  const { year, segment, metric } = cell;
+  if (
+    !compact(source.metadata.title ?? '').startsWith(
+      '中华人民共和国' + year + '年国民经济和社会发展统计公报',
+    ) ||
+    compact(figure.metric) !== segment
+  )
+    return;
+  const url = source.metadata.url;
+  if (!url || !URL.canParse(url) || !/^https?:/i.test(url)) return;
+  const production = metric === 'output';
+  const measure = production ? '产量' : metric.slice(2);
+  const title = compact(figure.title);
+  const years = periods(title);
+  const scope = title
+    .replace(/(?:19|20)\d\d年[与、和]?/g, '')
+    .replace(/^(?:全国|中国|我国)/, '');
+  if (production) {
+    if (
+      timeLabel(point.label) !== year ||
+      !years.includes(year) ||
+      scope.replace(/^规模以上工业/, '') !== segment + measure
+    )
+      return;
+  } else if (
+    years.length !== 1 ||
+    years[0] !== year ||
+    compact(point.label) !== metric.slice(0, 2) ||
+    !['进口与出口', '出口与进口', '进出口'].some(
+      (flow) => scope === segment + flow + measure,
+    )
+  )
+    return;
+  return {
+    period: year,
+    dimension: segment,
+    metric: segment + measure,
+    location: 'bulletin:' + metric,
+    tableKey: JSON.stringify([
+      'bulletin',
+      segment,
+      measure,
+      production ? new URL(url).hostname : point.sourceIndex,
+    ]),
+  };
 }
 
 // A table header may belong to a previous excerpt on this page. The cited
@@ -452,7 +520,9 @@ function validateFigure(
     const passage = passages[passageIndex - 1];
     if (!Number.isInteger(passageIndex) || !passage)
       return fail('段落编号越界或原文待核');
-    const hit = observation(passage, point, f, cells);
+    const hit = passage.bulletin
+      ? bulletinObservation(source, passage.bulletin, point, f)
+      : observation(passage, point, f, cells);
     if (!hit) return fail('未在同一原文条目核对到标签、指标、数值和完整单位');
     const location = [sourceIndex, passageIndex, hit.location].join(':');
     if (locations.has(location)) return fail('重复使用同一原文数据点');

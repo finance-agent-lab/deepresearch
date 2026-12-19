@@ -68,6 +68,14 @@ export function statisticalRelease(metadata: Chunk['metadata']) {
   );
 }
 
+// Monthly production release titles often include “增加值” and “累计”.
+// Their word fragments are indicators, not the product to select in the grid.
+function productionTopics(query: string) {
+  return topicWords(
+    query.replace(/增加值|(?:本月止)?累计|同比增速|相关数据|附表|表格/g, ' '),
+  );
+}
+
 // Broad publication searches may omit the product in the preceding targeted
 // query. Use that subject only for local excerpt ranking, never for a new
 // provider request or as evidence of the row's units or observation period.
@@ -76,7 +84,8 @@ export function statisticalReadingQuery(
   prior: string[],
 ) {
   const query = metadata.query ?? '';
-  if (!statisticalRelease(metadata) || topicWords(query).length) return query;
+  if (!statisticalRelease(metadata) || productionTopics(query).length)
+    return query;
   const period = query.match(/(?:19|20)\d{2}年\s*\d{1,2}月/);
   if (!period || !/产量/.test(query)) return query;
   const month = period[0].replace(/\s/g, '');
@@ -85,7 +94,7 @@ export function statisticalReadingQuery(
     if (
       /产量/.test(search) &&
       search.replace(/\s/g, '').includes(month) &&
-      topicWords(search).length
+      productionTopics(search).length
     )
       return query + ' ' + search;
   }
@@ -459,7 +468,8 @@ export function webTableExtract(
   query: string,
   budget: number,
 ) {
-  const words = topicWords(query);
+  const products = /产量/.test(query) ? productionTopics(query) : [];
+  const words = products.length ? products : topicWords(query);
   if (!words.length) return '';
   const matches: {
     head: number;

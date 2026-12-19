@@ -1642,3 +1642,84 @@ test('an explicit table blocker can restore only the unverified cell and keeps i
       );
   }
 });
+
+test('one review retry identifies all bad quotes and edits while requiring exact evidence on every cited page', async () => {
+  for (const keepError of [false, true]) {
+    let attempts = 0;
+    const { stream } = await study({
+      onReview(_request, decision, messages) {
+        attempts++;
+        const first = decision.chapterChecks[0].finance;
+        const last = decision.chapterChecks[2].finance;
+        if (attempts === 1) {
+          first.quote = primary + '公司已全额收到合同款。';
+          last.quote = '提前完工。' + counter;
+          decision.edits.push({
+            line: decision.chapterChecks[0].line,
+            reason: '核对金额。',
+            replacement: '中标金额为98765亿元 [1]（PDF 第 2 页）。',
+          });
+        } else {
+          const feedback = messages.at(-1).content;
+          assert.match(feedback, /Chapter 1, line /);
+          assert.match(feedback, /Chapter 3, line /);
+          assert.ok(feedback.includes(primary));
+          assert.ok(feedback.includes(counter.normalize('NFKC')));
+          assert.match(feedback, /98765亿元/);
+          if (keepError) last.quote = '提前完工。' + counter;
+        }
+        return decision;
+      },
+    });
+    if (keepError) await assert.rejects(stream.next(), /Invalid research plan/);
+    else assert.equal((await Array.fromAsync(stream)).length, 1);
+    assert.equal(attempts, 2);
+  }
+});
+
+test('a misplaced citation can be repeated on the exact numerical sentence only after source verification', async () => {
+  const evidence = '甲公司2025年营业收入为18亿元。';
+  const audit = createNumberAudit(
+    [{ content: evidence, metadata: { evidenceType: 'excerpt' } }],
+    '企业经营',
+    true,
+  );
+  const draft = evidence + '尚不能确认回款进度 [1]。';
+  const corrected = draft.replace('亿元。', '亿元 [1]。');
+  assert.deepEqual(audit(draft), ['18亿元']);
+  for (const replacement of [
+    corrected,
+    corrected.replace('18亿元', '19亿元'),
+    corrected.replace('2025年', '2024年'),
+    draft,
+  ]) {
+    const llm = {
+      async generateObject({ messages }) {
+        const [line] = JSON.parse(messages[1].content).paragraphs;
+        assert.equal(line.missingCitationOnly, true);
+        assert.match(messages[0].content, /missingCitationOnly=true/);
+        return {
+          edits: [
+            {
+              line: line.line,
+              replacement,
+              reason: '在原金额句中补入对应的原文引注。',
+            },
+          ],
+        };
+      },
+    };
+    const result = await repairClaims(
+      { config: { llm }, followUp: '企业经营' },
+      draft,
+      evidence,
+      audit,
+      audit(draft),
+      audit,
+    );
+    assert.equal(
+      result?.content,
+      replacement === corrected ? corrected : undefined,
+    );
+  }
+});
