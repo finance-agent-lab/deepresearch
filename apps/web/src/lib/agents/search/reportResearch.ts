@@ -1,6 +1,7 @@
 import {
   financialResearch,
   additionalSeries,
+  productionRelease,
   financeInstructions,
   published,
 } from './financialResearch.ts';
@@ -625,7 +626,15 @@ export async function researchReport(
     requests.push(collect(name, { queries: first }));
   await run(requests);
   if (primary && mode !== 'speed') {
-    const next = cleanQueries(planned, seen);
+    // Stay inside the existing three-query batch. The displaced question
+    // remains in the queue for coverage review.
+    const release =
+      finance && primary === 'web_search' && mode === 'quality'
+        ? productionRelease(finance, first, batches.flat())
+        : undefined;
+    const next = cleanQueries(planned, seen, release ? 2 : 3);
+    if (release)
+      next.push(...cleanQueries([release, ...planned], seen, 3 - next.length));
     if (next.length) {
       round++;
       traceEvent('report.queries', { round, queries: next });

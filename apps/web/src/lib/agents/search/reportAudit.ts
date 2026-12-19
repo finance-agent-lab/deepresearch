@@ -94,6 +94,11 @@ function metricBefore(prefix: string) {
   if (/(?:研发费用|R&D expense[s]?)$/i.test(label)) return 'research_expense';
   if (/(?:营业成本|主营业务成本|代工成本|cost of sales)$/i.test(label))
     return 'cost_of_sales';
+  if (/折旧[及与]摊销(?:合计|总额)?(?:也?由)?$/.test(label))
+    return 'depreciation_and_amortization';
+  if (/(?:息税折旧及摊销前利润|EBITDA)$/i.test(label)) return 'ebitda';
+  if (/折旧(?:额|费用)?(?:也?由)?$/.test(label)) return 'depreciation';
+  if (/摊销(?:额|费用)?(?:也?由)?$/.test(label)) return 'amortization';
   if (/(?:销售费用|selling expenses?)$/i.test(label)) return 'selling_expense';
   if (/(?:管理费用|administrative expenses?)$/i.test(label))
     return 'administrative_expense';
@@ -569,7 +574,13 @@ function matchesRestatement(
       (pair[3] && pair[3] !== item.restated.prior))
   )
     return false;
-  if ((pair ? metricBefore(pair[1]) : claim.metric) !== item.metric)
+  // “营收较调整后的上年同期增长” inserts the basis between the
+  // metric and the change verb. Require the complete comparator here.
+  const adjusted = local.match(
+    /^(.+?)(?:较|比)(?:重述|调整)后的?(?:上年|去年)同期(?:增长|下降|增加|减少)$/,
+  );
+  const subject = pair?.[1] ?? adjusted?.[1];
+  if ((subject ? metricBefore(subject) : claim.metric) !== item.metric)
     return false;
   if (item.column === 'current') {
     if (claim.column && claim.column !== 'current') return false;
@@ -581,8 +592,10 @@ function matchesRestatement(
       return false;
   } else if (
     claim.column !== 'change' ||
-    !/(?:同比|比上年同期)/.test(local) ||
-    !/(?:重述后|调整后|经(?:追溯)?(?:重述|调整)|按重述口径)/.test(text)
+    (!adjusted && !/(?:同比|比上年同期)/.test(local)) ||
+    !/(?:重述后|调整后|经(?:追溯)?(?:重述|调整)|按重述口径|(?:^|[,;|])按(?:人民币)?(?:合并)?(?:报表的?)?重述同期口径,)/.test(
+      text,
+    )
   )
     return false;
   // A separately stated period in the opening qualification still applies.

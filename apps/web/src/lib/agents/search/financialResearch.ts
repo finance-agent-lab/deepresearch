@@ -203,6 +203,41 @@ export function additionalSeries(finance: Finance, queries: string[]) {
   if (!queries.some((q) => key(q) === expected)) return target;
 }
 
+// A product search can find only syndicated copies, including mistranscribed
+// rates. Look up the original monthly release by publication title, using
+// only the month of an already-issued public industrial-production query.
+export function productionRelease(
+  finance: Finance,
+  sent: string[],
+  results: Chunk[],
+) {
+  const supply = sent.filter(
+    (q) =>
+      /国家统计局/.test(q) &&
+      /产量/.test(q) &&
+      /工业|(?:亿|万|千)(?:块|片|台|辆|吨|件|套|千瓦时)/.test(q) &&
+      !/公司|年报|农业|粮食|畜牧|渔业|水产/.test(q),
+  );
+  const target = currentSeries(finance, supply);
+  const month = target?.match(/^((?:19|20)\d{2}年\d{1,2}月) /)?.[1];
+  if (!month || !supply.some((q) => q.replace(/\s/g, '').includes(month)))
+    return;
+  if (
+    sent.some((q) => q.includes(month) && /规模以上工业增加值/.test(q)) ||
+    results.some(
+      ({ metadata: m, content }) =>
+        m.evidenceType === 'excerpt' &&
+        !m.unverified &&
+        URL.canParse(m.url) &&
+        /(?:^|\.)stats\.gov\.cn$/i.test(new URL(m.url).hostname) &&
+        content.includes(month + '份规模以上工业生产主要数据') &&
+        /同表 \[网页 第 \d+ 段\]\n[^|\n]+[（(][^|\n]+[）)]\s*\|/.test(content),
+    )
+  )
+    return;
+  return '国家统计局 ' + month + '份规模以上工业增加值 主要产品产量';
+}
+
 export function published(source: Chunk) {
   const m = source.metadata;
   if (m.fileId) return;

@@ -4,6 +4,7 @@ import {
   financialResearch,
   currentSeries,
   additionalSeries,
+  productionRelease,
   published,
   financeInstructions,
 } from '../src/lib/agents/search/financialResearch.ts';
@@ -295,4 +296,39 @@ test('match Q3 and nine-month revenue to cash only on the same native table, inc
     table.replace('甲公司', '[OCR 待核]\n甲公司'),
   ])
     assert.deepEqual(compare(bad), []);
+});
+
+test('only unresolved current industrial queries seek the original release and reveal no topic in the extra query', () => {
+  const sent = ['国家统计局 2026年11月 电池产量 万只 规模以上工业 累计同比'];
+  const release = '国家统计局 2026年11月份规模以上工业增加值 主要产品产量';
+  const current = {
+    ...original,
+    content: original.content
+      .replaceAll('12月', '11月')
+      .replace('2025', '2026'),
+  };
+  assert.equal(productionRelease(mandate, sent, [original]), release);
+  assert.equal(productionRelease(mandate, sent, [current]), undefined);
+  assert.equal(
+    productionRelease(mandate, sent, [
+      {
+        ...current,
+        metadata: { ...metadata, url: 'https://stats.gov.cn.example.org/' },
+      },
+    ]),
+    release,
+  );
+  assert.equal(productionRelease(mandate, [...sent, release], []), undefined);
+  assert.equal(
+    productionRelease({ ...mandate, current: false }, sent, []),
+    undefined,
+  );
+  for (const q of [
+    base,
+    '国家统计局 2026年10月 电池产量 万台',
+    '国家统计局 2026年11月 农业粮食产量 万吨',
+    '国家统计局 2026年11月 乘用车销量 万辆',
+    '2026年11月 工业产量 企业公告',
+  ])
+    assert.equal(productionRelease(mandate, [q], []), undefined);
 });

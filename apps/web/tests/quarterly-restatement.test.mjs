@@ -40,6 +40,35 @@ const basis = '按重述后的上年同期比较，';
 const claims =
   '当季营业收入同比增长13.95%，前三季度营业收入同比增长14.06%，当季利润总额同比增长227.54%';
 
+test('a restated basis can introduce the quarter or intervene between revenue and growth', () => {
+  const opening =
+    '按人民币合并报表的重述同期口径，甲公司2026年第三季度单季营业收入同比增长13.95%';
+  const inline = '甲公司第三季度单季合并营业收入较调整后的上年同期增长13.95%';
+  for (const value of [
+    opening,
+    inline,
+    inline + '，该增幅不是前三季度累计增幅',
+    '2026年前三季度营业收入较重述后的上年同期增长14.06%',
+  ])
+    assert.deepEqual(check(cite(value)), []);
+  for (const invalid of [
+    opening.replace('按人民币', '未按人民币'),
+    opening.replace('重述同期', '原同期'),
+    opening.replace('13.95%', '14.06%'),
+    inline.replace('13.95%', '14.06%'),
+    inline.replace('第三季度单季', '前三季度累计'),
+    inline.replace('第三季度单季', '第二季度单季'),
+    inline.replace('调整后', '调整前'),
+    inline.replace('调整后', '未经调整后'),
+    inline.replace('上年同期', '上季度'),
+    inline.replace('增长', '下降'),
+    inline.replace('合并营业收入', '利润总额'),
+    inline.replace('甲公司', '乙公司'),
+  ])
+    assert.ok(check(cite(invalid)).length, invalid);
+  assert.ok(check(cite(inline, 4)).length);
+});
+
 test('restated quarterly and cumulative YoY columns retain the comparator and metric', () => {
   const cells = financialCells(source(report), 'audit').filter(
     (c) => c.unit === '%',

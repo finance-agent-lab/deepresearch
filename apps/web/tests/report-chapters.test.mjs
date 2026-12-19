@@ -1056,7 +1056,7 @@ test('an open sector study reserves a recent official query and excludes future 
             return {
               ...plan,
               market: '电池行业销售收入 2024',
-              industry: '国家统计局 2024 电池 产量',
+              industry: '国家统计局 2024 工业 电池 产量',
               sections: ['供应量'],
               design: {
                 question: '电池供应量是否增长？',
@@ -1110,9 +1110,14 @@ test('an open sector study reserves a recent official query and excludes future 
   );
   assert.deepEqual(calls[0], [
     '电池行业销售收入 2024',
-    '国家统计局 2024 电池 产量',
-    '2025年3月 国家统计局 电池 产量 累计 同比',
+    '国家统计局 2024 工业 电池 产量',
+    '2025年3月 国家统计局 工业 电池 产量 累计 同比',
   ]);
+  assert.ok(
+    calls[1].includes('国家统计局 2025年3月份规模以上工业增加值 主要产品产量'),
+  );
+  assert.ok(calls.every((batch) => batch.length <= 3));
+  assert.equal(new Set(calls.flat()).size, calls.flat().length);
   assert.equal(result.report.finance.cutoff, '2025-04-16');
   assert.equal(result.searchFindings.length, 1);
   assert.doesNotMatch(JSON.stringify(result), /截止日后发布的资料/);

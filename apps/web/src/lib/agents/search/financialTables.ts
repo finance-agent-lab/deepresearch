@@ -888,6 +888,82 @@ function summaryIncome(
   );
 }
 
+// “上期数” alone does not identify the previous year's half. Require both
+// EBITDA totals to reconcile and match a dated 本报告期 / 上年同期 pair
+// from this issuer's own interim financial highlights.
+function interimDepreciation(
+  part: ReturnType<typeof evidencePassages>[number],
+  partIndex: number,
+  totals: Map<string, string>,
+): FinancialCell[] {
+  if (!part.page || part.needsReview || !part.text.includes('折旧及摊销'))
+    return [];
+  const lines = part.text.split('\n').map((s) => s.trim());
+  const title = compact(lines[0]);
+  const period = reportPeriod(title);
+  const issuer = claimContext(title).issuer;
+  const unit = compact(lines[4] ?? '').match(
+    /^单位:((?:千|万|百万|亿)?元)币种:人民币$/,
+  )?.[1];
+  if (
+    !issuer ||
+    !period?.firstHalf ||
+    !unit ||
+    title !== issuer + period.year + '年半年度报告' ||
+    compact(lines[1] ?? '').split('/')[0] !== String(part.page) ||
+    !/^[一二三四五六七八九十]+、非企业会计准则业绩指标说明$/.test(
+      compact(lines[2] ?? ''),
+    ) ||
+    compact(lines[3] ?? '') !== '√适用□不适用' ||
+    split(lines[5] ?? '').join('|') !== '本期数|上期数'
+  )
+    return [];
+  const labels = [
+    '会计指标:净利润',
+    '调整项目:利息费用',
+    '调整项目:折旧及摊销',
+    '调整项目:所得税费用',
+    '非企业会计准则财务指标:息税折旧及摊销前利润',
+  ];
+  const rows = labels.map((_, i) => split(lines[6 + i] ?? ''));
+  if (
+    !rows.every(
+      ([label, ...amounts], i) =>
+        label === labels[i] &&
+        amounts.length === 2 &&
+        amounts.every(
+          (v) => number.test(v) && !v.includes('.') && v.length <= 32,
+        ),
+    )
+  )
+    return [];
+  if (
+    totals.get([issuer, period.year, unit].join('|')) !==
+    rows[4].slice(1).join('|')
+  )
+    return [];
+  for (const col of [1, 2]) {
+    const amounts = rows.map((r) => BigInt(r[col].replace(/,/g, '')));
+    if (amounts[0] + amounts[1] + amounts[2] + amounts[3] !== amounts[4])
+      return [];
+  }
+  return ['本期数', '上年同期数'].map((label, i) => {
+    const year = String(Number(period.year) - i);
+    return {
+      partIndex,
+      row: lines[8],
+      metric: '折旧及摊销',
+      label,
+      value: rows[2][i + 1],
+      unit,
+      year,
+      period: year + '-1-6月',
+      issuer,
+      tableId: 'ebitda-' + partIndex,
+    };
+  });
+}
+
 // Ordinary table state stays on its page. Only independently checked
 // continuations can supply observations from the next page.
 export function financialCells(
@@ -902,6 +978,7 @@ export function financialCells(
   const output: FinancialCell[] = [];
   const parts = evidencePassages(source);
   const filingYear = repeatedAnnualYear(parts, source.metadata.title);
+  const interimTotals = new Map<string, string>();
   const cover = !source.metadata.unverified ? halfYearCover(parts) : undefined;
   let summary: ReturnType<typeof halfYearCover>;
   if (!source.metadata.unverified && source.metadata.method !== 'vision')
@@ -1112,6 +1189,32 @@ export function financialCells(
         continue;
       }
       continuation = '';
+      if (
+        scope === 'audit' &&
+        !source.metadata.unverified &&
+        part.page &&
+        issuer &&
+        report?.firstHalf &&
+        unit &&
+        !incompatibleUnit &&
+        metric === '息税折旧及摊销前利润' &&
+        inline?.[2] === '“EBITDA”' &&
+        labels.join('|') === '本报告期|上年同期|本报告期比上年同期增减(%)' &&
+        amounts.every((v) => number.test(v)) &&
+        lines
+          .slice(0, i)
+          .map(compact)
+          .findLast((s) => /^(单位|币种):/.test(s)) ===
+          '单位:' + unit + '币种:人民币'
+      ) {
+        const key = [issuer, report.year, unit].join('|');
+        const pair = amounts.slice(0, 2).join('|');
+        const prior = interimTotals.get(key);
+        interimTotals.set(
+          key,
+          prior === undefined || prior === pair ? pair : '',
+        );
+      }
       const monetary =
         financial.test(metric) &&
         !/率|占比|增减|同比|数量|每股|[%/]/.test(metric) &&
@@ -1177,5 +1280,11 @@ export function financialCells(
       }
     }
   }
+  if (interimTotals.size)
+    output.push(
+      ...parts.flatMap((part, i) =>
+        interimDepreciation(part, i, interimTotals),
+      ),
+    );
   return [...output, ...financialSegments(source, scope)];
 }
