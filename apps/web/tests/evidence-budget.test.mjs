@@ -185,3 +185,43 @@ test('public mirrors yield scarce slots to distinct evidence without merging rec
   assert.deepEqual(urls(selected), urls([full, ...files, conflict, ...fresh]));
   assert.deepEqual(urls(selectEvidence([early], 'quality')), urls(early));
 });
+
+test('a narrow investor record budget keeps a technical answer and its qualifications on their original pages', () => {
+  const question = '样本股份 投资者关系活动记录 2026年7月 光刻胶 加仑 交付';
+  const cover =
+    '样本股份投资者关系活动记录表\n2026 年 7 月\n参与单位名称\n' +
+    '投资机构与会名单\n'.repeat(54);
+  const answer =
+    '问   1：光刻胶进展如何？\n答：已有部分产品取得批量订单。' +
+    '交付仍有条件。'.repeat(27);
+  const next =
+    '另有产品仍在加仑样测试，光刻胶交付取决于客户验证。' +
+    '产能仍在爬坡。'.repeat(39);
+  const unrelated =
+    '问 2：其他业务？\n答：' + '其他投资项目目前仍在论证。'.repeat(25);
+  const raw = [
+    page(1, cover + '\n' + answer),
+    page(2, next + '\n' + unrelated),
+  ].join('\n');
+  const initial = selectExcerpt(raw, question, 4000);
+  const excerpt = selectExcerpt(initial, question, 800);
+  assert.ok(excerpt.length <= 800);
+  assert.ok(excerpt.includes(page(1, answer)));
+  assert.ok(excerpt.includes(page(2, next)));
+  assert.doesNotMatch(excerpt, /参与单位名称|问 2/);
+  assert.match(
+    selectExcerpt(initial, '样本股份 投资者关系活动记录 参与单位名称', 800),
+    /参与单位名称/,
+  );
+});
+
+test('a single product search term can retrieve an investor answer without promoting unverified text', () => {
+  const q = '示范股份 2026年 调研纪要 光刻胶';
+  const answer = '问1：光刻胶如何验证？\n答：客户仍在评估。';
+  const raw = [
+    page(1, '示范股份 2026年 调研纪要\n' + '会议介绍'.repeat(20)),
+    page(2, answer),
+    page(3, '[视觉识别 待核]\n问2：光刻胶？\n答：已验收。'),
+  ].join('\n');
+  assert.equal(selectExcerpt(raw, q, 60), page(2, answer));
+});

@@ -346,6 +346,36 @@ function queryTerms(question: string) {
   return [...words];
 }
 
+// In an investor Q&A the cover sheet repeats the issuer, record type and
+// date. Rank the requested topics instead, retaining complete search terms
+// even when word segmentation splits a technical name into single letters.
+function investorTopics(question: string, content: string) {
+  const record = /投资者关系活动记录表?|投资者调研记录表?|调研纪要/;
+  if (
+    !record.test(question) ||
+    !content.includes('[PDF 第 ') ||
+    !/^\s*问\s*\d{1,3}\s*[:：]/m.test(content) ||
+    !/^\s*答\s*[:：]/m.test(content)
+  )
+    return [];
+  return [
+    ...new Set(
+      question
+        .toLowerCase()
+        .replace(record, ' ')
+        .replace(/(?:19|20)\d\d年?(?:\d{1,2}月(?:\d{1,2}日)?)?/g, ' ')
+        .split(/[^\p{L}\d]+/u)
+        .filter(
+          (term) =>
+            term.length > 1 &&
+            term.length <= 32 &&
+            !/^\d+$|股份|公司|集团|证券代码/.test(term),
+        )
+        .slice(0, 16),
+    ),
+  ];
+}
+
 // Select text verbatim. Never ask another model to transcribe financial figures.
 // Reattach the page number even when an excerpt starts in the middle of a PDF page.
 export function selectExcerpt(
@@ -354,6 +384,7 @@ export function selectExcerpt(
   maxChars: number,
 ) {
   const terms = queryTerms(question);
+  const topics = investorTopics(question, content);
   const annual = disclosure.test(question);
   const wantsSegment = segment.test(question) || annual;
   const wantsCash = cashFlow.test(question) || annual;
@@ -382,7 +413,11 @@ export function selectExcerpt(
     if (seen.has(key)) return;
     seen.add(key);
     const lower = text.toLowerCase();
-    const matches = terms.filter((term) => lower.includes(term)).length;
+    const focused = !!page && !review && topics.length > 0;
+    const searchable = focused ? lower.replace(/\s/g, '') : lower;
+    const matches = focused
+      ? topics.filter((term) => searchable.includes(term)).length
+      : terms.filter((term) => lower.includes(term)).length;
     const numeric =
       /\d[\d.,]*\s*(?:%|％|万|亿|元|吨|美元|million|billion)|\d\s*\|/i.test(
         text,
@@ -441,6 +476,8 @@ export function selectExcerpt(
     )
       passage.header = previous;
     passages.push(passage);
+    if (focused && matches && /^答\s*[:：]/m.test(text))
+      nominate('answer', passage);
     if (annual && filingText) {
       if (hasOperatingCount(filingText)) nominate('operations', passage);
       if (
@@ -508,6 +545,8 @@ export function selectExcerpt(
       continue;
     }
     if (line === '[PDF 已截断]') continue;
+    if (topics.length && page && !review && /^问\s*\d{1,3}\s*[:：]/.test(line))
+      flush();
     const span = spans?.get(i);
     if (span && !review && page) {
       flush();
@@ -582,6 +621,8 @@ export function selectExcerpt(
   );
   const cash = highlights.get('cash');
   if (cash && cashFlow.test(question)) preferred.add(cash);
+  const answer = highlights.get('answer');
+  if (answer) preferred.add(answer);
   const selected = new Set<Passage>();
   const size = (p: Passage) => p.text.length + p.location.length + 3;
   for (const passage of passages.sort(
