@@ -103,6 +103,18 @@ export class ModelRecovery {
     } catch (error) {
       cancel?.throwIfAborted();
       if (expiry.signal.aborted) throw new OpenAI.APIConnectionTimeoutError();
+      // A socket that breaks after headers bypasses the SDK's error wrapper.
+      // Classify it like a pre-header disconnect so a later user retry can
+      // resume verified groups, without accepting bytes from this attempt.
+      if (
+        error instanceof Error &&
+        !(error instanceof OpenAI.APIError) &&
+        connectionLoss(error)
+      )
+        throw new OpenAI.APIConnectionError({
+          message: error.message,
+          cause: error,
+        });
       throw error;
     } finally {
       clearTimeout(timer);

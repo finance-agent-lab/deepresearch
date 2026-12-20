@@ -5,6 +5,7 @@ import {
 } from '../../../../../utils/pdfEvidence.ts';
 import { filingContinuations } from '../../../financialTables.ts';
 import {
+  annualRelease,
   authority,
   publicationHint,
   statisticalRelease,
@@ -147,18 +148,25 @@ export function mixSources(
   const titles = new Set<string>();
   const output: Chunk[] = [];
   const queues = groups.map((group) =>
-    group.map((source) => ({
-      source,
-      key: sourceKey(source.metadata.url),
-      host: host(source.metadata.url),
-      text: source.content.replace(/\s+/g, ' ').trim(),
-      title: report ? storyTitle(source.metadata.title) : '',
-      primary:
-        report &&
-        (statisticalRelease(source.metadata) ||
-          (disclosure.test(source.metadata.title) &&
-            /\.pdf$/i.test(new URL(source.metadata.url).pathname))),
-    })),
+    group.map((source) => {
+      const release = report ? annualRelease(source.metadata) : undefined;
+      return {
+        source,
+        release,
+        key: sourceKey(source.metadata.url),
+        host: host(source.metadata.url),
+        text: source.content.replace(/\s+/g, ' ').trim(),
+        title: report
+          ? release?.sharedTitle || storyTitle(source.metadata.title)
+          : '',
+        primary:
+          report &&
+          (release?.primary ||
+            statisticalRelease(source.metadata) ||
+            (disclosure.test(source.metadata.title) &&
+              /\.pdf$/i.test(new URL(source.metadata.url).pathname))),
+      };
+    }),
   );
   while (output.length < limit) {
     const before = output.length;
@@ -169,8 +177,19 @@ export function mixSources(
       // Another story on the same site can be the actual data release.
       // Diversity only breaks ties between secondary hits. Keep mirrors
       // available as fallbacks when the original site is unreadable.
+      // Do not demote the only remaining dated release below unrelated
+      // pages just because a portal supplied another copy of its headline.
+      const freshRelease = available.some(
+        ({ release }) =>
+          release?.primary &&
+          release.sharedTitle &&
+          !titles.has(release.sharedTitle),
+      );
       const distinct = available.filter(
-        ({ title }) => !title || !titles.has(title),
+        ({ title, release }) =>
+          !title ||
+          !titles.has(title) ||
+          (release?.primary && release.sharedTitle && !freshRelease),
       );
       const peers = (distinct.length ? distinct : available).slice(0, 3);
       const next = peers[0]?.primary
@@ -202,7 +221,7 @@ type Passage = {
 function filingSpans(lines: string[], maxChars: number) {
   const spans = new Map<
     number,
-    { length: number; prior?: number; row?: boolean }
+    { length: number; prior?: number; row?: boolean; copy?: boolean }
   >();
   const parts: {
     start: number;
@@ -226,6 +245,7 @@ function filingSpans(lines: string[], maxChars: number) {
   }
   for (const pair of filingContinuations(parts)) {
     const title = parts[pair.first].start;
+    const titleLength = pair.previousFolio === undefined ? 1 : 2;
     let start = pair.start;
     const previous = parts[pair.previous].text.split('\n');
     // Keep a short statement of operating results with the analysis
@@ -239,7 +259,7 @@ function filingSpans(lines: string[], maxChars: number) {
     const row = parts[pair.index].start;
     const length = pair.stop - start;
     const cost = [
-      [title, 2, pair.first],
+      [title, titleLength, pair.first],
       [header, length, pair.previous],
       [row, pair.end, pair.index],
     ].reduce(
@@ -250,8 +270,22 @@ function filingSpans(lines: string[], maxChars: number) {
         3,
       0,
     );
-    if (cost > maxChars || header < title + 2) continue;
-    spans.set(title, { length: 2 });
+    if (header < title + titleLength) continue;
+    if (pair.previousFolio === undefined) {
+      // Retain the complete first-page table and its dated title even
+      // when a second, smaller budget cannot fit the continuation.
+      if (
+        lines.slice(header, header + length).join('\n').length +
+          lines[title].length +
+          40 >
+        maxChars
+      )
+        continue;
+      for (let i = header + length; i < row; i++)
+        if (/^表格 \| 单位[:：].*\|\s*(?:19|20)\d{2}年[:：]/.test(lines[i]))
+          spans.set(i, { length: 1, copy: true });
+    } else if (cost > maxChars) continue;
+    spans.set(title, { length: titleLength });
     spans.set(header, { length, prior: title });
     spans.set(row, { length: pair.end, prior: header, row: true });
   }
@@ -376,12 +410,154 @@ function investorTopics(question: string, content: string) {
   ];
 }
 
+// HTML papers can put a byline and several affiliations before the abstract.
+// Only a standalone early heading opens this range. Stop before the article,
+// bibliography or a source/review marker, never at a guessed character offset.
+const finding = /^(?:Results?|Findings|Conclusions?|结果|结论)\s*(?:[:：]|$)/i;
+function abstractLines(lines: string[]) {
+  const first = lines
+    .slice(0, 64)
+    .findIndex((line) => /^(?:abstract|摘要)$/i.test(line.trim()));
+  if (first < 0) return;
+  const lead = lines.slice(0, first).join('\n');
+  if (lead.length > 4096 || /^\s*(?:\[|references$|参考文献$)/im.test(lead))
+    return;
+  let length = 0;
+  let end = first + 1;
+  for (; end < lines.length; end++) {
+    const text = lines[end].trim();
+    if (
+      /^(?:\[|(?:index terms|key\s*words|references|bibliography|关键词|参考文献)(?:\s*[:：]|$)|(?:(?:1|I)[.、]?\s*)?(?:introduction|引言|绪论)$)/i.test(
+        text,
+      )
+    )
+      break;
+    if (
+      !text &&
+      length &&
+      !/^(?:Background|Objectives?|Methods?|Results?|Findings|Conclusions?|目的|方法|结果|结论)\s*(?:[:：]|$)/i.test(
+        lines[end + 1]?.trim() ?? '',
+      )
+    )
+      break;
+    length += text.length;
+    if (length > 6000) return;
+  }
+  if (length) return { first, end };
+}
+
+// Only look for design evidence inside a paper's own method and limitations
+// sections. Give each kind of evidence one slot so repeated descriptions of a
+// procedure cannot crowd out the sample or an explicit measurement limitation.
+function studyDetails(lines: string[], start: number) {
+  const limits = {
+    comparison:
+      /(?:lack|absence) of (?:a )?(?:control|comparison) group|\b(?:no|without a) control group|(?:缺乏|没有|未设)对照组/i,
+    missing:
+      /\bnot (?:directly )?(?:record|collect|track|observe)|未(?:记录|收集|追踪)/i,
+    measure:
+      /\b(?:not|cannot) (?:directly )?(?:measure|capture|reflect|distinguish)|(?:无法|不能|未)(?:直接)?(?:衡量|反映|测量|区分)/i,
+  };
+  const methods = {
+    conditions:
+      /\b(?:provided that|required to|eligible (?:if|only)|conditional on)\b|前提是|须满足|必须/i,
+    intervention:
+      /\b(?:introduced|assigned|allocated|randomized|received|switched)\b|分配|分组|实施|接受/i,
+    sample:
+      /\b(?:recruited|enrolled|sample (?:of|included)|study included)\b|招募|纳入|入组/i,
+  };
+  const details = new Map<number, { from: number; to: number }>();
+  const picked = new Set<string>();
+  let section = '';
+  for (let i = start; i < lines.length; i++) {
+    const text = lines[i].trim();
+    if (!text) continue;
+    const heading = text.replace(
+      /^(?:(?:[IVX]+(?:-[A-Z])?|\d+(?:\.\d+)*)[.)、]?\s+)/,
+      '',
+    );
+    if (/^(?:\[|references$|bibliography$|参考文献$)/i.test(heading)) break;
+    if (
+      /^(?:case context|(?:study )?(?:sample|population|participants|setting)|研究对象|研究样本|样本选择)$/i.test(
+        heading,
+      )
+    ) {
+      section = 'sample';
+      continue;
+    }
+    if (
+      /^(?:(?:research |materials and )?methods?|(?:research )?methodology|(?:study |research )?design|interventions?|(?:研究|材料与)?方法|研究设计|干预措施)$/i.test(
+        heading,
+      )
+    ) {
+      section = 'methods';
+      continue;
+    }
+    if (
+      /^(?:threats to validity|(?:study |strengths and )?limitations|研究局限性?|局限性?|效度威胁)$/i.test(
+        heading,
+      )
+    ) {
+      section = 'limits';
+      continue;
+    }
+    if (
+      (heading !== text && heading.length < 90 && !/[。！？.!?]$/.test(text)) ||
+      /^(?:results?|findings|discussion|conclusions?|related work|结果|讨论|结论|相关工作)$/i.test(
+        heading,
+      )
+    )
+      section = '';
+    if (!section || text.includes('|')) continue;
+    const signals = section === 'limits' ? limits : methods;
+    const match = Object.entries(signals).find(
+      ([role, cue]) =>
+        !picked.has(role) &&
+        (role !== 'intervention' || /\d/.test(text)) &&
+        cue.test(text),
+    );
+    if (
+      !match &&
+      (section !== 'sample' ||
+        picked.has('sample') ||
+        !/(?:\d|\b(?:one|two|three|single|multiple)\b|[一二三四五六七八九十]+[个家所名位组])/i.test(
+          text,
+        ))
+    )
+      continue;
+    const role = match?.[0] ?? 'sample';
+    const offset = match ? text.search(match[1]) : 0;
+    // Keep the matching sentence plus adjacent context, never an arbitrary
+    // prefix. Allow more room for a multi-stage protocol. Preserve verbatim
+    // offsets, including punctuation and any original whitespace.
+    const budget = role === 'intervention' ? 600 : 360;
+    const edges = [
+      0,
+      ...Array.from(
+        text.matchAll(/(?<=[.!?])\s+(?=[A-Z])|(?<=[。！？])(?=\S)/gu),
+        (m) => m.index + m[0].length,
+      ),
+      text.length,
+    ];
+    let left = edges.findLastIndex((e) => e <= offset);
+    let right = left + 1;
+    if (left && edges[right] - edges[left - 1] <= budget) left--;
+    while (right + 1 < edges.length && edges[right + 1] - edges[left] <= budget)
+      right++;
+    if (edges[right] - edges[left] > 650) continue;
+    picked.add(role);
+    details.set(i, { from: edges[left], to: edges[right] });
+  }
+  return details;
+}
+
 // Select text verbatim. Never ask another model to transcribe financial figures.
 // Reattach the page number even when an excerpt starts in the middle of a PDF page.
 export function selectExcerpt(
   content: string,
   question: string,
   maxChars: number,
+  quoted?: (text: string) => boolean,
 ) {
   const terms = queryTerms(question);
   const topics = investorTopics(question, content);
@@ -394,6 +570,15 @@ export function selectExcerpt(
       question,
     );
   const passages: Passage[] = [];
+  const lines = content.split(/\r?\n/);
+  const abstract = abstractLines(lines);
+  const details =
+    abstract && content.length > maxChars
+      ? studyDetails(lines, abstract.end)
+      : undefined;
+  const methods = new Set<Passage>();
+  const summary: Passage[] = [];
+  const outcomes = new Set<Passage>();
   const highlights = new Map<string, Passage>();
   function nominate(topic: string, passage: Passage) {
     const current = highlights.get(topic);
@@ -476,6 +661,16 @@ export function selectExcerpt(
     )
       passage.header = previous;
     passages.push(passage);
+    if (
+      abstract &&
+      !page &&
+      !review &&
+      start > abstract.first &&
+      start <= abstract.end
+    ) {
+      summary.push(passage);
+      if (finding.test(lines[start - 1].trim())) outcomes.add(passage);
+    }
     if (focused && matches && /^答\s*[:：]/m.test(text))
       nominate('answer', passage);
     if (annual && filingText) {
@@ -501,7 +696,6 @@ export function selectExcerpt(
         nominate('research', passage);
     }
   }
-  const lines = content.split(/\r?\n/);
   const spans =
     filing && content.includes('[PDF 第 ')
       ? filingSpans(lines, maxChars)
@@ -522,7 +716,30 @@ export function selectExcerpt(
         )
       : '';
   for (let i = 0; i < lines.length; i++) {
-    const line = lines[i].trim();
+    let line = lines[i].trim();
+    const result =
+      abstract && i > abstract.first && i < abstract.end && finding.test(line);
+    if (abstract && (i === abstract.first || i === abstract.end || result))
+      flush();
+    // Keep a labelled finding and its qualification together even when the
+    // paragraph exceeds the ordinary 600-character passage target.
+    if (result && line.length + 32 <= maxChars) {
+      start = i + 1;
+      buffer = line;
+      const next = lines[i + 1]?.trim();
+      if (
+        !/[:：]\s*\S/.test(line) &&
+        next &&
+        i + 1 < abstract.end &&
+        !finding.test(next) &&
+        line.length + next.length + 32 <= maxChars
+      ) {
+        buffer += '\n' + next;
+        i++;
+      }
+      flush();
+      continue;
+    }
     if (!line) continue;
     if (/^\[PDF 第 \d+ 页\]$/.test(line)) {
       flush();
@@ -545,10 +762,26 @@ export function selectExcerpt(
       continue;
     }
     if (line === '[PDF 已截断]') continue;
+    const detail = details?.get(i);
+    if (detail && !page && !review && !quoted?.(line)) {
+      flush();
+      start = i + 1;
+      if (detail.from) {
+        buffer = line.slice(0, detail.from);
+        flush();
+      }
+      buffer = line.slice(detail.from, detail.to);
+      const index = passages.length;
+      flush();
+      if (passages[index]) methods.add(passages[index]);
+      line = line.slice(detail.to).trim();
+      if (!line) continue;
+    }
     if (topics.length && page && !review && /^问\s*\d{1,3}\s*[:：]/.test(line))
       flush();
     const span = spans?.get(i);
     if (span && !review && page) {
+      if (span.copy && !quoted?.(line)) continue;
       flush();
       buffer = lines
         .slice(i, i + span.length)
@@ -623,11 +856,18 @@ export function selectExcerpt(
   if (cash && cashFlow.test(question)) preferred.add(cash);
   const answer = highlights.get('answer');
   if (answer) preferred.add(answer);
+  if (quoted) {
+    for (const passage of passages)
+      if (quoted(passage.text)) preferred.add(passage);
+  }
   const selected = new Set<Passage>();
   const size = (p: Passage) => p.text.length + p.location.length + 3;
+  const fits = summary.reduce((sum, part) => sum + size(part), 0) <= remaining;
+  for (const part of fits ? summary : outcomes) preferred.add(part);
   for (const passage of passages.sort(
     (a, b) =>
       Number(preferred.has(b)) - Number(preferred.has(a)) ||
+      Number(methods.has(b)) - Number(methods.has(a)) ||
       b.score - a.score ||
       a.order - b.order,
   )) {

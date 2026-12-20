@@ -44,14 +44,7 @@ export function completedHistory(messages: Message[]) {
 }
 
 // /api/chat and /api/reconnect both carry UTF-8, newline-delimited JSON.
-// Keep the snapshot local so messageEnd cannot outrun React state updates.
-export async function readChatStream(
-  response: Response,
-  initial: Block[],
-  onBlocks: (blocks: Block[]) => void,
-  onResearchComplete: () => void,
-  onReportProgress?: (progress: ReportStep, history: ReportStep[]) => void,
-) {
+async function* chatFrames(response: Response) {
   if (
     !response.ok &&
     response.headers.get('content-type')?.includes('application/json')
@@ -68,9 +61,6 @@ export async function readChatStream(
     );
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
-  let blocks = initial;
-  // Progress is local to this connection. Never turn it into answer blocks.
-  let reportHistory: ReportStep[] = [];
   let pending = '';
   try {
     while (true) {
@@ -80,60 +70,101 @@ export async function readChatStream(
       pending = done ? '' : lines.pop()!;
       for (const line of lines) {
         if (!line.trim()) continue;
-        const event = JSON.parse(line);
-        if (event.type === 'error')
-          throw new Error(event.data || '生成失败，请重试。');
-        if (event.type === 'messageEnd') {
-          if (!answerText(blocks).trim())
-            throw new Error('未收到回答正文，请重试。');
-          return blocks;
-        }
-        if (event.type === 'researchComplete') {
-          onResearchComplete();
-          continue;
-        }
-        if (event.type === 'progress') {
-          const { stage, group, total } = event.data;
-          const previous = reportHistory.at(-1);
-          if (
-            previous &&
-            previous.stage === stage &&
-            previous.group === group &&
-            previous.total === total
-          )
-            continue;
-          const step = {
-            stage,
-            ...(group !== undefined && { group }),
-            total,
-            ...(Number.isFinite(event.elapsedMs) && {
-              elapsedMs: event.elapsedMs,
-            }),
-          };
-          reportHistory = [...reportHistory, step];
-          onReportProgress?.(step, reportHistory);
-          continue;
-        }
-        if (event.type === 'block') {
-          const index = blocks.findIndex((b) => b.id === event.block.id);
-          blocks = blocks.slice();
-          blocks[index === -1 ? blocks.length : index] = event.block;
-        } else if (event.type === 'updateBlock') {
-          const index = blocks.findIndex((b) => b.id === event.blockId);
-          if (index === -1) throw new Error('回答片段缺失，请刷新后重试。');
-          const next = structuredClone(blocks[index]);
-          if (applyPatch(next, event.patch).some(Boolean))
-            throw new Error('回答片段损坏，请刷新后重试。');
-          blocks = blocks.slice();
-          blocks[index] = next;
-        } else continue;
-        onBlocks(blocks);
+        yield JSON.parse(line);
       }
-      if (done) throw new Error('回答传输中断，请刷新后尝试恢复。');
+      if (done) return;
     }
   } finally {
     // Cleanup of an interrupted HTTP transport must not hold the input open.
     void reader.cancel().catch(() => {});
     reader.releaseLock();
   }
+}
+
+// A lost browser connection leaves the server-side research running. Reattach
+// once to that exact session. Never resubmit the prompt or retry an agent error.
+async function* chatEvents(response: Response, signal?: AbortSignal) {
+  const id = response.headers.get('X-Vane-Session-Id');
+  const canReconnect = signal && id && /^[a-f0-9-]{36}$/i.test(id);
+  try {
+    yield* chatFrames(response);
+  } catch (error) {
+    // A broken transport can reject a read or end midway through a JSON frame.
+    if (
+      !canReconnect ||
+      signal.aborted ||
+      !(error instanceof TypeError || error instanceof SyntaxError)
+    )
+      throw error;
+  }
+  if (canReconnect && !signal.aborted)
+    yield* chatFrames(
+      await fetch('/api/reconnect/' + id, { method: 'POST', signal }),
+    );
+}
+
+// Keep the snapshot local so messageEnd cannot outrun React state updates.
+export async function readChatStream(
+  response: Response,
+  initial: Block[],
+  onBlocks: (blocks: Block[]) => void,
+  onResearchComplete: () => void,
+  onReportProgress?: (progress: ReportStep, history: ReportStep[]) => void,
+  signal?: AbortSignal,
+) {
+  let blocks = initial;
+  // Progress is local to this connection. Never turn it into answer blocks.
+  let reportHistory: ReportStep[] = [];
+  let researchEnded = false;
+  for await (const event of chatEvents(response, signal)) {
+    if (event.type === 'error')
+      throw new Error(event.data || '生成失败，请重试。');
+    if (event.type === 'messageEnd') {
+      if (!answerText(blocks).trim())
+        throw new Error('未收到回答正文，请重试。');
+      return blocks;
+    }
+    if (event.type === 'researchComplete') {
+      if (!researchEnded) onResearchComplete();
+      researchEnded = true;
+      continue;
+    }
+    if (event.type === 'progress') {
+      const { stage, group, total } = event.data;
+      const previous = reportHistory.at(-1);
+      if (
+        previous &&
+        previous.stage === stage &&
+        previous.group === group &&
+        previous.total === total
+      )
+        continue;
+      const step = {
+        stage,
+        ...(group !== undefined && { group }),
+        total,
+        ...(Number.isFinite(event.elapsedMs) && {
+          elapsedMs: event.elapsedMs,
+        }),
+      };
+      reportHistory = [...reportHistory, step];
+      onReportProgress?.(step, reportHistory);
+      continue;
+    }
+    if (event.type === 'block') {
+      const index = blocks.findIndex((b) => b.id === event.block.id);
+      blocks = blocks.slice();
+      blocks[index === -1 ? blocks.length : index] = event.block;
+    } else if (event.type === 'updateBlock') {
+      const index = blocks.findIndex((b) => b.id === event.blockId);
+      if (index === -1) throw new Error('回答片段缺失，请刷新后重试。');
+      const next = structuredClone(blocks[index]);
+      if (applyPatch(next, event.patch).some(Boolean))
+        throw new Error('回答片段损坏，请刷新后重试。');
+      blocks = blocks.slice();
+      blocks[index] = next;
+    } else continue;
+    onBlocks(blocks);
+  }
+  throw new Error('回答传输中断，请刷新后尝试恢复。');
 }

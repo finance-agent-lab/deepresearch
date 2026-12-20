@@ -5,7 +5,7 @@ import type { ReportFigure } from './reportFigures.ts';
 const compact = (s: string) => s.normalize('NFKC').replace(/\s/g, '');
 const uncertain =
   /待核|未核|未(?:经)?(?:核实|核验|验证|确认|证实)|文字层损坏|情景|假设|预测|预计|目标|计划|估算|测算|推算|推演|口径变更|不可比|unverified|unreviewed|pending verification|scenario|assum(?:ed|ption)|forecast|projected|estimat(?:ed|e)|target\b|not comparable/i;
-const noCalculation =
+export const noCalculation =
   /(?:禁止|无需|无须|别|勿|不)[^。；\n]{0,10}(?:计算|测算|推算|推导|公式|运算|对比|增幅|变化率)|(?:只|仅)[^。；\n]{0,8}(?:原始数据|原值|原文|原表)|\b(?:no|without|avoid|do not|don't|skip)\b[^.\n]{0,24}\b(?:calculat\w*|comput\w*|deriv\w*|formulas?|arithmetic)\b|\b(?:raw|original|reported) (?:data|values|figures) only\b/i;
 
 // Compare calendar intervals rather than sorted strings. Equal-width rolling

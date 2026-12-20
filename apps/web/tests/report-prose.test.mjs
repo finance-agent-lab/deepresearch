@@ -6,7 +6,10 @@ import {
   chapterLines,
   digestIssue,
   narrativeScope,
+  repeatedProseIssues,
+  reusedComparisons,
 } from '../src/lib/agents/search/reportProse.ts';
+import { outlineIssues } from '../src/lib/agents/search/reportAudit.ts';
 
 const sections = ['出货', '现金'].map((section) => ({
   section,
@@ -66,6 +69,87 @@ test('a conditional conclusion uses evidence from two chapters including uncited
   assert.match(
     argumentMemory(report, sections)[0].consequence,
     /若终端销量同步攀升/,
+  );
+});
+
+test('a repeated numerical contrast prompts a reading check without blocking a new inference', () => {
+  const comparison = report
+    .replace('销量增加不能', '产出增加 +22.2% [9]。销量增加不能')
+    .replace('经销商补', '手机产量却下降13.5% [9]。经销商补')
+    .replace(
+      '收现增长仍',
+      '手机减产13.5% [9]，芯片则增长了22.2% [9]。收现增长仍',
+    );
+  const review = audit(comparison);
+  assert.equal(review.status, 'verified', review.issues.join(' '));
+  assert.match(
+    review.warnings.join(' '),
+    /第 2、3 行和第 5 行复用了来源 \[9\]/,
+  );
+  for (const changed of [
+    comparison.replace('22.2%', '22.3%'),
+    comparison.replace('13.5%', '13.5个百分点'),
+    comparison.replace('[9]', '[10]'),
+    comparison.replace('[9]，', '[10]，'),
+    comparison.replace('产出增加 +22.2% [9]。', '`产出增加 +22.2% [9]。`'),
+  ])
+    assert.ok(!audit(changed).warnings.some((w) => w.includes('复用')));
+});
+
+test('a single source and similar qualification across chapters are a reading prompt, not a blocker', () => {
+  const first =
+    '新华网摘录所列的前11个月累计和11月单月，快递业务收入同比增速均高于件量同比增速[11]。摘录未标明统计年份，链接路径中的日期也不能确认统计年份或正式月报发布日期。';
+  const later =
+    '新华网摘录所列前11个月累计和11月单月，快递业务收入同比增速均高于件量同比增速，但摘录未标明统计年份，链接路径日期不能确定统计年份或正式月报发布日期[11]。';
+  const text = report
+    .replace('出货增加', first + '出货增加')
+    .replace('收现增加', later + '收现增加');
+  const result = audit(text);
+  assert.equal(result.status, 'verified', result.issues.join(' '));
+  assert.match(
+    result.warnings.join(' '),
+    /第 2 行和第 5 行对来源 \[11\].*相近/,
+  );
+  for (const changed of [
+    later.replace('[11]', '[10]'),
+    later.replace('[11]', '[11]（PDF 第 8 页）'),
+    later.replace('前11个月', '前10个月'),
+    later.replace('高于', '低于'),
+    later.replace('[11]', '，与上年同期相比结论相反[11]'),
+    later +
+      '和年度趋势对照后可见，观察窗口改变会逆转比较结果，仍需在对齐观察时间后检验该差异。',
+    '\n~~~\n' + later + '\n~~~\n',
+  ])
+    assert.ok(
+      !audit(text.replace(later, changed)).warnings.some((w) =>
+        w.includes('同一要点'),
+      ),
+      changed,
+    );
+  const one = ['## 出货', first, later].join('\n');
+  assert.deepEqual(reusedComparisons(one, chapterLines(one, sections)), []);
+});
+
+test('paragraph length counts visible prose without PDF locators, citations, code or protected lines', () => {
+  const body = '交付'.repeat(249) + '期。';
+  const exact = body + ' [7]（PDF 第 123 页） `' + '伪'.repeat(99) + '`';
+  const long = '新' + exact;
+  const text = report + '\n' + long;
+  const result = audit(text);
+  assert.equal(result.status, 'verified', result.issues.join(' '));
+  assert.match(result.warnings.join(' '), /第 8 行单段过长（501 个可读字符/);
+  const safe = [
+    '## 出货',
+    exact,
+    '| ' + long + ' |',
+    '~~~',
+    long,
+    '~~~',
+    '受保护' + long,
+  ].join('\n');
+  assert.deepEqual(
+    reusedComparisons(safe, chapterLines(safe, sections, ['受保护' + long])),
+    [],
   );
 });
 
@@ -225,4 +309,162 @@ test('legacy reviews never earn a pass and reused sources warn without requiring
   assert.equal(result.status, 'legacy');
   assert.match(result.warnings.join(' '), /高度重合/);
   assert.equal(audit(text).status, 'verified');
+});
+
+test('a leading executive judgment cannot supply the conclusion for a longer manuscript', () => {
+  for (const heading of ['综合判断：销量', '结论摘要', 'Conclusions']) {
+    const text =
+      report.replace('## 出货', '## ' + heading) +
+      '\n## 附录：来源\n更多资料[4]。';
+    const chapters = chapterLines(text, [
+      { ...sections[0], section: heading },
+      sections[1],
+      { ...sections[0], section: '附录：来源' },
+    ]);
+    const scope = narrativeScope(chapters, '行业深度研究');
+    assert.deepEqual(scope.closingLines, [5, 6, 7]);
+    assert.deepEqual(scope.premiseLines, [[2], [5]]);
+  }
+});
+
+test('check the actual spans of editorial excerpts, not just whole-string containment', () => {
+  const entries = structuredClone(checks);
+  entries[0].argument.reason = '补库存也会推高当期出货。若终端销量';
+  assert.match(audit(report, entries).issues.join(' '), /重叠/);
+});
+
+test('a single paragraph of announcements cannot bypass digest detection', () => {
+  assert.ok(
+    digestIssue(['园区宣布建设新厂[1]。公司公告将新增员工[2]。行业前景广阔。']),
+  );
+  assert.ok(
+    digestIssue([
+      'Sales grew, the group reported. It announced another expansion.',
+    ]),
+  );
+  assert.ok(
+    !digestIssue(['园区宣布建设新厂[1]。若设备交付延期，产量可能下降。']),
+  );
+});
+
+test('carry complete sentences, citation locators and qualifications into subsequent groups', () => {
+  const first = '两个部门的首次观测均来自同一片区[1]（PDF 第 12 页）。';
+  const second =
+    '同一批样本'.repeat(42) + '，因此不宜直接合并[2]（PDF 第 43 页）。';
+  const third =
+    '另一批样本'.repeat(52) + '，因此难以归因于该计划[3] (PDF p. 12).';
+  const conclusion = '若对照区也出现类似趋势，该解释将被削弱。';
+  const text = ['## 出货', first + second, third + ' ' + conclusion].join('\n');
+  const memory = argumentMemory(text, sections.slice(0, 1))[0];
+  assert.equal(memory.finding, first);
+  assert.equal(memory.comparison, third);
+  assert.equal(memory.consequence, conclusion);
+});
+
+test('detect copied paragraphs and sentence pairs within groups, across groups and after review', () => {
+  const paragraph =
+    '同一批客户在首次公开报价之后将订单提前到上季度[1]（PDF 第 9 页）。这说明订单增长的部分原因可能是采购前置，而非需求扩大。';
+  const copy = paragraph
+    .replace('[1]（PDF 第 9 页）', '[2] (PDF p. 16)')
+    .replace('，', ', ');
+  for (const [text, prior] of [
+    [paragraph + '\n\n' + copy],
+    ['## 采购\n' + copy, paragraph],
+    [paragraph + copy],
+    ['结论还需验证。' + copy + '未来仍需比较。', paragraph],
+  ])
+    assert.match(repeatedProseIssues(text, prior).join(' '), /重复/);
+  assert.match(
+    audit(report + '\n' + paragraph + '\n' + copy).issues.join(' '),
+    /重复/,
+  );
+});
+
+test('different periods, values, short facts and protected material can recur', () => {
+  const line =
+    '同一批客户在2024年首次公开报价之后将订单提前到上季度，原因是销售单价变化了1.23%[1]。';
+  for (const text of [
+    line.replace('2024', '2025'),
+    line.replace('1.23', '123'),
+    line.replace('1.23', '-1.23'),
+    '> ' + line,
+    '| ' + line + ' |',
+    '~~~\n' + line + '\n~~~',
+    '本年销售继续增长[1]。\n本年销售继续增长[2]。',
+    line + '真实需求仍难评估。',
+  ])
+    assert.deepEqual(repeatedProseIssues(text, line), [], text);
+  assert.deepEqual(repeatedProseIssues(line + '\n' + line, '', [line]), []);
+});
+
+test('detect a complete repeated numerical table after reordering rows and realigning Markdown', () => {
+  const header =
+    '| 公司 | 报告期间 | 营业收入同比（%） | 经营活动现金流量净额同比（%） | 依据 |';
+  const rows = [
+    '| 甲 | 2026年1—6月 | 178.67 | 531.47 | [22]（PDF 第 6 页） |',
+    '| 乙 | 2025年全年 | 16.5 | -11.4 | [18]（PDF 第 25 页） |',
+    '| 乙 | 2026年7—9月 | 28.1 | 23.1 | [11]（PDF 第 3 页） |',
+  ];
+  const first = [header, '|---|---|---:|---:|---|', ...rows].join('\n');
+  const next = [
+    header.replace('报告期间', '报告期'),
+    '| :--- | --- | --- | :---: | --- |',
+    rows[2],
+    rows[0],
+    rows[1],
+  ].join('\n');
+  const text = first + '\n\n## 现金\n' + next;
+  assert.match(
+    repeatedProseIssues(text).join(' '),
+    /第 8–12 行与第 1–5 行.*重复.*删除后表/,
+  );
+  assert.match(
+    repeatedProseIssues(next, first).join(' '),
+    /与前文第 1–5 行.*数表/,
+  );
+  assert.match(audit(report + '\n' + text).issues.join(' '), /数表完全重复/);
+  for (const different of [
+    next.replace('2026年', '2025年'),
+    next.replace('同比（%）', '同比（百分点）'),
+    next.replace('甲', '丙'),
+    next.replace('-11.4', '11.4'),
+    next.replace('28.1', '28.2'),
+    next.replace('[22]', '[12]'),
+    next.replace('第 6 页', '第 7 页'),
+    next + '\n' + rows[0],
+    next.slice(0, next.lastIndexOf('\n')),
+    '~~~markdown\n' + next + '\n~~~',
+  ])
+    assert.deepEqual(repeatedProseIssues(different, first), [], different);
+  const blank = first.replaceAll(/-?\d+\.\d+/g, '未披露');
+  assert.deepEqual(repeatedProseIssues(blank, blank), []);
+  assert.deepEqual(repeatedProseIssues(text, '', [first]), []);
+  const inline = '地区 | 占比\n---|---:\n北区 | 20%[1]\n南区 | 80%[2]';
+  assert.equal(repeatedProseIssues(inline, inline).length, 1);
+  assert.deepEqual(
+    repeatedProseIssues(inline.replace('[2]', '[3]'), inline),
+    [],
+  );
+  assert.deepEqual(
+    repeatedProseIssues(inline.replace(/^/gm, '    '), inline),
+    [],
+  );
+});
+
+test('reject extra chapters and cut-off sections without forbidding a title or real subheadings', () => {
+  const headings = ['出货', '现金'];
+  const inspect = (text) => outlineIssues(text, headings, headings);
+  assert.deepEqual(
+    inspect('# 简报\n' + report.replace('## 出货', '## 出货\n### 交付对照')),
+    [],
+  );
+  for (const text of [
+    report + '\n## 偏题\n另起话题。',
+    report + '\n### 后续含义',
+    report + '\n~~~text\n未关闭',
+    report + '\n该结果表明，',
+    report.replace('## 现金', '最终将取决于[12\n## 现金'),
+    report + '\n资料显示回款延迟[3]（PDF 第 1',
+  ])
+    assert.ok(inspect(text).length, text);
 });

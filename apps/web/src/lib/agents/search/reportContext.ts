@@ -6,7 +6,7 @@ import {
 import { maskNonProse, replaceCitations } from '../../utils/citations.ts';
 import type { ChatTurnMessage } from '../../types';
 import { historyExcerpt } from './evidence.ts';
-import { hasLengthRequest } from './reportDesign.ts';
+import { hasLengthRequest, summaryOnly } from './reportDesign.ts';
 import type { SearchAgentInput } from './types';
 
 // Preserve short scope and exclusion clauses even when buried in a long brief.
@@ -180,34 +180,32 @@ export function reportLengthRange(request: string) {
     )
   )
     return;
+  const normalized = summaryOnly(request)
+    ? request.normalize('NFKC').replace(/摘要/g, '')
+    : request.normalize('NFKC');
+  const local = (index: number) =>
+    /(?:每一?|各|逐)(?:个)?(?:章|节|部分|段|项|条|句)|摘要|标题|开头|引言|附录/.test(
+      normalized
+        .slice(Math.max(0, index - 14), index)
+        .split(/[。；，,\n]/)
+        .at(-1) ?? '',
+    );
   const matches = [
-    ...request
-      .normalize('NFKC')
-      .matchAll(
-        /(?<![\d,.])(\d{2,6})\s*(?:至|到|[-~—–])\s*(\d{2,6})\s*(?:个)?(?:汉字|字符|字)(?!节)/g,
-      ),
+    ...normalized.matchAll(
+      /(?<![\d,.])(\d{2,6})\s*(?:至|到|[-~—–])\s*(\d{2,6})\s*(?:个)?(?:汉字|字符|字)(?!节)/g,
+    ),
   ];
   if (matches.length === 0) {
-    const normalized = request.normalize('NFKC');
     const caps = [
       ...normalized.matchAll(
         /(?:最多|至多|不超过|不得超过|上限(?:为)?|控制在)\s*(\d{2,6})\s*(?:个)?(?:汉字|字符|字)(?!节)|(?<![\d,.])(\d{2,6})\s*(?:个)?(?:汉字|字符|字)(?:以内|之内)/g,
       ),
     ];
-    if (
-      caps.length !== 1 ||
-      /(?:每一?|各|逐)(?:个)?(?:章|节|部分|段|项|条|句)|摘要|标题|开头|引言|附录/.test(
-        normalized
-          .slice(Math.max(0, caps[0].index - 14), caps[0].index)
-          .split(/[。；，,\n]/)
-          .at(-1) ?? '',
-      )
-    )
-      return;
+    if (caps.length !== 1 || local(caps[0].index)) return;
     const max = Number(caps[0][1] || caps[0][2]);
     return max > 0 ? { min: 0, max } : undefined;
   }
-  if (matches.length !== 1) return;
+  if (matches.length !== 1 || local(matches[0].index)) return;
   const [, a, b] = matches[0];
   if (+a > 0 && +a <= +b) return { min: +a, max: +b };
 }

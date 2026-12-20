@@ -107,6 +107,7 @@ type Match = {
   dimension?: string;
   qualifier?: string;
   metric?: string;
+  checkedTitle?: string;
   location: string;
   tableKey?: string;
 };
@@ -169,6 +170,181 @@ function timeLabel(label: string) {
   if (token.length !== 1 || normalizeDates(label).replace(timeToken, ''))
     return;
   return token[0];
+}
+
+// Narrative statistics may print a level followed by its growth rate. Bind
+// only the directly named level, never the rate or a naked number nearby.
+function completedLevel(clause: string) {
+  const match = clause.match(
+    /^([\p{L}·/]{2,60})完成((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)((?:万亿|亿|百万|万|千)?(?:件|个|辆|吨|台|片|块|套|人次|票|元|千瓦时|公里|立方米))(?:,同比(?:增长|下降|增加|减少)\d+(?:\.\d+)?%)?$/u,
+  );
+  if (!match || ambiguous.test(clause)) return;
+  const [, name, value, unit] = match;
+  return { name, value, unit };
+}
+
+// Regional and national bulletins can share a title. For an unqualified
+// subgroup, require the same annual industry series, a whole-industry
+// statement in its source part and consistent scope notes in native text.
+// Compare the printed exclusions and population reference across years
+// without attaching geography from the footnotes to a quoted level.
+function annualSeries(
+  source: Chunk,
+  passage: Passage,
+  year: string,
+  parent: string,
+) {
+  const industry = parent.match(
+    /^(\p{Script=Han}{2,12}行业)\p{Script=Han}+量$/u,
+  )?.[1];
+  if (!industry || /地区|省|市|县|公司|集团/.test(industry)) return;
+  const title = compact(source.metadata.title ?? '').split(/[-_|–—]/, 1)[0];
+  if (title !== year + '年' + industry + '发展统计公报') return;
+  const parts = evidencePassages(source);
+  if (!parts[passage.partIndex]?.text.includes('全行业')) return;
+  const text = parts
+    .filter((part) => !part.needsReview)
+    .map((part) => compact(part.text))
+    .join('\n');
+  if (
+    /(?:本|全|我)(?:省|市|区|县|自治区)|本地区|统计范围变化|不可比|不具可比性|口径(?:调整|变更|不同|不一致)/.test(
+      text,
+    )
+  )
+    return;
+  const exclusions = [
+    ...text.matchAll(
+      /(?:^|[.\n])各项统计数据(?:未包括|不包括|不含)(\p{Script=Han}{2,30})。/gu,
+    ),
+  ];
+  const basis = [
+    ...text.matchAll(
+      /(?:^|[.\n])全国人口数据(?:来自|来源于)国家统计局《(\p{Script=Han}{1,16})(\d{4})年(\p{Script=Han}{2,30}公报)》/gu,
+    ),
+  ];
+  if (exclusions.length !== 1 || basis.length !== 1 || basis[0][2] !== year)
+    return;
+  return [industry, exclusions[0][1], basis[0][1], basis[0][3]].join('|');
+}
+
+// Parse a complete dated statement as a unit. A year can govern adjacent
+// semicolon-separated categories, but never a new paragraph or another list.
+function completedObservation(
+  source: Chunk,
+  passage: Passage,
+  point: Point,
+  f: Candidate,
+): Match | undefined {
+  const metric = compact(f.metric);
+  if (
+    !passage.text.includes('完成') ||
+    !/^\p{L}{2,32}$/u.test(metric) ||
+    /不可比|不具可比性|不同口径|口径(?:调整|变更|不同|不一致)|统计范围变化/.test(
+      passage.text,
+    )
+  )
+    return;
+  const date = timeLabel(point.label);
+  const title = compact(f.title);
+  const lines = passage.text.normalize('NFKC').split('\n');
+  for (const [i, line] of lines.entries()) {
+    const dated = line.trim().match(/^((?:19|20)\d{2})年,?(全国)?([^。]+)。/);
+    if (!dated) continue;
+    const [, year, scope = '', statement] = dated;
+    const location = 'completed:' + i;
+    if (date) {
+      // Do not infer nationwide coverage from a publisher, URL, title,
+      // or the fact that two documents happen to call it the same industry.
+      if (year !== date) continue;
+      const head = completedLevel(statement);
+      if (!head || /季度|半年|当月|本月/.test(head.name)) continue;
+      let level = head;
+      if (head.name !== metric) {
+        const subset = line
+          .trim()
+          .slice(dated[0].length)
+          .match(/^其中[,:]([^。]+)。/);
+        const child = subset && completedLevel(subset[1]);
+        if (
+          !child ||
+          child.name !== metric ||
+          child.unit !== head.unit ||
+          !/行业[\p{L}]+量$/u.test(head.name) ||
+          Number(child.value.replace(/,/g, '')) >
+            Number(head.value.replace(/,/g, ''))
+        )
+          continue;
+        level = child;
+      }
+      if (
+        level.unit !== compact(f.unit) ||
+        !sameNumber(level.value, point.value)
+      )
+        continue;
+      const series =
+        scope ||
+        (level !== head && annualSeries(source, passage, year, head.name));
+      if (!series) continue;
+      const years = periods(title);
+      if (
+        !scope &&
+        years.length &&
+        (years[0] !== timeLabel(f.points[0].label) ||
+          years.at(-1) !== timeLabel(f.points.at(-1)!.label))
+      )
+        continue;
+      const heading = normalizeDates(title)
+        .replace(timeToken, '')
+        .replace(/^[-与和、]/, '');
+      if (
+        heading !== scope + metric &&
+        !(scope === '' && heading === '全国' + metric)
+      )
+        continue;
+      return {
+        period: year,
+        dimension: 'annual:' + series + ':' + head.name,
+        location,
+        checkedTitle: scope ? undefined : f.title.replace('全国', ''),
+      };
+    }
+
+    const heading = title
+      .replace(/(?:按(?:业务|服务|产品)?类型分布|分类对比|分布)$/, '')
+      .replace(/^(\d{4}年(?:全国)?)分(?:业务|服务|产品)类型/, '$1');
+    if (
+      heading !== year + '年' + scope + metric &&
+      !(scope === '' && heading === year + '年全国' + metric)
+    )
+      continue;
+    const items = statement.split(';').map(completedLevel);
+    if (
+      items.length !== f.points.length ||
+      !f.points.every((p, j) => {
+        const label = compact(p.label);
+        const item = items[j];
+        return (
+          p.sourceIndex === point.sourceIndex &&
+          p.passageIndex === point.passageIndex &&
+          !/(?:合计|总|整体|全部|其中|行业|累计|季度|月|年|全国|地区|省|市|集团|公司)/.test(
+            label,
+          ) &&
+          item &&
+          item.name === label + metric &&
+          item.unit === compact(f.unit) &&
+          sameNumber(item.value, p.value)
+        );
+      })
+    )
+      continue;
+    return {
+      period: year,
+      dimension: location,
+      location: location + ':' + compact(point.label),
+      // Retain only the scope printed with the levels themselves.
+      checkedTitle: year + '年' + scope + metric + '分类对比',
+    };
+  }
 }
 
 // A label in an unrelated paragraph, or the right value on the wrong side of
@@ -309,6 +485,7 @@ function bulletinObservation(
 // A table header may belong to a previous excerpt on this page. The cited
 // data row itself must occur intact in the nominated passage and source part.
 function observation(
+  source: Chunk,
   passage: Passage,
   point: Point,
   figure: Candidate,
@@ -326,7 +503,10 @@ function observation(
   const label = compact(point.label);
   const relative = relativeHeader(label);
   if (!rows.length)
-    return relative ? undefined : prose(passage.text, point, figure);
+    return relative
+      ? undefined
+      : (completedObservation(source, passage, point, figure) ??
+          prose(passage.text, point, figure));
   // Ratios printed beside period columns are not observations of the metric.
   const date = timeLabel(label);
   const matched = rows.filter((c) => {
@@ -494,6 +674,7 @@ function validateFigure(
   const locations = new Set<string>();
   const tables = new Set<string>();
   let metric = f.metric;
+  let title = f.title;
   for (const [i, point] of f.points.entries()) {
     const fail = (reason: string) => '第 ' + (i + 1) + ' 点' + reason;
     if (
@@ -522,12 +703,13 @@ function validateFigure(
       return fail('段落编号越界或原文待核');
     const hit = passage.bulletin
       ? bulletinObservation(source, passage.bulletin, point, f)
-      : observation(passage, point, f, cells);
+      : observation(source, passage, point, f, cells);
     if (!hit) return fail('未在同一原文条目核对到标签、指标、数值和完整单位');
     const location = [sourceIndex, passageIndex, hit.location].join(':');
     if (locations.has(location)) return fail('重复使用同一原文数据点');
     locations.add(location);
     if (hit.metric) metric = hit.metric;
+    if (hit.checkedTitle) title = hit.checkedTitle;
     tables.add(hit.tableKey ?? '');
     scopes.add(hit.period ?? '');
     dimensions.add(hit.dimension ?? '');
@@ -564,7 +746,7 @@ function validateFigure(
   const result = parseChart(
     JSON.stringify({
       sourceIndices,
-      title: { text: f.title },
+      title: { text: title },
       xAxis: { type: 'category', data: f.points.map((p) => p.label) },
       yAxis: { type: 'value', name: f.unit },
       series: [
@@ -586,6 +768,7 @@ function validateFigure(
   );
   return {
     ...f,
+    title,
     metric,
     points: observations,
     sourceIndices,

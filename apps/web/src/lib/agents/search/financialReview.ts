@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import type { Chunk } from '../../types';
 import { evidencePassages } from '../../utils/pdfEvidence.ts';
+import { locatedTexts, webScope } from './reportWebParagraphs.ts';
 import { scanCitations, maskNonProse } from '../../utils/citations.ts';
 import { unusablePage } from './researcher/actions/search/webQuality.ts';
 import { published, type Finance } from './financialResearch.ts';
@@ -75,21 +76,24 @@ export function checkFinancialLine(
       return 'For unsupported lines use 0, 0, and an empty quote.';
     return;
   }
-  if (
-    !scanCitations(line).some(
-      (c) =>
-        c.ids.includes(sourceIndex) &&
-        (page ? c.pages.includes(page) : !c.pages.length),
-    )
-  )
+  const references = scanCitations(line).filter(
+    (c) =>
+      c.ids.includes(sourceIndex) &&
+      (page ? c.pages.includes(page) : !c.pages.length),
+  );
+  if (!references.length)
     return 'Match sourceIndex and physical page to an actual citation on this line.';
   const s = sources[sourceIndex - 1];
   const issue = invalidSource(s, finance);
   if (issue) return issue + ' [' + sourceIndex + ']';
   const key = normalize(quote);
-  const passages = evidencePassages(s)
-    .filter((p) => !p.needsReview && (p.page ?? s.metadata.page ?? 0) === page)
-    .map((p) => normalize(p.text));
+  const native = evidencePassages(s).filter(
+    (p) => !p.needsReview && (p.page ?? s.metadata.page ?? 0) === page,
+  );
+  const requested = webScope(line, references);
+  const passages = locatedTexts(native, requested).map(normalize);
+  if (requested && !passages.length)
+    return 'Match every cited web paragraph number to an available original excerpt.';
   if (
     key.length >= 8 &&
     key.length <= 180 &&
@@ -98,8 +102,11 @@ export function checkFinancialLine(
     return;
   // A near match is useful only as a pointer for the reviewer. Never fill
   // in a quotation, join passages, or consider a partial match verified.
-  const feedback =
-    'Give a verbatim 8–180 character quote from a single native passage on the cited page.';
+  const feedback = requested
+    ? 'Use a single exact quote or its @q token from the cited original web paragraph(s): ' +
+      requested.join(', ') +
+      '.'
+    : 'Give a verbatim 8–180 character quote from a single native passage on the cited page.';
   const anchors = [key.slice(0, 12), key.slice(-12)].filter(
     (q) => q.length >= 8,
   );
@@ -372,6 +379,9 @@ export function cashReversals(comparisons: Comparisons, facts: Selected[]) {
         page,
         sectionIndex: selected.sectionIndex!,
         text,
+        periods: [quarter.period, paired[0].period].map((p) =>
+          p.replace('-', '年'),
+        ),
         figures: [
           quarter.revenueGrowth,
           quarter.cashGrowth,
@@ -389,6 +399,7 @@ export function missingComparison(
   text: string,
   signal: ReturnType<typeof cashReversals>[number],
   sections: string[],
+  prior = '',
 ) {
   const lines = maskNonProse(text).split('\n');
   const keys = sections.map(titleKey);
@@ -402,14 +413,58 @@ export function missingComparison(
     (l, i) =>
       i > start && /^ {0,3}#{1,6}\s/.test(l) && keys.includes(titleKey(l)),
   );
-  const cited = lines.flatMap((line, i) =>
+  const citesPage = (line: string) =>
     scanCitations(line).some(
       (c) =>
         c.ids.includes(signal.sourceIndex) && c.pages.includes(signal.page),
-    )
-      ? [i]
-      : [],
-  );
+    );
+  const cited = lines.flatMap((line, i) => (citesPage(line) ? [i] : []));
+  // A percentage unit can be supplied once in a Markdown column header.
+  // Suppress a redundant automatic paragraph when both signed pairs already
+  // appear in the same source-page table, including a previous chapter.
+  const cells = (line: string) =>
+    line.normalize('NFKC').replace(/[\s*]/g, '').slice(1, -1).split('|');
+  const visible = maskNonProse(prior + '\n\n' + text).split('\n');
+  for (let i = 1; i < visible.length; i++) {
+    if (!/^\s*\|(?:[ \t]*:?-+:?[ \t]*\|)+\s*$/.test(visible[i])) continue;
+    const header = cells(visible[i - 1]);
+    const revenue = header.findIndex((cell) =>
+      /^(?:营业收入|营收)同比(?:增长|增速)?\(%\)$/.test(cell),
+    );
+    const cash = header.findIndex((cell) =>
+      /^经营(?:活动)?(?:产生的)?现金流(?:量)?(?:净额)?同比(?:增长|增速)?\(%\)$/.test(
+        cell,
+      ),
+    );
+    if (revenue < 0 || cash < 0) continue;
+    const found = new Set<number>();
+    for (
+      let j = i + 1;
+      j < visible.length && /^\s*\|.*\|\s*$/.test(visible[j]);
+      j++
+    ) {
+      if (!citesPage(visible[j])) continue;
+      const row = cells(visible[j]);
+      if (
+        row.length !== header.length ||
+        ![row[revenue], row[cash]].every((v) =>
+          /^[+-]?\d+(?:\.\d+)?%?$/.test(v),
+        )
+      )
+        continue;
+      for (const k of [0, 2]) {
+        if (
+          row.some(
+            (v) => v.replace(/[—–至]/g, '-') === signal.periods[k / 2],
+          ) &&
+          Number(row[revenue].replace('%', '')) === signal.figures[k] &&
+          Number(row[cash].replace('%', '')) === signal.figures[k + 1]
+        )
+          found.add(k);
+      }
+    }
+    if (found.size === 2) return;
+  }
   const pct = cited.flatMap((i) =>
     [...lines[i].normalize('NFKC').matchAll(/(\d+(?:\.\d+)?)\s*%/g)].map((m) =>
       Number(m[1]),

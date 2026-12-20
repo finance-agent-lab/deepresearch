@@ -36,6 +36,7 @@ async function inspect(
     interpretationLine = 3,
     argument,
     integration,
+    grounding,
     old = false,
     finance,
     final = true,
@@ -80,6 +81,7 @@ async function inspect(
       { round: 1, name: 'web_search', results: [source.metadata] },
     ],
     ['research.end', { report }],
+    ...(grounding ? [['writer.start', { citationReview: true }]] : []),
     ['groups', { groups: [[section]] }],
     [
       'review',
@@ -104,6 +106,7 @@ async function inspect(
             {
               pass: 1,
               integration,
+              ...grounding,
               chapterChecks: [
                 {
                   line: 2,
@@ -198,6 +201,42 @@ const analysis = {
   integration: null,
 };
 
+test('grounding replay checks the cited sentence against its own source and rejects a missing verification record', async (t) => {
+  const checks = [
+    {
+      id: 1,
+      line: 2,
+      claim: '同期空白样本也发生变化',
+      quote: '同期空白样本也发生变化。',
+    },
+  ];
+  const good = await inspect(t, {
+    ...analysis,
+    grounding: { evidenceChecks: checks, contrast: null },
+  });
+  assert.equal(good.status, 0, good.review.issues.join(' '));
+  assert.match(good.md, /主张原句摘录/);
+  assert.equal(good.review.trace.grounding.status, 'verified');
+  const extra = await inspect(t, {
+    ...analysis,
+    text: analysis.text + '\n企业营业收入为9123万元 [1]（PDF 第 7 页）。',
+    grounding: { evidenceChecks: checks, contrast: null },
+  });
+  assert.equal(extra.status, 1);
+  assert.deepEqual(extra.review.trace.grounding.numericIssues, ['9123万元']);
+  assert.match(extra.md, /待核项目包括 `9123万元`/);
+  for (const grounding of [
+    {},
+    { evidenceChecks: [] },
+    { evidenceChecks: [{ ...checks[0], quote: '同期实验组也发生变化。' }] },
+    { evidenceChecks: [{ ...checks[0], claim: '环境波动也能改变测量结果' }] },
+  ]) {
+    const bad = await inspect(t, { ...analysis, grounding });
+    assert.equal(bad.status, 1);
+    assert.equal(bad.review.trace.grounding.status, 'failed');
+  }
+});
+
 test('review and monitor verify excerpts in the published prose and detect a changed manuscript', async (t) => {
   const { status, review, md, dir } = await inspect(t, analysis);
   assert.equal(status, 0, review.issues.join(' '));
@@ -284,4 +323,73 @@ test('financial replay checks the final line against its native evidence even af
     assert.equal(bad.status, 1);
     assert.match(bad.review.issues.join(' '), /金融/);
   }
+});
+
+test('incomplete runs expose the last stage, final compression and continuation counts without printing any inputs', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'vane-pipeline-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  await writeFile(join(dir, 'run.json'), JSON.stringify({ status: 'failed' }));
+  const events = [
+    ['report.research.start', {}],
+    [
+      'report.plan',
+      {
+        plan: {
+          sections: ['范围', '对照', '封面'],
+          design: {
+            chapters: [
+              { query: 'Private topic' },
+              { query: 'Private peer' },
+              { query: '' },
+            ],
+          },
+        },
+      },
+    ],
+    [
+      'report.search.start',
+      { name: 'web_search', args: { queries: ['PRIVATE  TOPIC'] } },
+    ],
+    [
+      'report.search.start',
+      { name: 'uploads_search', args: { queries: ['Private peer'] } },
+    ],
+    ['report.queries', { queries: ['Private topic', 'PRIVATE  TOPIC'] }],
+    ['report.evidence.budget', { reduced: [{}, {}] }],
+    ['report.evidence.budget', { reduced: [{}] }],
+    ['report.evidence', { selected: [{ metadata: { pdfPartial: true } }] }],
+    ['report.draft.end', { truncated: true }],
+    ['report.draft.end', { truncated: false, overlap: 50 }],
+    ['report.audit', { rewrite: true, content: 'private draft' }],
+    ['model.retry', {}],
+    ['report.group.end', {}],
+    ['report.editor.start', {}],
+    ['run.failed', { error: 'private error' }],
+  ];
+  await writeFile(
+    join(dir, 'events.jsonl'),
+    events.map(([name, data]) => JSON.stringify({ name, data })).join('\n'),
+  );
+  const out = spawnSync(process.execPath, [monitor, '--json', dir], {
+    encoding: 'utf8',
+  });
+  assert.equal(out.status, 1);
+  assert.doesNotMatch(out.stdout, /private/i);
+  const row = JSON.parse(out.stdout).runs[0];
+  assert.equal(row.status, 'incomplete');
+  assert.deepEqual(row.pipeline, {
+    stage: '全文审稿',
+    plannedChapters: 2,
+    dispatchedChapters: 1,
+    queries: 2,
+    duplicateQueries: 1,
+    draftResponses: 2,
+    lengthStops: 1,
+    continuationOverlaps: 1,
+    rewrites: 1,
+    groupsSaved: 1,
+    modelRetries: 1,
+    compressed: 1,
+    partialDocuments: 1,
+  });
 });

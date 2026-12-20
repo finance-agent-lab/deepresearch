@@ -717,3 +717,62 @@ test('a copy with share widgets and related stories does not count as independen
     [records[0].metadata.url, records[2].metadata.url],
   );
 });
+
+test('a visible paper abstract survives when references dominate the page', () => {
+  const note =
+    'We compared 141 participating workplaces with 12 control sites. An increase in worker satisfaction did not establish a change in production.';
+  const part =
+    '<section data-title="Abstract"><h2>Abstract</h2><p>' +
+    note +
+    '</p></section>';
+  const refs =
+    '<section><h2>References</h2>' +
+    Array.from(
+      { length: 60 },
+      (_, i) =>
+        '<p>Reference ' +
+        i +
+        ' on cooperation, work and income. This is a different study with many participants, a long title and detailed sources.</p>',
+    ).join('') +
+    '</section>';
+  const get = (body) =>
+    extractHtmlSource(
+      '<html><head><title>Study results</title><meta name="description" content="Untrusted metadata"></head><body><main><article>' +
+        body +
+        refs +
+        '</article></main></body></html>',
+      'https://example.org/study',
+    ).content;
+  const text = get(part);
+  assert.ok(text.includes(note));
+  assert.equal(text.split(note).length, 2);
+  assert.ok(text.includes('Reference 59'));
+  for (const hidden of [
+    '<aside>' + part + '</aside>',
+    '<div hidden>' + part + '</div>',
+    '<div aria-hidden="true">' + part + '</div>',
+  ]) {
+    const content = get(hidden);
+    assert.ok(!content.includes(note));
+    assert.ok(!content.includes('Untrusted metadata'));
+  }
+});
+
+test('references with more repeated query terms cannot displace an intact study abstract', () => {
+  const summary =
+    'Abstract\n' +
+    'Outcomes were compared in matched cohorts. '.repeat(23) +
+    'The authors found a difference for the controls.';
+  const content =
+    summary +
+    '\n\nReferences\n' +
+    'Working hours, absence and employee retention pilot study.\n'.repeat(100);
+  const selected = selectExcerpt(
+    content,
+    'working hours employee retention pilot',
+    1700,
+  );
+  assert.ok(selected.includes('Outcomes were compared'));
+  assert.ok(selected.includes('difference for the controls'));
+  assert.ok(selected.length <= 1700);
+});

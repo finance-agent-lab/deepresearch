@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
   evidenceContext,
+  passageSource,
   selectEvidence,
 } from '../src/lib/agents/search/evidence.ts';
 import { createNumberAudit } from '../src/lib/agents/search/reportAudit.ts';
@@ -19,6 +20,121 @@ const filing = (id, content, metadata = {}) => ({
     evidenceType: 'excerpt',
     ...metadata,
   },
+});
+
+test('a pre-publication warning survives compression as metadata without inventing a quotable passage', () => {
+  const opening = page(
+    1,
+    [
+      'DEPARTMENT OF EXAMPLE',
+      'ACTION: Interim final rule; request for comments.',
+      'SUMMARY: The agency released an earlier rule. '.repeat(55),
+    ].join('\n'),
+  );
+  const notice = page(
+    1,
+    [
+      'The agency submitted the rule for publication. This is',
+      'a pre-publication internet version of the rule and is not the official version',
+      'of the rule for the purpose of calculating a deadline.',
+    ].join('\n'),
+  );
+  const raw = filing('rule', opening + '\n\n' + notice, {
+    query: 'agency rule',
+    title: 'BILLING CODE',
+    url: 'https://agency.gov/rules/original',
+  });
+  const peers = Array.from({ length: 11 }, (_, i) =>
+    filing(
+      i,
+      page(1, 'Published statute ' + i + '. ' + 'Law text. '.repeat(360)),
+      {
+        url: 'https://agency.gov/rules/' + i,
+        query: 'agency rule',
+      },
+    ),
+  );
+  const selected = selectEvidence([[...peers, raw]], 'speed').at(-1);
+  const status = {
+    version: 'pre-publication',
+    officialVersion: false,
+    noticePage: 1,
+  };
+  assert.equal(selected.metadata.url, raw.metadata.url);
+  assert.equal(selected.metadata.excerptReduced, true);
+  assert.deepEqual(selected.metadata.publicationStatus, status);
+  assert.doesNotMatch(selected.content, /pre-publication|official version/);
+  assert.ok(
+    evidencePassages(selected).every(
+      (part) => part.page === 1 && opening.includes(part.text),
+    ),
+  );
+  assert.equal(raw.metadata.publicationStatus, undefined);
+  assert.equal(raw.content, opening + '\n\n' + notice);
+  for (const source of [raw, selected]) {
+    const context = JSON.parse(evidenceContext([source], 96));
+    assert.deepEqual(context.publicationStatus, status);
+    assert.deepEqual(passageSource(source).publicationStatus, status);
+    assert.ok(context.content.length <= 96);
+    assert.doesNotMatch(context.content, /pre-publication|official version/);
+  }
+});
+
+test('only an explicit source version or proposal marks a document and never supplies an effective date', () => {
+  const record = (body, metadata = {}) =>
+    filing('rule', page(1, body), {
+      title: 'DRAFT RULE (征求意见稿)',
+      query: 'draft rule pre-publication 2026 草案',
+      ...metadata,
+    });
+  const status = (source) =>
+    selectEvidence([[source]], 'quality')[0].metadata.publicationStatus;
+  for (const [text, version] of [
+    ['This is a prepublication copy of the rule.', 'pre-publication'],
+    ['PRE-PUBLICATION VERSION\nRule text', 'pre-publication'],
+    ['This document is a draft.', 'draft'],
+    ['安全管理规定（征求意见稿）', 'draft'],
+    ['《安全管理办法（草案）》', 'draft'],
+    ['本办法为草案。', 'draft'],
+    ['ACTION: Notice of proposed rulemaking.', 'proposed rule'],
+  ])
+    assert.deepEqual(status(record(text)), { version, noticePage: 1 });
+  assert.deepEqual(status(record('This copy is not the official version.')), {
+    version: 'unofficial',
+    officialVersion: false,
+    noticePage: 1,
+  });
+  assert.deepEqual(
+    status(
+      record(
+        'This is a pre-publication version. It is not the official version.',
+      ),
+    ),
+    {
+      version: 'pre-publication',
+      officialVersion: false,
+      noticePage: 1,
+    },
+  );
+  for (const source of [
+    record('ACTION: Interim final rule; request for comments.'),
+    record('This document is not a draft. The prior draft was withdrawn.'),
+    record('The agency consulted on a pre-publication version of the rule.'),
+    record('The earlier file read: “This is not the official version.”'),
+    record('关于安全管理规定（征求意见稿）的情况说明'),
+    record('本规定已获通过。起草阶段曾公开征求意见。'),
+    record('This is a pre-publication\n\n' + page(2, 'copy of the rule.')),
+    record('[OCR 待核]\nThis is not the official version.'),
+    record('This document is a draft.', { method: 'vision' }),
+    record('This document is a draft.', { unverified: true }),
+  ]) {
+    assert.equal(status(source), undefined);
+    assert.equal(passageSource(source).publicationStatus, undefined);
+    assert.equal(
+      JSON.parse(evidenceContext([source])).publicationStatus,
+      undefined,
+    );
+  }
 });
 
 test('a second budget pass keeps cash flow on the final page of all 30 filings', () => {
@@ -224,4 +340,313 @@ test('a single product search term can retrieve an investor answer without promo
     page(3, '[视觉识别 待核]\n问2：光刻胶？\n答：已验收。'),
   ].join('\n');
   assert.equal(selectExcerpt(raw, q, 60), page(2, answer));
+});
+
+test('an independent late query gets a slot before a second article from the same search', () => {
+  const early = Array.from({ length: 32 }, (_, i) =>
+    filing(i, '观测样本 ' + i, { query: '城区 温度 观测' }),
+  );
+  const late = filing(33, '郊区记录不支持相同结论。', {
+    query: '郊区 温度 对照',
+  });
+  const table = filing(34, '样本 | 32 | 27', {
+    url: 'https://example.gov.cn/table',
+  });
+  const selected = selectEvidence([[...early, late, table]], 'quality');
+  assert.equal(selected.length, 32);
+  assert.deepEqual(
+    selected.slice(-2).map((s) => s.metadata.url),
+    [late.metadata.url, table.metadata.url],
+  );
+});
+
+test('equally ranked long sources share the remaining quality budget across chapters', () => {
+  const sources = Array.from({ length: 32 }, (_, i) =>
+    filing(i, page(1, '原始样本' + i + '。' + '观测记录。'.repeat(700)), {
+      query: '',
+    }),
+  );
+  let stats;
+  const selected = selectEvidence([sources], 'quality', {
+    onBudget: (summary) => {
+      stats = summary;
+    },
+  });
+  const lengths = selected.map((s) => s.content.length);
+  assert.equal(selected.length, 32);
+  assert.ok(Math.min(...lengths) >= 1400);
+  assert.ok(lengths.reduce((a, b) => a + b, 0) <= 48000);
+  assert.equal(stats.reduced.length, 32);
+  assert.equal(stats.reduced.at(-1).index, 32);
+  assert.equal(stats.reduced.at(-1).before, sources.at(-1).content.length);
+  assert.equal(stats.reduced.at(-1).after, lengths.at(-1));
+  assert.equal(
+    JSON.parse(evidenceContext([selected.at(-1)])).excerptReduced,
+    true,
+  );
+});
+
+test('fallback clipping respects English sentence boundaries before a partial statistic', () => {
+  const lead = page(
+    2,
+    'Early observations. '.repeat(7) + 'The measurement was inconclusive.',
+  );
+  const source = filing(
+    1,
+    lead + ' Among sampled firms the rate was 12.33% in 2023.',
+    { query: '' },
+  );
+  const size = lead.length + ' Among sampled firms the rate was 12.'.length + 1;
+  assert.equal(JSON.parse(evidenceContext([source], size)).content, lead + '…');
+});
+
+test('a smaller budget keeps verified chapter passages on their original web paragraph or PDF page', () => {
+  const quote = '在相邻街区重复观测后，差异并不显著。';
+  const prior = new Map();
+  const sources = Array.from({ length: 32 }, (_, i) => {
+    const pdf = i % 2;
+    const block = (n, value) =>
+      pdf ? page(n, value) : '[网页 第 ' + n + ' 段]\n' + value;
+    const blocks = Array.from({ length: 6 }, (_, n) =>
+      block(
+        n + 1,
+        '气象观测 ' + i + ' ' + n + '。' + '树荫温度资料。'.repeat(70),
+      ),
+    );
+    const record = filing(i, [...blocks, block(7, quote)].join('\n\n'), {
+      query: '气象观测 树荫温度',
+    });
+    if (i >= 30) prior.set(record.metadata.url, [quote]);
+    return record;
+  });
+  const selected = selectEvidence([sources], 'quality', { prior });
+  assert.ok(selected.at(-2).content.endsWith('[网页 第 7 段]\n' + quote));
+  assert.ok(selected.at(-1).content.endsWith(page(7, quote)));
+  assert.ok(!selected[0].content.includes(quote));
+  assert.ok(selected.reduce((n, s) => n + s.content.length, 0) <= 48000);
+});
+
+test('unused budget restores a second chapter quotation from the same source without dropping an earlier passage', () => {
+  const first = '城区气温低于郊区的观测记录。';
+  const second = '在对照组相同时差异缩小。';
+  const lead = '[网页 第 1 段]\n气温记录按同一时期分组。';
+  const record = filing(
+    'study',
+    [
+      lead + '温度监测报告'.repeat(90) + '。',
+      '[网页 第 6 段]\n' + first + '城市树荫测量。'.repeat(85),
+      '[网页 第 24 段]\n' + second + '相关对照结果。'.repeat(85),
+    ].join('\n\n'),
+    { query: '气温 树荫 测量' },
+  );
+  const peers = Array.from({ length: 31 }, (_, i) =>
+    filing(
+      i,
+      i < 8
+        ? page(1, '营业收入' + i + '。' + '全年财务报表。'.repeat(560))
+        : '[网页 第 1 段]\n' +
+            '气温记录' +
+            i +
+            '。' +
+            '天气观测。'.repeat(115) +
+            '\n\n[网页 第 2 段]\n' +
+            '气象站'.repeat(180) +
+            '。',
+      { query: '气温 记录' },
+    ),
+  );
+  let stats;
+  const run = (quotes) =>
+    selectEvidence([[...peers, record]], 'quality', {
+      prior: new Map([[record.metadata.url, quotes]]),
+      onBudget(summary) {
+        stats = summary;
+      },
+    });
+  const before = run([first]);
+  assert.ok(
+    before.at(-1).content.includes(first) &&
+      before.at(-1).content.includes(lead),
+  );
+  assert.ok(!before.at(-1).content.includes(second));
+  const after = run([first, second]);
+  assert.ok(after.at(-1).content.includes('[网页 第 24 段]\n' + second));
+  for (const [i, s] of before.entries()) {
+    for (const part of evidencePassages(s)) {
+      assert.ok(after[i].content.includes(part.content));
+    }
+  }
+  assert.equal(
+    stats.used,
+    after.reduce((n, item) => n + item.content.length, 0),
+  );
+  assert.ok(stats.used <= 48000);
+  assert.ok(!stats.reduced.some((row) => row.index === 32));
+  assert.equal(after.at(-1).metadata.excerptReduced, undefined);
+  assert.deepEqual(run([first, '未曾出现的引文仅供测试。']), before);
+});
+
+test('explicit public sources survive query competition, exact mirrors and syndicated copies', () => {
+  const body = '同一项目的现场观测显示，降温效果在中午最明显。'.repeat(12);
+  const original = filing('original', body, { query: undefined });
+  const copy = filing('copy', body, { query: '现场 观测' });
+  const article = filing('requested', '研究记录。'.repeat(60), {
+    query: '研究记录',
+  });
+  const agency = filing('syndicated', article.content, {
+    query: '研究记录',
+    url: 'https://example.gov/mirror',
+  });
+  const tables = Array.from({ length: 32 }, (_, i) =>
+    filing(i, page(i + 1, '营业收入 ' + i + ' 万元'), {
+      query: '年度报告 ' + i,
+    }),
+  );
+  const requested = new Set([original.metadata.url, article.metadata.url]);
+  const selected = selectEvidence(
+    [[...tables, copy, agency, original, article]],
+    'quality',
+    { requested },
+  );
+  const urls = selected.map((s) => s.metadata.url);
+  assert.equal(selected.length, 32);
+  assert.ok([...requested].every((url) => urls.includes(url)));
+  assert.ok(!urls.includes(copy.metadata.url));
+  assert.ok(!urls.includes(agency.metadata.url));
+  assert.equal(original.metadata.query, undefined);
+});
+
+test('a supplied URL keeps its exact identity when a search found a tracking variant earlier', () => {
+  const preferred = filing('article', '指定链接包含的原始观测记录。', {
+    query: undefined,
+  });
+  const alias = filing('alias', '搜索得到的摘录。', {
+    url: preferred.metadata.url + '?utm_source=test',
+  });
+  const requested = new Set([preferred.metadata.url]);
+  const selected = selectEvidence([[alias], [preferred]], 'quality', {
+    requested,
+  });
+  assert.equal(selected.length, 1);
+  assert.equal(selected[0].metadata.url, preferred.metadata.url);
+  assert.ok(selected[0].content.includes(preferred.content));
+  assert.equal(
+    selectEvidence([[alias]], 'quality', { requested })[0].metadata.url,
+    alias.metadata.url,
+  );
+});
+
+test('the source cap preserves separate requested documents and uploads before extra transcriptions', () => {
+  const contents = (i) => '样本 ' + i + '。' + '监测记录。'.repeat(650);
+  const files = ['a', 'b'].map((fileId) =>
+    filing(fileId, page(1, contents(fileId)), {
+      fileId,
+      url: 'file_id://' + fileId,
+      query: undefined,
+    }),
+  );
+  for (const [mode, limit, budget] of [
+    ['speed', 12, 14000],
+    ['balanced', 20, 28000],
+    ['quality', 32, 48000],
+  ]) {
+    const links = Array.from({ length: limit }, (_, i) =>
+      filing(
+        i,
+        page(1, '[视觉识别 待核]\n模拟图表') + '\n\n' + page(2, contents(i)),
+        { query: undefined },
+      ),
+    );
+    const requested = new Set(links.map((s) => s.metadata.url));
+    const selected = selectEvidence([[...links, ...files]], mode, {
+      requested,
+    });
+    assert.equal(selected.length, limit);
+    const urls = new Set(selected.map((s) => s.metadata.url));
+    assert.equal(urls.size, limit);
+    assert.ok(files.every((s) => urls.has(s.metadata.url)));
+    assert.ok(
+      links
+        .slice(0, limit - files.length)
+        .every((s) => urls.has(s.metadata.url)),
+    );
+    assert.ok(selected.every((s) => !s.content.includes('待核')));
+    assert.ok(selected.reduce((sum, s) => sum + s.content.length, 0) <= budget);
+  }
+});
+
+test('long foreign-language searches exclude text with no shared terms only after two alternatives, retaining translations and selected records', () => {
+  const q = 'employee retention pilot working hours';
+  const hit = (id, body) =>
+    filing(id, '[网页 第 1 段]\n' + body.repeat(9), {
+      url: 'https://example.org/' + id,
+      title: id,
+      query: q,
+    });
+  const results = [
+    hit('study', 'A pilot that reduced working hours. '),
+    hit('study2', 'Employee retention in a pilot. '),
+  ];
+  const miss = hit('product', 'Grade de malha oval com acabamento em metal. ');
+  const chinese = hit('report', '译稿显示工作时间变化会影响部分人员的选择。');
+  const live = (list, options) =>
+    selectEvidence([list], 'quality', options).map((s) => s.metadata.title);
+  assert.deepEqual(live([miss, ...results, chinese]), [
+    'study',
+    'study2',
+    'report',
+  ]);
+  for (const options of [
+    { requested: new Set([miss.metadata.url]) },
+    { prior: new Map([[miss.metadata.url, ['Grade de malha oval']]]) },
+  ])
+    assert.ok(live([miss, ...results], options).includes('product'));
+  assert.ok(live([miss, results[1]]).includes('product'));
+  assert.ok(
+    live([
+      hit('details', 'The pilot documents an exceptional outcome. '),
+      ...results,
+    ]).includes('details'),
+  );
+});
+
+test('repacking an empirical paper preserves its result and a separate study sample before keyword-heavy commentary', () => {
+  const peers = Array.from({ length: 10 }, (_, n) =>
+    filing('report' + n, page(1, '营业收入 1400 万元。'.repeat(300))),
+  );
+  const repeat = 'How should an organization measure work? '.repeat(18);
+  const record = (id, blocks) =>
+    filing(
+      id,
+      blocks.map((p, i) => '[网页 第 ' + (i + 1) + ' 段]\n' + p).join('\n\n'),
+      {
+        title: 'An empirical study',
+        url: 'https://example.org/' + id,
+        query: 'organization measure work',
+      },
+    );
+  const result =
+    'Results: after adjustment the association disappeared. ' +
+    'A sensitivity check was consistent. '.repeat(5);
+  const sample =
+    'The study surveyed 141 organizations. The comparison was restricted to matched sites.';
+  const paper = record('paper', [
+    repeat,
+    'Abstract\nBackground and population.',
+    result,
+    repeat,
+  ]);
+  const article = record('article', [repeat, sample, repeat]);
+  const kept = selectEvidence([[...peers, paper, article]], 'speed');
+  assert.ok(
+    kept
+      .find((s) => s.metadata.url === paper.metadata.url)
+      ?.content.includes(result.trim()),
+  );
+  assert.ok(
+    kept
+      .find((s) => s.metadata.url === article.metadata.url)
+      ?.content.includes(sample),
+  );
+  assert.ok(kept.reduce((n, s) => n + s.content.length, 0) <= 14000);
 });

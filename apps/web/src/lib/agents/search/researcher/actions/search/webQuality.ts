@@ -68,6 +68,26 @@ export function statisticalRelease(metadata: Chunk['metadata']) {
   );
 }
 
+// On an annual series the highest-ranked release should not lose to a new
+// host. Keep other regions and copies available, but give each requested
+// year a turn before a second portal displaying the same dated bulletin.
+export function annualRelease(metadata: Chunk['metadata']) {
+  const { title, url, query = '' } = metadata;
+  if (
+    !/统计公报|运行情况|业务量|业务收入|情况表|累计/.test(query) ||
+    /年\s*\d{1,2}月|目录|索引|征集|归档/.test(query) ||
+    commentary.test(title) ||
+    /如何|编制方法|征集|申报/.test(title)
+  )
+    return;
+  const name = title.match(
+    /(?:19|20)\d\d年[^\d，。|]{0,32}(?:统计公报|行业运行情况)(?=\s*(?:[-_|–—]|$))/,
+  )?.[0];
+  const years = new Set(query.match(/(?:19|20)\d\d/g));
+  if (!name || !years.has(name.slice(0, 4))) return;
+  return { primary: authority(url), sharedTitle: years.size > 1 ? name : '' };
+}
+
 // Monthly production release titles often include “增加值” and “累计”.
 // Their word fragments are indicators, not the product to select in the grid.
 function productionTopics(query: string) {
@@ -169,20 +189,83 @@ function webBody(source: Chunk) {
   return source.content.replace(/^\[网页 第 \d+ 段\]$/gm, '').trim();
 }
 
+// An /embed preview can paraphrase the same publisher's article. It is
+// neither an independent source nor a verbatim quotation from the article.
+// Only defer it to the matching, readable parent. Keep distinct revisions.
+export function isEmbeddedPreview(source: Chunk, sources: Chunk[]) {
+  const { url, publishedDate } = source.metadata;
+  if (!/^https?:\/\/[^?#]+\/embed\/?$/.test(url)) return false;
+  const preview = webBody(source);
+  const revision = /修订|更正|撤回|勘误|纠错|否认|澄清/;
+  const decline = /下滑|下降|下跌|减少|降低|亏损|负增长|未达|不及/;
+  if (!preview || revision.test(preview)) return false;
+  const [heading, lead, ...rest] = preview.split('\n');
+  const headline = storyTitle(heading);
+  if (!headline || !lead || lead.length < 12) return false;
+  const brand = rest.at(-1);
+  if (
+    brand &&
+    brand.length <= 32 &&
+    !/[，。％%]/.test(brand) &&
+    source.metadata.title?.endsWith(brand)
+  )
+    rest.pop();
+  const parent = url.replace(/\/embed\/?$/, '');
+  const numbers = /[+−-]?\d+(?:[.,]\d+)*(?:[%％]|[万亿]?[块元吨台件])?/g;
+  return sources.some((item) => {
+    const metadata = item.metadata;
+    if (
+      (metadata.url !== parent && metadata.url !== parent + '/') ||
+      storyTitle(metadata.title ?? '') !== headline ||
+      (publishedDate &&
+        metadata.publishedDate &&
+        metadata.publishedDate !== publishedDate)
+    )
+      return false;
+    const body = webBody(item);
+    if (
+      !body ||
+      body.length <= preview.length ||
+      !body.includes(lead.slice(0, 12)) ||
+      decline.test(body) !== decline.test(preview) ||
+      revision.test(body)
+    )
+      return false;
+    const values = new Set(body.match(numbers));
+    const claims = [heading, lead, ...rest].join('\n').match(numbers);
+    return !!claims?.every((value) => values.has(value));
+  });
+}
+
+const platformNotice =
+  /(?:^|\n)风险提示[：:]用户发表的.{0,16}仅代表个人观点，与.{1,16}的立场无关。投资决策需建立在独立思考之上。\s*$/;
+const platformByline = /^发布于\d{4}-\d\d-\d\d \d\d:\d\d来自[^。，]{1,40}$/;
+
+// Only break ties between otherwise identical dispatches.
+export function dispatchPriority(source: Chunk) {
+  if (authority(source.metadata.url)) return 2;
+  return platformNotice.test(source.content) ? 0 : 1;
+}
+
 // Do not infer corroboration from two hosts publishing the same dispatch.
 // Ignore publisher-specific boilerplate, but retain independent analysis and
 // revisions (including a one-digit difference) on the very same headline.
 function dispatch(source: Chunk) {
   const body = webBody(source);
   if (!body) return;
-  const title = storyTitle(source.metadata.title ?? '');
+  let title = storyTitle(source.metadata.title ?? '');
+  const platform = platformNotice.test(body);
   const lines = body
     .split(
       /\n(?:免责声明|特别声明|资讯编辑|版权声明|【本文结束】|责任编辑[:：]|disclaimer\b|copyright\b)/i,
     )[0]
     .split('\n')
+    .filter((s) => !platform || !platformByline.test(s))
     .map((s) => s.replace(/\s+/g, ''))
     .filter(Boolean);
+  // A platform byline and its closing investment notice surround reposts.
+  // Never drop an article's own risk discussion or a later correction.
+  if (platform && platformNotice.test(lines.at(-1) ?? '')) lines.pop();
   const heading = title
     ? lines.findIndex((s) => s.normalize('NFKC').toLowerCase() === title)
     : -1;
@@ -195,22 +278,46 @@ function dispatch(source: Chunk) {
       (s.length > 24 || /[。！？%％]/.test(s)),
   );
   if (start < 0) return;
+  const headline = platform && lines[start].match(/^【([^】]{16,180})】(.+)$/);
+  const embeddedTitle = headline && storyTitle(headline[1]);
+  if (headline && embeddedTitle) {
+    title = embeddedTitle;
+    lines[start] = headline[2];
+  }
+  // Remove a wire dateline only if the lead repeats its date verbatim.
+  // These changes apply to the comparison key, never the cited text.
+  const lead = lines[start];
+  lines[start] = lead.replace(
+    /^\p{Script=Han}{2,10}(\d{1,2}月\d{1,2}日)电[，,](?=[^。]{0,70}(?<!\d)\1)/u,
+    '',
+  );
   const text = lines.slice(start).join('\n');
   if (text.length < 60) return;
-  return { text, title };
+  return { text, title, wrapped: platform || lead !== lines[start] };
 }
 
 export function createDispatchFilter() {
-  const seen = new Map<string, Set<string>>();
+  const seen = new Map<
+    string,
+    { title: string; wrapped: boolean; date?: string }[]
+  >();
   return (source: Chunk) => {
     const article = dispatch(source);
     if (!article) return false;
-    const { title, text } = article;
-    const titles = seen.get(text) ?? new Set<string>();
-    if (titles.size && (text.length >= 200 || (title && titles.has(title))))
+    const { title, text, wrapped } = article;
+    const date = source.metadata.publishedDate;
+    const matches = seen.get(text) ?? [];
+    if (
+      matches.some(
+        (record) =>
+          !(date && record.date && record.date !== date) &&
+          ((title && record.title === title) ||
+            (!wrapped && !record.wrapped && text.length >= 200)),
+      )
+    )
       return true;
-    titles.add(title);
-    seen.set(text, titles);
+    matches.push({ title, wrapped, date });
+    seen.set(text, matches);
     return false;
   };
 }
@@ -259,6 +366,150 @@ function publicationIndex(lines: string[], query: string, title: string) {
 const procurement = /采购|招标|中标|投标|验收/;
 const procurementTerms =
   /^(?:采购|招标|中标|投标|验收|重复|国产|设备|合同|项目|成交|供应商|结果|交付|评审|履约)$/;
+
+const accounts =
+  /年报|半?年度报告|季报|(?:第[一二三四])?季度报告|中期报告|财报|财务报表|现金流量表|利润表|资产负债表|分部信息/;
+
+// An exchange name and shared accounting vocabulary do not identify the
+// issuer. Require a positive identifier for code-only searches, and check
+// a named issuer only against pages presenting company-specific results.
+// Leave ambiguous queries to the existing relevance check.
+function issuerMatch(query: string, source: Chunk, body: string) {
+  const request = query
+    .normalize('NFKC')
+    .replace(/\b(?:site|filetype):\S+/gi, '');
+  if (
+    !accounts.test(request) ||
+    /对比|对照|比较|同业|同行|同类|可比|行业|板块|竞品|海关|税则|编码|指数|案例|并购|\bvs\b/i.test(
+      request,
+    )
+  )
+    return;
+  const ticker =
+    /(?<![\d.])(?:SZ|SH|BJ)?([034689]\d{5})(?:\.(?:SZ|SH|BJ))?(?![\d.]|\s*[%万元亿])/gi;
+  const codes = new Set([...request.matchAll(ticker)].map((m) => m[1]));
+  if (codes.size > 1) return;
+  const [code] = codes;
+  const prefix = request
+    .replace(ticker, ' ')
+    .replace(/上交所|深交所|北交所|巨潮资讯|证券代码|股票代码|[():]/g, ' ')
+    .trim()
+    .split(accounts, 1)[0];
+  const subject = (code ? prefix : prefix.replace(/^(?:19|20)\d\d年?\s*/, ''))
+    .split(/(?:19|20)\d\d/, 1)[0]
+    .trim();
+  if (
+    /[\s和与及、,/&+]|市场|研究|分析|协会|全国|统计|上市公司|上市企业/.test(
+      subject,
+    )
+  )
+    return;
+  const issuer = subject
+    .replace(/(?:股份)?有限(?:责任)?公司$/, '')
+    .replace(/(?<=.{2})(?:科技集团|集团|控股|股份|公司)$/, '');
+  if (
+    !code &&
+    (!/^\p{Script=Han}{3,18}$/u.test(subject) ||
+      /^(?:半导体|制造业|股份公司|发行人|金融机构|投资者|董事会)$/.test(
+        subject,
+      ))
+  )
+    return;
+  const title = source.metadata.title ?? '';
+  const text = (title + '\n' + body).normalize('NFKC');
+  if (!/\p{Script=Han}/u.test(text)) return;
+  if (code) {
+    // A bare number in a cash-flow grid can just be an amount.
+    const identified = new RegExp(
+      '(?:代码\\s*:?\\s*|\\(|SH|SZ|BJ)' +
+        code +
+        '(?!\\d)|\\b' +
+        code +
+        '\\.(?:SZ|SH|BJ)\\b',
+      'i',
+    );
+    const linked = new RegExp(
+      '(?:/|[?&](?:stockid|stockcode|code)=)(?:sh|sz|bj)?' +
+        code +
+        '(?:[./&#]|$)',
+      'i',
+    );
+    if (
+      [...title.matchAll(ticker)].some((m) => m[1] === code) ||
+      identified.test(text) ||
+      linked.test(source.metadata.url)
+    )
+      return true;
+  }
+  if (!issuer) return code ? false : undefined;
+  const plain = text.replace(/\s/g, '');
+  if (plain.includes(issuer)) return true;
+  // Legal names frequently add a place or business line to a shorter
+  // quoted name. Preserve shared names even if other companies appear.
+  if (
+    issuer.length >= 4 &&
+    (plain.includes(issuer.slice(0, 4)) ||
+      plain.includes(issuer.slice(-4)) ||
+      ['股份', '集团', '控股', '公司'].some((s) =>
+        plain.includes(issuer.slice(0, 2) + s),
+      ))
+  )
+    return true;
+  if (
+    code ||
+    accounts.test(title) ||
+    /股份有限公司|证券代码|股票代码|问询函|监管函|净利润|归母|\d{6}\.(?:SZ|SH|BJ)/i.test(
+      title + '\n' + body.slice(0, 240),
+    )
+  )
+    return false;
+}
+
+// Some publishers send the headline, attribution and legal notice before
+// loading the article. Their notices are complete sentences, unlike most
+// navigation controls. Only discount whole lines with a known ending.
+const publisherNotice =
+  /^(?:郑重声明[：:][^。]{0,76}传播更多信息[^。]{0,32}。(?:[^。]{0,32}不保证[^。]{1,220}。)?[^。]{0,32}不对您构成任何投资建议[^。]{0,28}风险自担。|凡本(?:报|网|站)注明[^。]{0,180}著作权[^。]{0,42}。未经[^。]{0,30}授权[^。]{0,120}追责的权利。(?:如需[^。]{0,120}@[\w.-]+。)?)$/;
+const byline =
+  /^(?:(?:数据来源|来源|作者|编辑)[：:][^。！？|]{1,45}|\||字号|\d{4}-\d{1,2}-\d{1,2}(?: \d{1,2}:\d{2})?)$/;
+
+function publisherShell(body: string, query = '') {
+  if (
+    !/郑重声明|凡本(?:报|网|站)注明|风险提示/.test(body) ||
+    /版权|著作权|授权转载|免责声明|平台声明|风险提示|投资建议|署名|发布时间|联系方式|网站备案/.test(
+      query,
+    )
+  )
+    return false;
+  const lines = body.split(/\n+/).map((s) => s.trim());
+  // A ticker, timestamp and link to a filing supply no filing text.
+  // Preserve even one extra statement or data row from a real post.
+  if (platformNotice.test(body))
+    return lines.every(
+      (s) =>
+        platformNotice.test(s) ||
+        platformByline.test(s) ||
+        /^(?:关注|网页链接|[\p{L}*]{2,20}[(（][A-Z]{2}\d{4,6}[)）]|[\p{L}*]{2,20}[:：]\s*\d{4}年(?:半?年度报告|第[一二三四]季度报告|年报)(?:摘要)?\s*网页链接)$/u.test(
+          s,
+        ),
+    );
+  if (!lines.some((s) => publisherNotice.test(s))) return false;
+  const rest = lines.filter((s) => !publisherNotice.test(s) && !byline.test(s));
+  if (!rest.length) return true;
+  // Require a portal's registration footer and familiar controls. Do not
+  // infer that a short unpunctuated line of article text is another menu.
+  const footer =
+    /^(?:信息网络传播视听节目许可证|\p{Script=Han}?ICP[证备])[^。！？|]{1,250}$/u;
+  const menu =
+    /^(?:关于我们|可持续发展|广告服务|供应商平台|联系我们|诚聘英才|法律声明|隐私保护|征稿启事|友情链接|意见与建议|扫一扫下载APP|关注\p{Script=Han}{2,8}|[\p{Script=Han}a-zA-Z]{0,10}(?:开户|交易|免费版|策略版|产品|产品介绍|Level-\d|投研助理|金融终端|微博|微信|基金|活期宝|理财|期货|官方网站))$/u;
+  return (
+    rest.some((s) => footer.test(s)) &&
+    rest.filter((s) => menu.test(s)).length >= 3 &&
+    rest.every(
+      (s) => footer.test(s) || menu.test(s) || rest.includes('关注' + s),
+    )
+  );
+}
 
 export function unusablePage(source: Chunk) {
   const body =
@@ -318,6 +569,7 @@ export function unusablePage(source: Chunk) {
     !lines.some((line) => line.length > 80 && !line.includes('{{'))
   )
     return 'template';
+  if (publisherShell(body, source.metadata.query)) return 'navigation';
   if (!source.metadata.query) return;
   const query = source.metadata.query;
   if (publicationIndex(lines, query, source.metadata.title ?? ''))
@@ -388,6 +640,8 @@ export function unusablePage(source: Chunk) {
   // Only discard same-language misses. A translated source may have no
   // literal strings in common with the query. Never veto an explicit URL,
   // uploaded file, or transcript with this lexical signal.
+  const issuer = issuerMatch(query, source, body);
+  if (issuer !== undefined) return issuer ? undefined : 'off_topic';
   let words = topicWords(query);
   // Procurement procedures are shared across unrelated industries. Require
   // a subject match if a search names both an object and a procedure.
@@ -508,14 +762,27 @@ export function webTableExtract(
     while (
       i + 1 < lines.length &&
       row(lines[i + 1]) &&
-      !/^(?:指标|项目|品种|名称|item|commodity|product|indicator|category)\s*\|/i.test(
+      !/^(?:指标(?:名称)?|项目|品种|名称|item|commodity|product|indicator|category)\s*\|/i.test(
         lines[i + 1],
       )
     )
       i++;
     if (!heading.test(lines[start])) continue;
-    let end = start + 1;
+    // Rowspan/colspan can flatten two pairs of columns into four labels
+    // on a separate line. Preserve their printed order and scope together.
+    const monthly =
+      /^(?:指标(?:名称)?|项目)\s*\|\s*单位\s*\|\s*(?:1[0-2]|0?[1-9])月份?\s*\|\s*(?:比(?:去年|上年)同期|同比)增长\s*[（(][%％][）)]$/.test(
+        lines[start],
+      );
+    const paired =
+      monthly &&
+      start < i &&
+      /^(?:累计\|当月\|累计\|当月|当月\|累计\|当月\|累计)$/.test(
+        lines[start + 1].replace(/\s/g, ''),
+      );
+    let end = start + (paired ? 2 : 1);
     while (
+      !monthly &&
       end <= i &&
       end < start + 4 &&
       heading.test(lines[end]) &&
@@ -523,7 +790,14 @@ export function webTableExtract(
     )
       end++;
     let head = start;
+    if (
+      paired &&
+      head &&
+      /^[^|。；！？]{1,64}(?:情况|统计|指标|汇总|明细)表$/.test(lines[head - 1])
+    )
+      head--;
     while (
+      !monthly &&
       head > 0 &&
       start - head < 2 &&
       lines[head - 1].length <= 100 &&
@@ -533,6 +807,14 @@ export function webTableExtract(
     for (let n = end; n <= i; n++) {
       const line = lines[n];
       if (!values.test(line)) continue;
+      if (monthly) {
+        const cells = line.split('|');
+        if (
+          cells.length !== (paired ? 6 : 4) ||
+          cells.some((cell) => !cell.trim())
+        )
+          continue;
+      }
       const label = line
         .slice(0, line.indexOf('|'))
         .normalize('NFKC')

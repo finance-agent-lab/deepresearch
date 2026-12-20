@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { registerHooks } from 'node:module';
 import SessionManager from '../src/lib/session.ts';
 import {
   answerDuration,
@@ -338,4 +339,100 @@ test('HTTP errors, absent/invalid frames and empty answers cannot silently succe
       ),
     );
   }
+});
+
+test('a browser disconnect reattaches to the same report once without repeating its research, progress or text', async (t) => {
+  const hooks = registerHooks({
+    resolve(s, c, next) {
+      return next(
+        s === '@/lib/session'
+          ? new URL('../src/lib/session.ts', import.meta.url).href
+          : s,
+        c,
+      );
+    },
+  });
+  const { POST } = await import('../src/app/api/reconnect/[id]/route.ts');
+  hooks.deregister();
+  const session = SessionManager.createSession();
+  session.emitBlock({ id: 's', type: 'source', data: [] });
+  session.emit('data', { type: 'researchComplete' });
+  session.reportProgress({ stage: 'review', total: 4 });
+  const body = '## 总结\n' + '中文证据与分析。'.repeat(8000) + '\n尾段。';
+  const replay = () =>
+    POST(new Request('http://localhost/'), {
+      params: Promise.resolve({ id: session.id }),
+    });
+  const initial = await replay();
+  assert.equal(initial.headers.get('x-vane-session-id'), session.id);
+  const controller = new AbortController();
+  const requests = t.mock.method(globalThis, 'fetch', async (path, init) => {
+    assert.equal(path, '/api/reconnect/' + session.id);
+    assert.deepEqual(init, { method: 'POST', signal: controller.signal });
+    const response = await replay();
+    await session.streamText(tokens(body));
+    session.emit('end', {});
+    return response;
+  });
+  let research = 0;
+  const stages = [];
+  const reader = initial.body.getReader();
+  const broken = new ReadableStream({
+    async start(stream) {
+      for (let i = 0; i < 3; i++) stream.enqueue((await reader.read()).value);
+      await reader.cancel();
+      stream.enqueue(
+        new TextEncoder().encode('{"type":"block","block":{"data":"半截'),
+      );
+      stream.close();
+    },
+  });
+  const blocks = await readChatStream(
+    new Response(broken, { headers: initial.headers }),
+    [],
+    () => {},
+    () => research++,
+    (step) => stages.push(step.stage),
+    controller.signal,
+  );
+  assert.equal(requests.mock.callCount(), 1);
+  assert.equal(research, 1);
+  assert.deepEqual(stages, ['review']);
+  assert.deepEqual(blocks, session.getAllBlocks());
+  assert.equal(answerText(blocks), body);
+});
+
+test('browser recovery is bounded and never resubmits failed or cancelled research', async (t) => {
+  const headers = { 'X-Vane-Session-Id': crypto.randomUUID() };
+  const read = (body, signal = new AbortController().signal) =>
+    readChatStream(
+      new Response(body, { headers }),
+      [],
+      () => {},
+      () => {},
+      undefined,
+      signal,
+    );
+  const requests = t.mock.method(
+    globalThis,
+    'fetch',
+    async () => new Response('', { headers }),
+  );
+  await assert.rejects(read('{"type":"error","data":"终审失败"}'), /终审失败/);
+  await assert.rejects(read('', AbortSignal.abort()));
+  await assert.rejects(read('{"type":"messageEnd"}'), /未收到回答正文/);
+  assert.equal(requests.mock.callCount(), 0);
+  await assert.rejects(
+    read(
+      new ReadableStream({
+        start(stream) {
+          stream.error(new TypeError('terminated'));
+        },
+      }),
+    ),
+    /回答传输中断/,
+  );
+  assert.equal(requests.mock.callCount(), 1);
+  await assert.rejects(read(''), /回答传输中断/);
+  assert.equal(requests.mock.callCount(), 2);
 });

@@ -276,6 +276,19 @@ test('match Q3 and nine-month revenue to cash only on the same native table, inc
   const draft = '## 摘要\n\n' + cited + '\n\n## 回款\n\n' + cited;
   const headings = ['摘要', '回款'];
   assert.equal(missingComparison(draft, signal, headings), 6);
+  const prior = [
+    '| 报告期 | 营业收入同比（%） | 经营活动现金流量净额同比（%） | 依据 |',
+    '|---|---:|---:|---|',
+    '| 2025年1—9月 | 17.8 | 20.8 | [1]（PDF 第 3 页） |',
+    '| 2025年7—9月 | 22.1 | -5.7 | [1]（PDF 第 3 页） |',
+  ].join('\n');
+  assert.equal(missingComparison(draft, signal, headings, prior), undefined);
+  for (const other of [
+    prior.replace('-5.7', '5.7'),
+    prior.replace('3 页', '4 页'),
+    prior.replace('同比（%）', '（元）'),
+  ])
+    assert.equal(missingComparison(draft, signal, headings, other), 6);
   assert.equal(
     missingComparison(draft + '\n\n' + signal.text, signal, headings),
     undefined,

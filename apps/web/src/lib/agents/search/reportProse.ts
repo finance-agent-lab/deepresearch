@@ -12,7 +12,7 @@ import type { SectionEvidence } from './types';
 const strip = (text: string) =>
   replaceCitations(text, () => '')
     .replace(
-      /[(（](?:PDF\s*)?(?:第\s*\d+(?:[,、]\s*\d+)*\s*页|p{1,2}\.\s*\d+)[）)]/gi,
+      /[(（](?:PDF\s*)?(?:物理\s*)?(?:第\s*\d+(?:[,，、–—至~-]\s*\d+)*\s*页|(?:pp?|pages?)\.?\s*\d+(?:[,，–—~-]\s*\d+)*)[）)]/gi,
       '',
     )
     .replace(/[*_]/g, '')
@@ -31,6 +31,136 @@ function isProse(line: string) {
     /\p{L}/u.test(s) &&
     !(hasCitation(line) && words(s).length < 15 && !/[。！？.!?]/.test(s))
   );
+}
+
+// Keep complete sentences, including punctuation, decimal points and PDF
+// locators. These boundaries are used for memory and repeated prose only.
+export function sentences(line: string) {
+  const parts: string[] = [];
+  let start = 0;
+  for (const m of line.matchAll(
+    /[。！？]+[”’」』]*\**|(?<!\b(?:pp?|dr|mrs?|ms|prof|e\.g|i\.e))[.!?](?=\s|$)/giu,
+  )) {
+    const end = m.index + m[0].length;
+    parts.push(line.slice(start, end).trim());
+    start = end;
+  }
+  const tail = line.slice(start).trim();
+  if (tail) parts.push(tail);
+  return parts;
+}
+
+// Ignore typographic differences and citation changes, but preserve years,
+// signs and decimal points so a parallel comparison is not treated as a copy.
+function proseKey(text: string) {
+  return key(text).replace(
+    /[。！？!?，、,:;：；“”’‘]|(?<!\d)\.|\.(?!\d)/gu,
+    '',
+  );
+}
+
+export function repeatedProseIssues(
+  text: string,
+  prior = '',
+  protectedText: string[] = [],
+) {
+  const protectedLines = new Set(protectedText.flatMap((s) => s.split('\n')));
+  const seen = new Map<string, string>();
+  const issues: string[] = [];
+  const cells = (row: string) =>
+    row
+      .trim()
+      .replace(/^\||\|$/g, '')
+      .split(/(?<!\\)\|/)
+      .map((s) => s.trim().normalize('NFKC'));
+  const numericCell = (cell: string) =>
+    /^(?!(?:19|20)\d{2}(?:年|$))[+−-]?\d[\d,.]*(?:%|‰|\p{L}+)?$/u.test(
+      strip(cell),
+    );
+  function scan(value: string, previous: boolean) {
+    const raw = value.split('\n');
+    const lines = maskNonProse(value).split('\n');
+    // Compare only complete rectangular tables. Sort whole rows so each
+    // amount stays attached to its subject, period, source and page.
+    for (let i = 0; i + 3 < lines.length; i++) {
+      if (!/^ {0,3}\S.*\|/.test(lines[i]) || !/^[\s|:-]+$/.test(lines[i + 1]))
+        continue;
+      const header = cells(lines[i]).map((s) =>
+        s === '报告期间' ? '报告期' : s,
+      );
+      const alignment = cells(lines[i + 1]);
+      if (
+        header.length < 2 ||
+        alignment.length !== header.length ||
+        !alignment.every((c) => /^:?-+:?$/.test(c))
+      )
+        continue;
+      const start = i;
+      let end = start + 2;
+      while (lines[end]?.includes('|')) end++;
+      i = end - 1;
+      const block = lines.slice(start, end);
+      if (
+        block.some(
+          (s, j) => s !== raw[start + j] || (j > 1 && protectedLines.has(s)),
+        )
+      )
+        continue;
+      const rows = block.slice(2).map(cells);
+      if (
+        rows.some((r) => r.length !== header.length) ||
+        rows.filter((r) => r.some(numericCell)).length < 2
+      )
+        continue;
+      const id =
+        'table:' +
+        JSON.stringify([header, rows.map((r) => JSON.stringify(r)).sort()]);
+      const location =
+        (previous ? '前文' : '') + '第 ' + (start + 1) + '–' + end + ' 行';
+      const source = seen.get(id);
+      if (source && !previous)
+        issues.push(
+          location +
+            '与' +
+            source +
+            '的数表完全重复。删除后表，引用前表并保留必要的原始引注，说明本节新增的判断。',
+        );
+      else seen.set(id, location);
+    }
+    for (const [i, line] of lines.entries()) {
+      if (protectedLines.has(raw[i]) || !isProse(line)) continue;
+      const parts = sentences(strip(line));
+      // A single observation may legitimately anchor two different arguments.
+      // Look for a copied whole paragraph or two consecutive copied sentences.
+      const excerpts = [line, ...parts.slice(1).map((s, j) => parts[j] + s)];
+      const location = (previous ? '前文' : '') + '第 ' + (i + 1) + ' 行';
+      for (const [j, excerpt] of excerpts.entries()) {
+        const token = proseKey(excerpt);
+        const minimum =
+          /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u.test(
+            token,
+          )
+            ? 28
+            : 64;
+        if (token.length < minimum) continue;
+        const id = (j ? 'pair:' : 'line:') + token;
+        const source = seen.get(id);
+        if (source && !previous) {
+          issues.push(
+            location +
+              '与' +
+              source +
+              '有重复论述。保留必要依据并说明本段独有的推论。',
+          );
+          break;
+        }
+        seen.set(id, location);
+      }
+    }
+  }
+  if (prior) scan(prior, true);
+  scan(text, false);
+  return issues;
 }
 
 // A gap-only chapter must name what is missing and the effect on its
@@ -86,6 +216,104 @@ export function chapterLines(
 
 type Chapter = ReturnType<typeof chapterLines>[number];
 
+// Compare a cited observation together with its immediate qualification.
+// Require substantial overlap in BOTH directions so a brief recap within
+// a new comparison does not look like a repeated passage.
+type Point = { chapter: Chapter; line: number; grams: Set<string> };
+function similarPoint(a: Set<string>, b: Set<string>) {
+  const needed = Math.max(a.size, b.size) * 0.74;
+  if (Math.min(a.size, b.size) < needed) return false;
+  let shared = 0;
+  for (const gram of a) if (b.has(gram)) shared++;
+  return shared >= needed;
+}
+
+// The same pair of measurements may legitimately support a second inference.
+// Give the editor locations to compare, without treating reuse as a defect.
+export function reusedComparisons(text: string, chapters: Chapter[]) {
+  const lines = maskNonProse(text).split('\n');
+  const previous = new Map<number, Map<string, number>[]>();
+  const points = new Map<string, Point[]>();
+  const warnings: string[] = [];
+  for (const chapter of chapters) {
+    const current = new Map<number, Map<string, number>>();
+    const flagged = new Set<number>();
+    for (const n of chapter.proseLines) {
+      const line = lines[n - 1];
+      const length = Array.from(strip(line).replace(/\s+/g, '')).length;
+      if (length > 500)
+        warnings.push(
+          `第 ${n} 行单段过长（${length} 个可读字符）。请保留核心判断、依据和关键限制，精简反复列举的检验条件。`,
+        );
+      const parts = sentences(line);
+      for (const [i, sentence] of parts.entries()) {
+        const citations = scanCitations(sentence);
+        const sources = new Set(citations.flatMap((c) => c.ids));
+        if (sources.size !== 1) continue;
+        const [id] = sources;
+        const next = parts[i + 1];
+        const point = proseKey(
+          sentence + (next && !hasCitation(next) ? next : ''),
+        );
+        if (
+          !flagged.has(id) &&
+          point.length >= 36 &&
+          /\p{Script=Han}/u.test(point)
+        ) {
+          const pages = [...new Set(citations.flatMap((c) => c.pages))].sort();
+          const anchors = point.match(
+            /[+−-]?\d+(?:\.\d+)?(?:%|个百分点|万?亿元|万元)?|高于|低于|上升|下降|增长|减少|相比|对比|相反/g,
+          );
+          const ref = JSON.stringify([id, pages, anchors]);
+          const grams = new Set(
+            Array.from({ length: point.length - 2 }, (_, j) =>
+              point.slice(j, j + 3),
+            ),
+          );
+          const history = points.get(ref) ?? [];
+          const other = history.find(
+            (p) => p.chapter !== chapter && similarPoint(grams, p.grams),
+          );
+          if (other) {
+            warnings.push(
+              `第 ${other.line} 行和第 ${n} 行对来源 [${id}] 的同一要点表述相近。保留新增比较或推论，压缩重复的事实和限定。`,
+            );
+            flagged.add(id);
+          }
+          history.push({ chapter, line: n, grams });
+          points.set(ref, history);
+        }
+        for (const [value] of key(sentence).matchAll(
+          /[-−]?\d+(?:,\d{3})*(?:\.\d+)?(?:%|个百分点|万?亿元|万元|亿块|万台|万辆|万吨)/gu,
+        )) {
+          const metrics = current.get(id) ?? new Map<string, number>();
+          metrics.set(value.replaceAll(',', '').replace('−', '-'), n);
+          current.set(id, metrics);
+        }
+      }
+    }
+    for (const [id, metrics] of current) {
+      if (metrics.size < 2) continue;
+      const history = previous.get(id) ?? [];
+      for (const other of history) {
+        const shared = [...metrics.keys()].filter((v) => other.has(v));
+        if (shared.length < 2) continue;
+        const locations = (rows: Map<string, number>) =>
+          [...new Set(shared.map((v) => rows.get(v)!))]
+            .sort((a, b) => a - b)
+            .join('、');
+        warnings.push(
+          `第 ${locations(other)} 行和第 ${locations(metrics)} 行复用了来源 [${id}] 的多项数值，请核对后文是否有新增推论`,
+        );
+        break;
+      }
+      history.push(metrics);
+      previous.set(id, history);
+    }
+  }
+  return warnings;
+}
+
 // Quoted spans are public report text. The reviewer cannot substitute a new
 // interpretation in the review notes for analysis missing from the manuscript.
 export const argumentSchema = z.strictObject({
@@ -102,6 +330,60 @@ export const integrationSchema = z
     ),
   })
   .nullable();
+
+// Locate a test of the central explanation in the manuscript itself. Both
+// outcomes must be developed together, not assembled from unrelated chapters.
+export const contrastSchema = z
+  .strictObject({
+    observationLine: z.number(),
+    alternative: z.string(),
+    test: z.string(),
+    firstOutcome: z.string(),
+    secondOutcome: z.string(),
+  })
+  .nullable();
+
+export function contrastIssue(
+  text: string,
+  chapters: Chapter[],
+  contrast: z.infer<typeof contrastSchema>,
+) {
+  if (!contrast) return '缺少可定位的竞争解释及区分两种解释的检验。';
+  const lines = maskNonProse(text).split('\n');
+  const { observationLine, alternative, test, firstOutcome, secondOutcome } =
+    contrast;
+  if (!chapters.some((c) => c.citationLines.includes(observationLine)))
+    return '检验必须从正文实际引用过的观测出发。';
+  const parts = [alternative, test, firstOutcome, secondOutcome];
+  if (parts.some((s, i) => parts.slice(0, i).some((p) => overlap(p, s))))
+    return '请分别指出竞争解释、检验方法和两种结果，不能复用同一句话。';
+  if (
+    !locate(
+      alternative,
+      chapters.flatMap((c) => c.proseLines),
+      lines,
+    )
+  )
+    return '竞争解释须出自正文，不能由审稿意见补写。';
+  for (const chapter of chapters) {
+    const candidates = chapter.proseLines.filter((n) => n >= observationLine);
+    const fields = [test, firstOutcome, secondOutcome];
+    const rows = fields.map((s) => locate(s, candidates, lines));
+    if (!rows.every(Boolean)) continue;
+    if (
+      !fields.some((s, i) =>
+        fields
+          .slice(0, i)
+          .some(
+            (p, j) =>
+              rows[i] === rows[j] && intersect(p, s, lines[rows[i]! - 1]),
+          ),
+      )
+    )
+      return;
+  }
+  return '请在同一章正文定位检验方法和两种不同结果对判断的影响，必须在引文行或其后，且摘录不能重叠。';
+}
 type Check = {
   line: number;
   treatment?: string;
@@ -117,12 +399,9 @@ export function narrativeScope(chapters: Chapter[], request: string) {
       ),
   );
   const body = core.length ? core : chapters;
-  const last =
-    body.findLast((c) =>
-      /^(?:结论|综合判断|综合研判|总结|conclusions?\b|synthesis\b)/i.test(
-        titleKey(c.section),
-      ),
-    ) ?? body.at(-1);
+  // Executive summaries often start with “综合判断” or “Conclusions”.
+  // Use the actual end of the argument, never its opening as its own close.
+  const last = body.at(-1);
   const closingLines = last?.proseLines.slice(-3) ?? [];
   // A concluding sentence cannot be the evidence for its own inference.
   // A short last chapter may have no independent premise of its own.
@@ -163,8 +442,24 @@ function digestOnly(text: string) {
   );
 }
 export function digestIssue(prose: string[]) {
-  const sentences = prose.filter((s) => words(s).length >= 8);
-  return sentences.length >= 2 && sentences.every(digestOnly);
+  const statements = prose
+    .flatMap((s) => sentences(strip(s)))
+    .filter((s) => words(s).length >= 5);
+  return statements.length >= 2 && statements.every(digestOnly);
+}
+
+// Budgets are soft for a single sentence. Never cut a qualifier, number,
+// citation or page locator in half to meet a character target.
+function memoryExcerpt(line: string | undefined, budget: number, tail = false) {
+  if (!line || line.length <= budget) return line;
+  const parts = sentences(line);
+  if (tail) parts.reverse();
+  let result = '';
+  for (const part of parts) {
+    if (result && part.length + result.length + 1 > budget) break;
+    result = (tail ? part + ' ' + result : result + ' ' + part).trim();
+  }
+  return result;
 }
 
 // Carry the interpretation forward, including uncited conditional reasoning
@@ -176,16 +471,20 @@ export function argumentMemory(text: string, sections: SectionEvidence[]) {
     const decisive = prose.filter((p) => reasoning.test(p) && !digestOnly(p));
     return {
       section: c.section,
-      finding: prose[0]?.slice(0, 220),
-      comparison: decisive
-        .find((p) => p !== prose[0] && hasCitation(p))
-        ?.slice(0, 260),
-      consequence: (decisive.at(-1) ?? prose.at(-1))?.slice(-280),
+      finding: memoryExcerpt(prose[0], 220),
+      comparison: memoryExcerpt(
+        decisive.find((p) => p !== prose[0] && hasCitation(p)),
+        260,
+      ),
+      consequence: memoryExcerpt(decisive.at(-1) ?? prose.at(-1), 280, true),
     };
   });
 }
 
 export const proseInstructions = [
+  'For a long report with narrative.bridge and at least one analysis chapter, require ONE consequential test of the central uncertainty. Give contrast with observationLine (a cited premise), alternative (credible rival interpretation from prose), test (one concrete discriminating comparison), firstOutcome and secondOutcome (how two different possible results change what can be concluded). Use four separate short verbatim phrases, 6–120 characters each. Locate test and both implications in the SAME substantive chapter, on or after observationLine. Check that this comparison actually separates the stated rivals. Ask what each rival predicts, and whether an unmeasured change could produce either outcome. A mismatch between a proxy and the target does not identify its cause. Where several factors move together, do not attribute the result to one component. Require matched scope, time and outcomes or a narrowed inference. Reject generic calls to monitor, ungrounded predictions, and tautologies. If missing, improve the prose. With edits, blockers, no analysis or no bridge use contrast=null.',
+  'Treat reusedComparisons as leads only. Keep new comparisons and inferences. Where a later passage merely restates an earlier contrast, develop its distinct implication using existing evidence. In a long paragraph trim repeated conditions before adding more qualifications. Preserve supported observations and citations. Length and reuse alone are never blockers.',
+  'Stress-test the decision rule with a counterexample. Could a decline meet the stated success criterion? Lack of an increase includes declines. Lack of significance does not demonstrate equivalence. For joint outcomes check all conditions on the same units. Check group counts, timing, denominator changes, and whether the actual contrast identifies the effect claimed. A component shared by both arms cannot be judged effective from their difference. Narrow conclusions and recommendations accordingly.',
   'Evaluate what the READER learns, not how many citations or words appear. Assess the chapter as a whole. A limitation alone, repeating the headline or saying what to check later is not analysis. Require a specific inference, a reason grounded in an observed contrast, and a rival explanation or observation that narrows or reverses that inference. Do not force causal claims.',
   'For each chapterCheck include argument with three SHORT verbatim excerpts of manuscript prose in this chapter: judgment (author’s answer), reason (how the evidence leads there), challenge (boundary, rival or reversal). Each is 6–120 characters, exact continuous text from one proseLines entry without Markdown, ellipses, or citation markers. Distinct, non-overlapping spans. Choose interpretationLine containing reason or judgment. A report of what a source said cannot by itself serve as the author’s inference.',
   'For evidence_gap quote the specific missing comparison as reason and the exact inference it prevents as judgment. challenge can be empty for a gap or a compact request. Do not classify supported analysis with caveats as a gap.',
@@ -205,9 +504,21 @@ function locate(fragment: string, candidates: number[], lines: string[]) {
   return candidates.find((n) => key(lines[n - 1]).includes(excerpt));
 }
 function overlap(first: string, second: string) {
-  const a = words(first),
-    b = words(second);
+  const a = proseKey(first),
+    b = proseKey(second);
   return a.includes(b) || b.includes(a);
+}
+
+// Even the earliest possible first quotation must end before the latest
+// possible second one starts (or vice versa). A shared line alone is fine.
+function intersect(first: string, second: string, line: string) {
+  const text = key(line);
+  const a = key(first),
+    b = key(second);
+  return (
+    text.indexOf(a) + a.length > text.lastIndexOf(b) &&
+    text.indexOf(b) + b.length > text.lastIndexOf(a)
+  );
 }
 
 export function auditProse(
@@ -221,8 +532,8 @@ export function auditProse(
   const lines = maskNonProse(text).split('\n');
   const chapters = chapterLines(text, sections, protectedText);
   const scope = narrativeScope(chapters, request);
-  const issues: string[] = [];
-  const warnings: string[] = [];
+  const issues = repeatedProseIssues(text, '', protectedText);
+  const warnings = reusedComparisons(text, chapters);
   const used = new Set<string>();
   const legacy = integration === undefined && !checks?.some((c) => c.argument);
   let analyzed = 0,
@@ -256,6 +567,7 @@ export function auditProse(
     const reasonLine = locate(reason, c.proseLines, lines);
     const challengeLine = locate(challenge, c.proseLines, lines);
     const claims = [judgment, reason, ...(challenge ? [challenge] : [])];
+    const locations = [judgmentLine, reasonLine, challengeLine];
     if (
       !judgmentLine ||
       !reasonLine ||
@@ -264,10 +576,18 @@ export function auditProse(
     )
       fail('判断和理由必须取自本章正文，分析行须包含其中之一');
     else if (
-      claims.some((q, k) => claims.slice(0, k).some((p) => overlap(p, q))) ||
-      used.has(words(reason))
+      claims.some((q, k) =>
+        claims.slice(0, k).some((p, j) => {
+          const row = locations[k];
+          return (
+            overlap(p, q) ||
+            (row && row === locations[j] && intersect(p, q, lines[row - 1]))
+          );
+        }),
+      ) ||
+      used.has(proseKey(reason))
     )
-      fail('分析摘录重复，请分别指出判断、推导和边界');
+      fail('分析摘录重复或重叠，请分别指出判断、推导和边界');
     else if (
       gap &&
       !(
@@ -287,7 +607,7 @@ export function auditProse(
     else if (!gap && digestOnly(judgment) && digestOnly(reason))
       fail('原文摘录只转述消息，未说明为什么能得出判断');
     else {
-      used.add(words(reason));
+      used.add(proseKey(reason));
       if (gap) gaps++;
       else analyzed++;
       return {
@@ -341,8 +661,8 @@ export function auditProse(
     }
   }
   if (scope.bridge) {
-    const start = scope.openingLines.map((n) => words(lines[n - 1]));
-    if (scope.closingLines.some((n) => start.includes(words(lines[n - 1]))))
+    const start = scope.openingLines.map((n) => proseKey(lines[n - 1]));
+    if (scope.closingLines.some((n) => start.includes(proseKey(lines[n - 1]))))
       issues.push('结尾逐字复用了开篇段落，需综合前文更新判断');
     // Reusing sources is often appropriate. Flag for reading, never force
     // another citation merely to improve the apparent breadth of a report.

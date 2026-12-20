@@ -29,7 +29,7 @@ if (!Array.isArray(sources))
   throw new Error('Expected an array in sources.json');
 const research = await inspectResearch(dir, prompt, answer, sources);
 const unique = (values) => [...new Set(values)];
-const list = (items) => items.join('、') || '—';
+const list = (items) => (Array.isArray(items) && items.join('、')) || '—';
 const size = (s) => s.replace(/\s/g, '').length;
 const kind = (source) => {
   const m = source?.metadata;
@@ -362,6 +362,23 @@ const md = [
     (r) => '- 行 ' + r.line + '　#' + r.id + '　' + r.problem,
   ),
   '',
+  ...(chapters.some((c) => c.contribution)
+    ? [
+        '## 写前规划与定稿对照',
+        '',
+        '规划中的判断须经原文复核。对照定稿，检查各章是否推进了研究问题，复用证据时是否产生了新的推论。',
+        '',
+        '| 章 | 承接章节 | 计划新增的分析 | 写前选材编号 | 定稿引文编号 |',
+        '|---|---|---|---|---|',
+        ...chapters
+          .filter((c) => c.contribution)
+          .map(
+            (c) =>
+              `| ${c.id} · ${cell(c.section)} | ${list(c.buildsOn)} | ${cell(c.contribution)} | ${list(c.synthesisIds)} | ${list(c.sourceIds)} |`,
+          ),
+        '',
+      ]
+    : []),
   ...(trace.financial
     ? [
         '## 金融研究复核',
@@ -450,6 +467,86 @@ const md = [
               (r.challengeLine ? '，边界第 ' + r.challengeLine + ' 行' : ''),
           ),
         ...trace.prose.warnings.map((w) => '- 待复查　' + cell(w)),
+        '',
+      ]
+    : []),
+  ...(trace.computedComparisons?.length
+    ? [
+        '## 原表计算',
+        '',
+        ...trace.computedComparisons.map(
+          (c) => '- ' + cell(c.section) + '　' + cell(c.text),
+        ),
+        '',
+      ]
+    : []),
+  ...(trace.grounding
+    ? [
+        '## 引文与原文对照',
+        '',
+        trace.grounding.status === 'legacy'
+          ? '生成时未记录逐来源复核，本次仅检查可定位的归因和引文问题。'
+          : '共 ' +
+            trace.grounding.targets.length +
+            ' 个来源与物理页组合。每组抽取一处代表性主张。文字匹配只确认位置，仍须逐句核对证据是否支持推论。',
+        trace.grounding.inference
+          ? '归因复核涉及 ' +
+            trace.grounding.inference.count +
+            ' 句，其中有依据的复议记录 ' +
+            trace.grounding.inference.rebuttals +
+            ' 项。离线重查记录与原文的对应关系，未重新调用模型。'
+          : '缺少新版归因复核记录，以下仅检查可定位的证据冲突。',
+        ...trace.grounding.causal.map(
+          (f) => '- 第' + f.line + '行　' + cell(f.reason),
+        ),
+        ...(trace.grounding.numericIssues.length
+          ? [
+              '',
+              '按当前规则重查，待核项目包括 ' +
+                trace.grounding.numericIssues
+                  .slice(0, 12)
+                  .map((s) => cell(s))
+                  .join('、') +
+                '。请对照原始表头和正文口径。',
+            ]
+          : []),
+        ...(trace.grounding.contrast
+          ? [
+              '',
+              '竞争解释　' + cell(trace.grounding.contrast.alternative),
+              '区分方法　' + cell(trace.grounding.contrast.test),
+              '两种结果　' +
+                cell(trace.grounding.contrast.firstOutcome) +
+                ' / ' +
+                cell(trace.grounding.contrast.secondOutcome),
+            ]
+          : []),
+        ...(trace.grounding.checks.length
+          ? [
+              '',
+              '| 来源 | 涉及行 | 选取行 | 主张原句摘录 | 来源原句摘录 |',
+              '|---|---|---:|---|---|',
+              ...trace.grounding.targets.map((target) => {
+                const check = trace.grounding.checks.find(
+                  (c) => c.id === target.id,
+                );
+                return (
+                  '| #' +
+                  target.sourceIndex +
+                  (target.page ? ' 第 ' + target.page + ' 页' : '') +
+                  ' | ' +
+                  list(target.lines) +
+                  ' | ' +
+                  (check?.line ?? '—') +
+                  ' | ' +
+                  cell(check?.claim ?? '') +
+                  ' | ' +
+                  cell(check?.quote ?? '') +
+                  ' |'
+                );
+              }),
+            ]
+          : []),
         '',
       ]
     : []),

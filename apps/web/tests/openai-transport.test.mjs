@@ -1,6 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { z } from 'zod';
+import SessionManager from '../src/lib/session.ts';
+import { withTrace } from '../src/lib/trace.ts';
 import OpenAILLM from '../src/lib/models/providers/openai/openaiLLM.ts';
 import { researchTools } from '../src/lib/models/providers/openai/researchTools.ts';
 import { searchError } from '../src/lib/agents/search/errors.ts';
@@ -66,6 +71,68 @@ test('only complete structured answers are accepted and errors cannot trigger a 
     (e) => e.status === 429 && !searchError(e).includes('do-not-log'),
   );
   assert.equal(fetch.mock.callCount(), 6);
+});
+
+test('private traces distinguish truncated plans and tools without saving their rejected output', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'vane-limit-'));
+  const before = { ...process.env };
+  t.after(async () => {
+    for (const key of ['DATA_DIR', 'VANE_TRACE']) {
+      if (before[key] === undefined) delete process.env[key];
+      else process.env[key] = before[key];
+    }
+    await rm(dir, { recursive: true, force: true });
+  });
+  process.env.DATA_DIR = dir;
+  process.env.VANE_TRACE = '1';
+  const session = new SessionManager();
+  const requests = t.mock.method(globalThis, 'fetch', async (url) =>
+    Response.json(
+      String(url).endsWith('/responses')
+        ? {
+            status: 'incomplete',
+            incomplete_details: { reason: 'max_output_tokens' },
+            output: [{ type: 'function_call', arguments: 'discard-this' }],
+          }
+        : {
+            choices: [
+              { finish_reason: 'length', message: { content: 'discard-this' } },
+            ],
+          },
+    ),
+  );
+  const response = await withTrace('chat', {}, session, async () => {
+    const llm = new OpenAILLM({ apiKey, model });
+    await assert.rejects(
+      llm.generateObject({ ...input, schema: z.object({ ok: z.boolean() }) }),
+      /Incomplete OpenAI response/,
+    );
+    await assert.rejects(
+      llm.generateText({
+        ...input,
+        tools: [{ name: 'done', description: 'done', schema: z.object({}) }],
+      }),
+      /Incomplete research tool response/,
+    );
+    session.emit('error', { data: 'failed' });
+    return new Response();
+  });
+  const id = response.headers.get('x-vane-trace-id');
+  const raw = await readFile(
+    join(dir, 'data', 'traces', id, 'events.jsonl'),
+    'utf8',
+  );
+  assert.equal(requests.mock.callCount(), 2);
+  assert.doesNotMatch(raw, /discard-this/);
+  assert.deepEqual(
+    raw
+      .trim()
+      .split('\n')
+      .map(JSON.parse)
+      .filter((e) => e.name === 'model.error')
+      .map((e) => e.data.response.finishReason),
+    ['length', 'max_output_tokens'],
+  );
 });
 
 test('truncated SSE, refusal, content filter, blank and post-terminal text fail even with tracing disabled', async (t) => {

@@ -1,3 +1,4 @@
+import { matchesSegmentNote } from './financialNote.ts';
 import {
   amountKey,
   scales,
@@ -7,7 +8,16 @@ import {
   energyKey,
 } from '../../utils/measurement.ts';
 import type { Chunk } from '@/lib/types';
+import {
+  annualIssuer,
+  annualAmountIssuer,
+  annualTableLine,
+  bindAnnualOrder,
+  sameIssuer,
+} from './reportAnnualClaims.ts';
+import { webScope, webParagraphs } from './reportWebParagraphs.ts';
 import { corroboratedFlows } from './annualFlows.ts';
+import { reportPeriod } from './financialSegments.ts';
 import {
   financialCells,
   financialColumn,
@@ -17,18 +27,27 @@ import {
 } from './financialTables.ts';
 import {
   annualBulletinCells,
+  annualRevenueCell,
+  matchesAnnualRevenue,
   annualTradeColumns,
+  annualVolumeChange,
+  annualVolumeRows,
+  categoryRatePair,
+  continuedAnnualRate,
+  matchesCategoryRate,
   matchesTradeTable,
   pairedTradeHeaders,
   statisticalCells,
   statisticalWindow,
   tradeTableRow,
+  type CategoryRate,
 } from './statisticalTables.ts';
 import { monthlyTradeComparison, tradeNarrative } from './tradeNarrative.ts';
 import { volumeRowProduct, volumeTableRows } from './productVolumes.ts';
 import { evidencePassages } from '../../utils/pdfEvidence.ts';
 import {
   withoutFences,
+  markdownFences,
   maskNonProse,
   scanCitations,
   replaceCitations,
@@ -132,7 +151,102 @@ function metricBefore(prefix: string) {
     return 'operating_cash_flow';
 }
 
-function numeric(s: string) {
+// Typed sample keys never enter the ordinary number/amount namespace.
+// An institution count is not an employee count, and a comparison group
+// cannot support a claim about participants in the intervention.
+function sampleKey(value: string, noun: string, control: boolean) {
+  const kind = /^(?:员工|雇员|职工|employees?|workers?)$/i.test(noun)
+    ? 'worker'
+    : /^(?:组织|机构|organi[sz]ations?)$/i.test(noun)
+      ? 'organization'
+      : 'company';
+  return [
+    'sample',
+    kind,
+    control ? 'control' : 'study',
+    value.replaceAll(',', ''),
+  ].join(':');
+}
+
+function chineseSamples(text: string, source = false) {
+  const counts = new Map<number, { label: string; key: string }>();
+  for (const m of text.matchAll(
+    /(?<![\d+\-])(?<!\d[.,])([1-9]\d{0,2}(?:,\d{3})+|[1-9]\d{0,8})\s*(家|名|位|个)\s*(?:(比较|对照|参与|参试|试验|试点|实验|干预)(?:组)?(?:的)?)?(组织|机构|企业|公司|员工|雇员|职工)/gu,
+  )) {
+    const [, value, unit, role, noun] = m;
+    const left = text.slice(Math.max(0, m.index - 20), m.index).trimEnd();
+    const right = text.slice(m.index + m[0].length, m.index + m[0].length + 12);
+    const control =
+      /比较|对照/.test(role ?? '') ||
+      /(?:对照|比较)组(?:中|的)?(?:共计|共|包含|有|为|纳入|包括|涉及|选取|设有)*(?:了)?$/.test(
+        left,
+      ) ||
+      /^(?:作为|被选为|属于|为)(?:比较|对照)组/.test(right);
+    if (source && /(?:约|逾|超过|至少|将近|近|不满|不足)$/.test(left)) continue;
+    const compatible = /员工|雇员|职工/.test(noun)
+      ? unit !== '家'
+      : unit !== '名' && unit !== '位';
+    counts.set(m.index, {
+      label: value.replaceAll(',', '') + unit,
+      key: compatible ? sampleKey(value, noun, control) : 'invalid-sample-unit',
+    });
+  }
+  return counts;
+}
+
+// Only the passage itself can establish that these numbers describe a
+// study. A recruitment target, fraction or a bare numeral is insufficient.
+function studyCounts(text: string) {
+  const keys = new Set<string>();
+  for (const sentence of normalize(text).split(/(?<=[。!?])|(?<=\.)\s+|\n/)) {
+    for (const { key } of chineseSamples(sentence, true).values())
+      if (key.startsWith('sample:')) keys.add(key);
+    // Retain the printed qualifier. Only a claim with the same qualifier
+    // can resolve this count; do not strip arbitrary text before “公司”.
+    for (const [, count, region, noun] of sentence.matchAll(
+      /(?:^|(?<!\d)[,;])\s*([1-9]\d{0,7})家([\p{Script=Han}]{1,4}国)(公司|企业)的(?:约|逾)?[\d,]+名(?:员工|职工)参加(?:了)?[^。;,]{0,20}(?:试点|试验|实验)/gu,
+    ))
+      keys.add(sampleKey(count, noun, false) + ':' + region);
+    if (
+      !/\b(?:trial|study|experiment|survey|pilot|intervention)\b/i.test(
+        sentence,
+      ) ||
+      /\b(?:target|planned|aims?|expects?|intends?|projected|proposed)\b/i.test(
+        sentence,
+      )
+    )
+      continue;
+    for (const m of sentence.matchAll(
+      /(?<![\w+./-])(?<!\d,)([1-9]\d{0,2}(?:,\d{3})+|[1-9]\d{0,8})\s+(?:(control|comparison|participating|intervention|experimental|pilot|trial)\s+)?(employees?|workers?|organi[sz]ations?|compan(?:y|ies)|firms?|business(?:es)?)\b/gi,
+    )) {
+      const left = sentence.slice(0, m.index).trimEnd();
+      const right = sentence.slice(m.index + m[0].length);
+      if (
+        /\b(?:out of|up to|over|about|roughly|approximately|nearly|more than|at least|under|at most)$/i.test(
+          left,
+        )
+      )
+        continue;
+      const control =
+        /^(?:control|comparison)$/i.test(m[2] ?? '') ||
+        /\b(?:control|comparison) group (?:of|included|comprised)$/i.test(
+          left,
+        ) ||
+        /^\s+in (?:the )?(?:comparison|control) group\b/i.test(right);
+      if (
+        !control &&
+        !/\b(?:data from|study of|sample of|included|involves?|involved|enrolled|surveyed|recruited|(?:employees?|workers?) (?:spanning|across))$/i.test(
+          left,
+        )
+      )
+        continue;
+      keys.add(sampleKey(m[1], m[3], control));
+    }
+  }
+  return keys;
+}
+
+function numeric(s: string, sampleScope = false) {
   const tokens: {
     label: string;
     key: string;
@@ -142,14 +256,22 @@ function numeric(s: string) {
   // Chinese research notes often shorten a change in a rate to "pct".
   // An English percentage or a growth rate alone is not a percentage point.
   const text = normalize(s)
+    // A postposed currency precedes its scale in “1,200人民币千元”.
+    .replace(/(?<=\d)[ \t]*人民币[ \t]*(?=(?:万亿|百万|亿|万|千)?元)/g, '')
     .replace(/\\%/g, '%')
     .replace(/\{,\}/g, ',')
     .replace(
       /((?:毛利率|净利率|费用率|占比|市占率|渗透率|负债率|覆盖率)[^。！？；\n]{0,24}?(?:同比|环比|增加|提升|下降|上升|减少|下滑|回落|降低)\s*[+-]?\d+(?:\.\d+)?)\s*pct\b/gi,
       '$1个百分点',
     );
+  const counts = sampleScope ? chineseSamples(text) : undefined;
   for (const match of text.matchAll(amountPattern)) {
     const [, prefix = '', value, scale = '', suffix = ''] = match;
+    const sample = counts?.get(match.index + match[0].indexOf(value));
+    if (sample && !prefix && !scale) {
+      tokens.push(sample);
+      continue;
+    }
     if (!prefix && !suffix && !/^[a-z]/i.test(scale)) continue;
     if (!scale && /^[块片套]$/.test(suffix)) {
       const before = text.slice(0, match.index).trimEnd();
@@ -356,8 +478,98 @@ function checkSeries(
   }
 }
 
+// Annual comparisons sometimes put the denomination once at the start
+// of the paragraph. Restore it for auditing both bare operands only. No
+// declaration can carry into another paragraph, a code block or a table.
+function groupedMoney(row: string, unbound: (pair: string) => void) {
+  if (row.includes('|') || !/,\d{3}/.test(row)) return row;
+  const denominations = (prefix: string) =>
+    new Set(
+      [
+        ...prefix
+          .replace(/[\s*]/g, '')
+          .matchAll(
+            /(?:以|按|单位[:为])(?:人民币)?((?:千|万|百万|亿)?元)(?=列示|列报|计|为单位|[,;:。])/g,
+          ),
+      ].map((m) => m[1]),
+    );
+  // "分别为 A 和 B" can omit both units after a paragraph declaration.
+  // Reconstruct the suffix for the existing year-pair check. Do not allow
+  // removing a unit to turn a rejected financial comparison into plain text.
+  row = row.replace(
+    /(?:营业收入|营收|(?:扣非)?(?:归母)?净利润|利润总额|经营现金流净额)(?:分别|依次)为\s*[+-]?\d{1,3}(?:,\d{3})+(?:\.\d+)?\s*[和及与、]\s*[+-]?\d{1,3}(?:,\d{3})+(?:\.\d+)?(?=\s*(?:,(?!\d)|[;。\[]|$))/g,
+    (pair, index) => {
+      const units = denominations(row.slice(0, index));
+      if (units.size === 1) return pair + [...units][0];
+      unbound(pair);
+      return pair;
+    },
+  );
+  return row.replace(
+    /(营业收入|营收|(?:扣非)?(?:归母)?净利润|利润总额|经营现金流净额)(?:从|由)((?:19|20)\d{2}年的?)?([+-]?\d{1,3}(?:,\d{3})+(?:\.\d+)?)(?:升至|增至|降至|减至|转为)((?:19|20)\d{2}年的?)?([+-]?\d{1,3}(?:,\d{3})+(?:\.\d+)?)(?:人民币)?((?:千|万|百万|亿)?元)?(?=[,;。\s\[]|$)/g,
+    (pair, metric, from, a, to, b, suffix, index) => {
+      const units = denominations(row.slice(0, index));
+      if (suffix) units.add(suffix);
+      if (units.size !== 1) {
+        unbound(pair);
+        return pair;
+      }
+      const [unit] = units;
+      // Retain each printed year and bind the metric to both operands.
+      return (
+        ',' +
+        (from ?? '') +
+        metric +
+        a +
+        unit +
+        ',' +
+        (to ?? '') +
+        metric +
+        b +
+        unit
+      );
+    },
+  );
+}
+
+// An explicit two-year order can govern adjacent metric pairs in the
+// same claim. Restore only the printed shared denomination, never the
+// amount, and never carry the order across another clause or citation.
+function annualMoneyPairs(line: string) {
+  if (!/(?:分别|依次)为/.test(line)) return line;
+  let years: string[] | undefined;
+  let last = 0;
+  return line.replace(
+    /(?:(?<!\d|年[、,和及与])((?:19|20)\d{2}年)\s*[、,和及与]\s*((?:19|20)\d{2}年)的?)?((?:合并)?(?:营业收入|营收|(?:扣非)?(?:归母)?净利润|利润总额|经营现金流净额))(?:分别|依次)为\s*([+-]?[\d,]+(?:\.\d+)?)\s*(?:(?:人民币)?((?:万亿|千|万|百万|亿)?元))?\s*[和及与、]\s*([+-]?[\d,]+(?:\.\d+)?)\s*(?:人民币)?((?:万亿|千|万|百万|亿)?元)(?!\s*[和及与、]\s*[+-]?\d)/g,
+    (pair, first, second, metric, a, firstUnit, b, unit, offset) => {
+      if (!tableNumber.test(a) || !tableNumber.test(b)) return pair;
+      if (first && second) years = [first, second];
+      else if (!/^\s*,\s*$/.test(line.slice(last, offset))) years = undefined;
+      last = offset + pair.length;
+      if (!years)
+        return metric + '分别为' + a + (firstUnit ?? unit) + '和' + b + unit;
+      return (
+        years[0] +
+        metric +
+        a +
+        (firstUnit ?? unit) +
+        ',' +
+        years[1] +
+        metric +
+        b +
+        unit
+      );
+    },
+  );
+}
+
 // Interpret a numeric table cell with its column's unit, never its neighbor's.
-function* sentences(markdown: string, unresolved?: (cell: string) => void) {
+function* sentences(
+  markdown: string,
+  unresolved?: (cell: string) => void,
+  unbound?: (pair: string) => void,
+  ambiguous?: (issue: string) => void,
+) {
   let headers: string[] = [];
   let flows: string[] | undefined;
   let units: string[] = [];
@@ -370,7 +582,10 @@ function* sentences(markdown: string, unresolved?: (cell: string) => void) {
       visible[index] === '[' ? mark : ' ',
     ),
   ).replace(/`+[^`\n]*`+/g, '');
-  for (const raw of prose.split('\n')) {
+  // NFKC would turn a Chinese web paragraph locator into a Markdown link.
+  // Only separate a printed full-width locator after masking genuine links.
+  const located = prose.replace(/\]（(?=\s*网页\s*第\s*\d)/g, '] （');
+  for (const raw of located.split('\n')) {
     const row = normalize(raw);
     if (row.includes('|')) {
       // “公司｜业务” inside a Markdown cell uses a full-width separator.
@@ -495,7 +710,8 @@ function* sentences(markdown: string, unresolved?: (cell: string) => void) {
     } else units = [];
     // A sentence-final mark inside a quotation may precede the attribution
     // and citation in the same enclosing sentence. Never cross an ordinary stop.
-    yield* row.split(
+    const amounts = unbound ? groupedMoney(row, unbound) : row;
+    yield* (ambiguous ? bindAnnualOrder(amounts, ambiguous) : amounts).split(
       /(?<=[。！？!?])(?![”’」』"])|(?<!\b(?:p|pp|vs|dr|mr|ms)\.)(?<=\.)\s+(?=[A-Z\d])/i,
     );
   }
@@ -520,13 +736,144 @@ const unverified =
 const identifier = /\b[A-Z][A-Z0-9]{0,23}-\d{3,12}\b/g;
 
 type Observation = ClaimContext & {
+  segmentNote?: FinancialCell['segmentNote'];
   column?: ReturnType<typeof financialColumn>;
   continued?: boolean;
+  scopedAnnual?: boolean | 'quarter';
+  annualRow?: string;
+  annualRevenue?: NonNullable<ReturnType<typeof annualRevenueCell>>;
+  quotedMetric?: string;
+  filingYear?: string;
   statistical?: boolean;
+  category?: CategoryRate;
+  shareOf?: string;
   restated?: FinancialCell['restated'];
   trade?: string;
+  rmbRate?: boolean;
   table?: string;
 };
+
+// Use the exact row name. If the author supplies a named subject, the
+// company name must match the running title. A stock ticker, a nickname,
+// or "该指标" cannot establish an additional annual value.
+function matchesAnnualQuote(
+  context: string,
+  item: Observation,
+  change: boolean,
+) {
+  if (!item.issuer || !item.year || /归母|归属|重述|调整/.test(context))
+    return false;
+  let lead = context.replace(/\*/g, '');
+  // "A 2025 annual report, 2024 metric" names two different dates.
+  // Bind the document date and owner to the repeated printed heading
+  // before checking the observation against the actual year column.
+  const heading = lead.match(
+    /^(?:据|根据|按)?([\p{L}]{2,30})((?:19|20)\d{2})年(?:年度报告|年报)摘要的?主要指标表(?:列示|显示|披露)?,/u,
+  );
+  if (heading) {
+    if (heading[2] !== item.filingYear || !sameIssuer(heading[1], item.issuer))
+      return false;
+    lead = heading[1] + lead.slice(heading[0].length);
+  }
+  const label = lead.match(
+    /[“「"]([\p{L}]{2,28})[”」"]((?:同比|较(?:19|20)\d{2}年)?(?:增加|增长|减少|下降)|为|列示为|达到)$/u,
+  );
+  if (!label || label[1] !== item.quotedMetric) return false;
+  const rate = item.column === 'change';
+  if (rate !== change || rate !== /增加|增长|减少|下降/.test(label[2]))
+    return false;
+  const compared = label[2].match(/^较(\d{4})年/);
+  if (compared && Number(compared[1]) + 1 !== Number(item.year)) return false;
+  const before = lead.slice(0, label.index);
+  const stem = item.issuer.replace(
+    /(?:股份有限公司|有限责任公司|有限公司)$/,
+    '',
+  );
+  const owner = before
+    .replace(
+      /^(?:据|根据)?(?:年报)?摘要(?:主要指标表)?(?:另列|列示|显示|披露)?,?/,
+      '',
+    )
+    .replace(/(?:年报)?摘要另列$/, '');
+  if (rate && !owner) return true;
+  return [item.issuer, stem].some(
+    (name) => name.length >= 2 && owner === name + item.year + '年',
+  );
+}
+
+// “营收和经营现金流净额分别同比增长 X% 和 Y%” is an ordered
+// comparison. Carry only the explicit labels to an immediately adjacent
+// “其…两项增速” continuation. Dates and references stay in their own claim.
+function ratePair(sentence: string) {
+  const pair = sentence
+    .replace(/[\s*]/g, '')
+    .match(
+      /(营收|营业收入|经营(?:活动(?:产生的)?)?现金流(?:量)?(?:净额)?)[和与及](营收|营业收入|经营(?:活动(?:产生的)?)?现金流(?:量)?(?:净额)?)分别(?:同比)?(?:增长|增加|为)[+-]?\d+(?:\.\d+)?%[和与及][+-]?\d+(?:\.\d+)?%/,
+    );
+  if (!pair) return;
+  const first = metricBefore(pair[1]);
+  const second = metricBefore(pair[2]);
+  if (first && second && first !== second) return [first, second];
+}
+
+// A three-year summary may print the newest year first and the comparison
+// year after the change column. For an ordered list in prose, require all
+// years, units and amounts to resolve together in one native row and page.
+function matchesAnnualPanel(
+  line: string,
+  claim: Observation,
+  item: Observation,
+  index: Map<string, Observation[]>,
+) {
+  if (!item.metric || !item.year || claim.trade) return false;
+  const compact = line.replace(/[\s*]/g, '');
+  if (!/(?:依次|分别)为/.test(compact))
+    return (
+      !!claim.year &&
+      claim.metric === item.metric &&
+      compatibleScope(claim, item) &&
+      (!claim.column || claim.column === item.column)
+    );
+  const series = compact.match(
+    /(?<!\d|年[、,和及与])((?:(?:19|20)\d{2}年[、,和及与]){1,2}(?:19|20)\d{2}年)的?(经营(?:活动(?:产生的)?)?现金流(?:量?净额)?|营业收入|利润总额|归母净利润|归属于上市公司股东的净利润)(?:依次|分别)为/,
+  );
+  if (
+    !series ||
+    metricBefore(series[2]) !== item.metric ||
+    !compatibleScope({ ...claim, year: undefined }, item)
+  )
+    return false;
+  const years = series[1].match(/\d{4}/g)!;
+  const values = compact
+    .slice(series.index! + series[0].length)
+    .split(/[。;\[]|,(?!\d)/, 1)[0]
+    .split(/[、和及与]/);
+  if (
+    values.length !== years.length ||
+    !values.every((v) =>
+      /^(?:人民币)?[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:万亿|百万|亿|万|千)?元$/.test(
+        v,
+      ),
+    )
+  )
+    return false;
+  const amounts = numeric(compact);
+  if (new Set(years).size !== years.length || years.length !== amounts.length)
+    return false;
+  return amounts.every(
+    ({ key }, i) =>
+      key.startsWith('cny:') &&
+      index
+        .get(key)
+        ?.some(
+          (cell) =>
+            cell.annualRow === item.annualRow &&
+            cell.year === years[i] &&
+            cell.metric === item.metric &&
+            cell.column !== 'change',
+        ),
+  );
+}
 
 // “本报告期” and “年初至报告期末” can share the same dated
 // quarterly heading. Check their local qualifiers as well as the dates.
@@ -684,7 +1031,7 @@ function observation(
   let column: Observation['column'];
   if (change) column = 'change';
   else if (transition) column = 'current';
-  else if (/上年同期|去年同期|上期/.test(local)) column = 'prior';
+  else if (/(?:上年|去年)同[期季]|上期/.test(local)) column = 'prior';
   else if (
     /本报告期|本期|当期/.test(local) ||
     (!localClaim.year && /^同期/.test(local))
@@ -693,7 +1040,9 @@ function observation(
   const previous = clauses.at(-2);
   const paired =
     previous &&
-    (/^(?:上年同期|去年同期|上期|本期|本报告期)(?:为|是|达)?$/.test(local) ||
+    (/^(?:(?:上年|去年)同[期季]|上期|本期|本报告期)(?:为|是|达)?$/.test(
+      local,
+    ) ||
       (change && /^(?:同比|较上年)/.test(local)));
   if (column === 'prior' && localClaim.year) {
     localClaim.year = String(Number(localClaim.year) - 1);
@@ -707,6 +1056,8 @@ function observation(
   return {
     ...localClaim,
     trade,
+    rmbRate:
+      !!trade && /人民币金额同比(?:增长|增减|增速|增长率)?\**$/.test(local),
     column,
     metric:
       metric ??
@@ -752,6 +1103,39 @@ const proseAmount = new RegExp(
 // Canonical forms only enter the observation index, never quotations, source
 // text, or the set of supported numbers. Keep the rate with its own metric.
 function financialProse(text: string) {
+  // A filing may state the reporting period in a section lead and then
+  // print a growth figure on the next line. Require agreement with the
+  // native filing heading. Cross at most one undated numbered subheading.
+  const lines = text.split('\n');
+  const title = normalize(lines[0]).replace(/\s/g, '');
+  const report = reportPeriod(title);
+  if (report && claimContext(title).issuer) {
+    const date = report.year + (report.firstHalf ? '年上半年' : '年全年');
+    for (const [i, line] of lines.entries()) {
+      const lead = normalize(line)
+        .replace(/\s/g, '')
+        .match(
+          /^(?:现将)?((?:19|20)\d{2}年(?:上半年|全年))(?:公司|本集团)?(?:经营|业务|财务)情况(?:总结|概述|分析)?(?:如下)?:$/,
+        );
+      if (lead?.[1] !== date) continue;
+      let next = i + 1;
+      if (
+        /^\([一二三四五六七八九十]+\)[^。\d%]{1,80}$/.test(
+          normalize(lines[next] ?? ''),
+        )
+      )
+        next++;
+      const row = lines[next]?.replace(/\s/g, '');
+      if (
+        row &&
+        /^(?:公司|本集团)[\p{L}]{0,24}(?:营收|收入|利润|销量|产量)同比(?:大幅|小幅)?(?:增长|下降|上升|减少|增加)[+-]?\d+(?:\.\d+)?%/u.test(
+          row,
+        )
+      )
+        lines[next] = date + lines[next];
+    }
+    text = lines.join('\n');
+  }
   return text
     .replace(proseAmount, (pair) =>
       pair
@@ -767,13 +1151,32 @@ function financialProse(text: string) {
 
 // Preserve unambiguous associations within a sentence even if the same
 // excerpt includes other years, amounts or metrics.
-function observations(text: string, strict: boolean) {
+function observations(text: string, strict: boolean, article: boolean) {
   const index = new Map<string, Observation[]>();
-  for (const sentence of sentences(text)) {
+  const phrases = [...sentences(text)];
+  let detail: CategoryRate | undefined;
+  for (const [i, sentence] of phrases.entries()) {
+    const pair =
+      strict && article
+        ? categoryRatePair(sentence, phrases[i + 1])
+        : undefined;
+    let category = pair?.total ?? detail;
+    detail = pair?.detail;
     const scope = strict ? claimContext(sentence) : {};
     for (const token of numeric(sentence)) {
       const rows = index.get(token.key) ?? [];
       const item = observation(scope, strict, token);
+      if (
+        category &&
+        token.label.endsWith('%') &&
+        /同比(?:增长|下降|增加|减少)$/.test(token.prefix?.trimEnd() ?? '')
+      ) {
+        item.category = category;
+        item.statistical = true;
+        item.year = category.year;
+        item.window = category.window;
+        category = undefined;
+      }
       // A lead may mention a prior year only AFTER the current growth
       // figure. It cannot supply the current period in a dated comparison.
       if (
@@ -834,6 +1237,17 @@ export function createNumberAudit(
     )
       for (const part of parts) part.needsReview = true;
     const cells = financialCells(source, 'audit');
+    if (strict)
+      for (const cell of cells) {
+        if (!cell.issuer || !cell.listedName) continue;
+        const prior = listedNames.get(cell.issuer);
+        listedNames.set(
+          cell.issuer,
+          prior !== undefined && prior !== cell.listedName
+            ? ''
+            : cell.listedName,
+        );
+      }
     // A comparison may use the stock abbreviation instead of the full
     // issuer. Bind only names printed beside a code on a native cover.
     const cover = parts[0];
@@ -841,6 +1255,7 @@ export function createNumberAudit(
       strict &&
       cover?.page === 1 &&
       !cover.needsReview &&
+      source.metadata.method !== 'vision' &&
       !source.metadata.unverified
     ) {
       const name = normalize(cover.text).match(
@@ -863,6 +1278,18 @@ export function createNumberAudit(
     ]);
     if (!source.metadata.unverified && source.metadata.method !== 'vision')
       cells.push(...corroboratedFlows(parts, cells));
+    // A cover and its statements can be cited through separate excerpts.
+    // Never infer the issuer from a file name, a URL or a mixed-issuer file.
+    const issuers = new Set(
+      cells.flatMap((cell) => (cell.issuer ? [cell.issuer] : [])),
+    );
+    const filingIssuer =
+      strict &&
+      !source.metadata.unverified &&
+      source.metadata.method !== 'vision' &&
+      issuers.size === 1
+        ? [...issuers][0]
+        : undefined;
     const segments = [
       ...new Set(
         [...cells, ...statistics.flat()].flatMap((c) =>
@@ -870,10 +1297,63 @@ export function createNumberAudit(
         ),
       ),
     ];
+    const trustedWeb =
+      strict &&
+      source.metadata.evidenceType === 'excerpt' &&
+      !source.metadata.unverified &&
+      !source.metadata.page &&
+      !source.metadata.fileId;
+    const receipts = trustedWeb
+      ? parts.map((part) => annualRevenueCell(part, parts))
+      : [];
+    // An explicit date on a trade release can contradict a claimed year.
+    // Publication metadata alone never supplies an observation year.
+    const tradeYears = new Set(
+      trustedWeb
+        ? parts.flatMap((part) =>
+            part.needsReview
+              ? []
+              : [
+                  ...part.text.matchAll(
+                    /((?:19|20)\d{2})年(?:1[0-2]|[1-9])月[^。；\n]{0,48}(?:进口|出口)(?:金额|数量)/g,
+                  ),
+                ].map((m) => m[1]),
+          )
+        : [],
+    );
+    // A second occurrence in prose or a regional grid on the same page
+    // cannot turn the reported monthly figure into the cumulative one.
+    const receiptPeriods = new Map<string, string>();
+    for (const item of receipts)
+      if (item) {
+        for (const [value, window] of [
+          [item.value, '1-12'],
+          [item.monthValue, '12-12'],
+        ]) {
+          const key = numeric(value + item.unit)[0]?.key;
+          if (key) receiptPeriods.set(key, item.year + window);
+        }
+      }
     return parts.map(({ text, page, needsReview }, partIndex) => {
       const local = cells.filter((c) => c.partIndex === partIndex);
       // Bind metrics and years to their own columns, never to the entire row.
       const tableRows = new Set(local.map((c) => c.row));
+      // A damaged or incomplete share panel cannot become stronger evidence
+      // than a complete one by falling back to a bag of undated percentages.
+      if (
+        strict &&
+        page &&
+        !needsReview &&
+        /收入分析\s*以[\p{L}]{2,12}分类/u.test(text)
+      ) {
+        for (const line of text.split('\n'))
+          if (
+            /^[\p{L}\d·-]{2,24}(?:\s+\d{1,3}(?:\.\d+)?%){2,4}$/u.test(
+              normalize(line.trim()),
+            )
+          )
+            tableRows.add(line.trim());
+      }
       // A reconstructed copy can truncate a wrapped metric. If the native
       // row supplies all three cells on this page, use its dated contexts.
       if (strict && page && text.includes('表格 |')) {
@@ -900,7 +1380,21 @@ export function createNumberAudit(
             tableRows.add(line.trim());
         }
       }
-      const prose = text
+      // The compact portal copy may contain many rows on a single line.
+      // A validated subrow must not also supply unscoped percentages or
+      // spurious suffixes through the ordinary narrative number scanner.
+      let narrative = strict
+        ? text
+            .split('\n')
+            .map((line) => (annualTableLine(line) ? '' : line))
+            .join('\n')
+        : text;
+      for (const row of new Set(
+        local.filter((c) => c.packedAnnual).map((c) => c.row),
+      )) {
+        narrative = narrative.replaceAll(row, '\n');
+      }
+      const prose = narrative
         .split('\n')
         .map((line) => (tableRows.has(line.trim()) ? '' : line))
         .join('\n');
@@ -917,6 +1411,13 @@ export function createNumberAudit(
               )
           : prose;
       const keys = evidenceNumbers(native, needsReview);
+      if (
+        strict &&
+        !needsReview &&
+        !source.metadata.unverified &&
+        source.metadata.evidenceType === 'excerpt'
+      )
+        for (const key of studyCounts(native)) keys.add(key);
       const index = observations(
         strict && !needsReview
           ? (page ?? source.metadata.page)
@@ -924,7 +1425,60 @@ export function createNumberAudit(
             : tradeNarrative(native)
           : native,
         strict,
+        !page &&
+          !source.metadata.page &&
+          !needsReview &&
+          !source.metadata.fileId &&
+          source.metadata.evidenceType === 'excerpt',
       );
+      const receipt = receipts[partIndex];
+      if (receipt) {
+        const key = numeric(receipt.value + receipt.unit)[0]?.key;
+        if (key) {
+          keys.add(key);
+          index.set(key, [
+            ...(index.get(key) ?? []),
+            { annualRevenue: receipt },
+          ]);
+        }
+      }
+      const reported = trustedWeb
+        ? continuedAnnualRate(parts, partIndex)
+        : undefined;
+      if (reported) {
+        // The year columns and the growth column were verified together.
+        // Keep the printed label intact, including any omitted qualifiers.
+        for (const entry of reported.amounts) {
+          const key = numeric(entry.value)[0]?.key;
+          if (!key) continue;
+          keys.add(key);
+          index.set(key, [
+            ...(index.get(key) ?? []),
+            {
+              year: entry.year,
+              issuer: reported.issuer,
+              quotedMetric: reported.metric,
+              filingYear: reported.year,
+              window: '1-12',
+            },
+          ]);
+        }
+        const key = numeric(reported.value + '%')[0]?.key;
+        if (key) {
+          keys.add(key);
+          index.set(key, [
+            ...(index.get(key) ?? []),
+            {
+              year: reported.year,
+              issuer: reported.issuer,
+              quotedMetric: reported.metric,
+              filingYear: reported.year,
+              column: 'change',
+              window: '1-12',
+            },
+          ]);
+        }
+      }
       for (const cell of statistics[partIndex]) {
         if (!tableUnit.test(cell.unit)) continue;
         const key = numeric(cell.value + cell.unit)[0]?.key;
@@ -939,6 +1493,8 @@ export function createNumberAudit(
               ? { metric: cell.metric }
               : {
                   trade: cell.metric,
+                  // annualBulletinCells accepts only the 金额(亿元) column.
+                  rmbRate: cell.change && cell.metric.endsWith('金额'),
                   table:
                     'table' in cell && typeof cell.table === 'string'
                       ? cell.table
@@ -959,6 +1515,19 @@ export function createNumberAudit(
         contexts.push({
           year: cell.year,
           issuer: cell.issuer,
+          shareOf: cell.shareOf,
+          segmentNote: cell.segmentNote,
+          scopedAnnual:
+            (cell.listedName || cell.annualSummary) &&
+            /^第[一二三四]季度$/.test(cell.label)
+              ? 'quarter'
+              : cell.packedAnnual ||
+                cell.typedAnnual ||
+                cell.annualSummary ||
+                !!cell.listedName,
+          annualRow: cell.annualPanel
+            ? cell.tableId + '|' + cell.row
+            : undefined,
           continued: cell.continued,
           restated: cell.restated,
           column:
@@ -974,6 +1543,13 @@ export function createNumberAudit(
       }
       return {
         page: page ?? source.metadata.page,
+        // A '同表' continuation carries its header for context. The
+        // header paragraph alone does not contain the row's amounts.
+        webParagraphs: webParagraphs(parts[partIndex].content),
+        tradeYears,
+        filingIssuer,
+        receiptPeriods,
+        volumes: trustedWeb ? annualVolumeRows(parts[partIndex]) : [],
         codes: checkCodes
           ? new Set(normalize(text).match(identifier))
           : undefined,
@@ -986,6 +1562,7 @@ export function createNumberAudit(
       };
     });
   });
+  const aliases = [...new Set(listedNames.values())].filter(Boolean);
   const supplied = new Set(numeric(query).map((t) => t.key));
   return (text: string, diagnostics?: string[]) => {
     const issues = new Set<string>();
@@ -998,8 +1575,21 @@ export function createNumberAudit(
       issues.add(issue);
       if (diagnostics && diagnostics.length < 24) diagnostics.push(issue);
     };
-    for (const sentence of sentences(prose, unresolved)) {
+    let previousPair: ReturnType<typeof ratePair>;
+    const unbound = (pair: string) => {
+      const issue = '财务金额缺少可核验的单位 ' + pair.slice(0, 120);
+      issues.add(issue);
+      if (diagnostics && diagnostics.length < 24) diagnostics.push(issue);
+    };
+    for (const sentence of sentences(
+      prose,
+      unresolved,
+      strict ? unbound : undefined,
+      strict ? (issue) => issues.add(issue) : undefined,
+    )) {
       const disclosed = unverified.test(sentence);
+      const continuation = previousPair;
+      previousPair = undefined;
       for (const line of claims(sentence)) {
         if (strict) {
           for (const [range] of line.matchAll(
@@ -1007,7 +1597,8 @@ export function createNumberAudit(
           ))
             issues.add(range);
         }
-        const refs = scanCitations(line).flatMap(({ ids, pages }) => {
+        const citations = scanCitations(line);
+        const refs = citations.flatMap(({ ids, pages }) => {
           return ids.flatMap((id) => {
             const index = id - 1;
             const parts = numbers[index];
@@ -1022,6 +1613,24 @@ export function createNumberAudit(
             if (!pages.length) {
               if (strict && parts.some((part) => part.page))
                 issues.add(label + ' missing PDF page');
+              const requested =
+                strict &&
+                webScope(
+                  line,
+                  citations.filter((c) => c.ids.includes(id)),
+                );
+              if (requested) {
+                if (
+                  !requested.length ||
+                  requested.some(
+                    (n) => !parts.some((p) => p.webParagraphs.includes(n)),
+                  )
+                )
+                  issues.add(label + ' 网页段号不符');
+                return parts.filter((p) =>
+                  requested.includes(p.webParagraphs.at(-1) ?? -1),
+                );
+              }
               return parts;
             }
             return pages.flatMap((page) => {
@@ -1064,17 +1673,83 @@ export function createNumberAudit(
           issues,
         );
         const scope = strict ? claimContext(line) : {};
+        const namedAnnualAmount = strict ? annualAmountIssuer(line) : undefined;
+        // A direct attribution must match the same filing on native tables
+        // and on archived tables whose column separators were lost.
+        const owners = strict
+          ? [annualIssuer(line), namedAnnualAmount].filter(
+              (v): v is string => !!v,
+            )
+          : [];
+        const ownerMatches = (issuer: string) =>
+          owners.every(
+            (owner) =>
+              sameIssuer(owner, issuer) || listedNames.get(issuer) === owner,
+          );
+        previousPair =
+          strict && line.includes('分别') ? ratePair(line) : undefined;
+        const ordered =
+          previousPair ??
+          (continuation &&
+          /^\s*其(?:\d{4}年)?\d{1,2}[-—至]\d{1,2}月两项增速分别为/.test(line)
+            ? continuation
+            : undefined);
         const product = strict ? volumeRowProduct(line) : undefined;
-        const company =
+        const rowCompany =
           strict && !scope.issuer && /经营(?:活动(?:产生的)?)?现金流/.test(line)
             ? line.match(
-                /^\s*\|?\s*([\p{L}\d]{2,12})\s*(?:\|\s*(?:19|20)\d{2}年[^|]*对上年同期|,\s*(?:19|20)\d{2}年\d{1,2}[-—至]\d{1,2}月)\s*\|/u,
+                /^\s*\|?\s*([\p{L}\d]{2,12})\s*(?:\|\s*(?:19|20)\d{2}年(?:[^|]*对上年同期|\d{1,2}[-—至]\d{1,2}月|全年|上半年|第?[一二三四]季度)|,\s*(?:19|20)\d{2}年\d{1,2}[-—至]\d{1,2}月)\s*\|/u,
               )?.[1]
             : undefined;
-        const listed = company && [...listedNames.values()].includes(company);
-        for (const token of numeric(line)) {
+        const named = !scope.issuer
+          ? aliases.filter((name) => line.includes(name))
+          : [];
+        const movement =
+          strict && /(?:增至|升至|降至|减至)/.test(line)
+            ? annualVolumeChange(
+                line,
+                refs.flatMap((part) => part.volumes),
+              )
+            : undefined;
+        const sampleScope =
+          strict &&
+          /研究|试点|试验|实验|样本|调查|参试|对照|比较(?:组|企业|公司|机构|组织)|干预|\d\s*(?:名|位)\s*(?:员工|雇员|职工)/.test(
+            line,
+          );
+        const region =
+          sampleScope &&
+          line
+            .trim()
+            .match(
+              /^([\p{Script=Han}]{1,4}国)(?:报道|试点|研究|试验|实验)/u,
+            )?.[1];
+        const amounts = numeric(
+          strict ? annualMoneyPairs(line) : line,
+          sampleScope,
+        );
+        for (const [tokenIndex, token] of amounts.entries()) {
           const { label, key, prefix } = token;
           const claim = observation(scope, strict, token);
+          if (movement && amounts.length === 3)
+            claim.year = tokenIndex ? movement.year : movement.from;
+          const position =
+            ordered &&
+            label.endsWith('%') &&
+            prefix
+              ?.replace(/[\s*]/g, '')
+              .match(
+                /分别(?:同比)?(?:增长|增加|为)([+-]?\d+(?:\.\d+)?%[和与及])?$/,
+              );
+          if (ordered && position) {
+            claim.metric = ordered[position[1] ? 1 : 0];
+            claim.column = 'change';
+          }
+          const company =
+            rowCompany ??
+            (named.length === 1 && prefix?.includes(named[0])
+              ? named[0]
+              : undefined);
+          const listed = company && aliases.includes(company);
           // A repeated percentage in unrelated prose cannot override a
           // dated commodity row or a dated trade passage in the same citation.
           const tradeRows = claim.trade
@@ -1084,9 +1759,41 @@ export function createNumberAudit(
             : [];
           const datedTrade = tradeRows.some((row) => row.year && row.window);
           const support = refs.filter((part) => {
-            if (!part.keys.has(key)) return false;
+            if (movement && !movement.valid) return false;
+            if (
+              claim.trade &&
+              claim.year &&
+              part.tradeYears.size === 1 &&
+              !part.tradeYears.has(claim.year) &&
+              !part.observations.get(key)?.some((o) => o.year === claim.year)
+            )
+              return false;
+            if (
+              !part.keys.has(key) &&
+              !(region && part.keys.has(key + ':' + region))
+            )
+              return false;
+            if (part.filingIssuer && !ownerMatches(part.filingIssuer))
+              return false;
+            if (company && part.filingIssuer) {
+              const name = listedNames.get(part.filingIssuer);
+              if ((listed || name) && name !== company) return false;
+            }
             const observations = part.observations.get(key);
+            if (claim.rmbRate && !observations) return false;
             const context = segmentContext(prefix ?? '');
+            const receiptPeriod = part.receiptPeriods.get(key);
+            if (receiptPeriod && /收入/.test(context)) {
+              const lead = context.split(';').at(-1)!;
+              const year = claimContext(lead).year;
+              const window =
+                statisticalWindow(lead) ?? (year ? '1-12' : undefined);
+              if (
+                (year && !receiptPeriod.startsWith(year + '年')) ||
+                (window && !receiptPeriod.endsWith('年' + window))
+              )
+                return false;
+            }
             if (product)
               return observations?.some(
                 (item) =>
@@ -1117,48 +1824,99 @@ export function createNumberAudit(
             segment = pairedProduct(context, part.segments) ?? segment;
             return (
               !observations ||
-              observations.some((item) =>
-                strict && item.restated
-                  ? matchesRestatement(claim, item, prefix ?? '')
-                  : compatibleScope(
-                      strict && item.statistical
-                        ? {
-                            ...claim,
-                            window:
-                              statisticalWindow(context) ??
-                              (line.includes(';') && claimContext(context).year
-                                ? undefined
-                                : claim.window),
-                          }
-                        : claim,
-                      item,
-                    ) &&
-                    (!claim.column ||
-                      !item.column ||
-                      claim.column === item.column) &&
-                    (!claim.metric ||
-                      !item.metric ||
-                      item.metric === claim.metric) &&
-                    (!company ||
-                      !item.issuer ||
-                      (!listed && !listedNames.get(item.issuer)) ||
-                      listedNames.get(item.issuer) === company) &&
-                    (!strict ||
-                      !item.continued ||
-                      matchesContinuation(claim, item, prefix ?? '')) &&
-                    (!strict ||
-                      (item.trade
-                        ? claim.trade === item.trade &&
-                          (!item.statistical ||
-                            matchesTradeTable(
+              observations.some((item) => {
+                if (item.segmentNote)
+                  return matchesSegmentNote(prefix ?? '', item);
+                return item.scopedAnnual && strict
+                  ? !!item.issuer &&
+                      !!item.metric &&
+                      ownerMatches(item.issuer) &&
+                      compatibleScope(claim, item) &&
+                      !/(?:分部|子公司|母公司单体|单体报表|主营业务|调整后口径|重述后|重述前|上半年|下半年)/.test(
+                        line,
+                      ) &&
+                      (item.scopedAnnual === 'quarter'
+                        ? !!claim.window && item.window === claim.window
+                        : !/季度/.test(line)) &&
+                      (item.column === 'change'
+                        ? /%$/.test(label) &&
+                          (claim.column === 'change' ||
+                            /(?:增长|下降|增速|增幅|同比|降幅)/.test(line)) &&
+                          (claim.metric ??
+                            metricBefore(
+                              context.replace(
+                                /(?:的|仅|增长|下降|增幅|增速|降幅)+$/,
+                                '',
+                              ),
+                            )) === item.metric
+                        : !!claim.year &&
+                          claim.metric === item.metric &&
+                          claim.column !== 'change')
+                  : item.annualRevenue
+                    ? matchesAnnualRevenue(context, item.annualRevenue)
+                    : strict && item.annualRow
+                      ? matchesAnnualPanel(line, claim, item, part.observations)
+                      : strict && item.restated
+                        ? matchesRestatement(claim, item, prefix ?? '')
+                        : compatibleScope(
+                            strict && item.statistical
+                              ? {
+                                  ...claim,
+                                  window:
+                                    statisticalWindow(context) ??
+                                    (line.includes(';') &&
+                                    claimContext(context).year
+                                      ? undefined
+                                      : claim.window),
+                                }
+                              : claim,
+                            item,
+                          ) &&
+                          (!claim.column ||
+                            !item.column ||
+                            claim.column === item.column) &&
+                          (!claim.metric ||
+                            !item.metric ||
+                            item.metric === claim.metric) &&
+                          (!claim.rmbRate || item.rmbRate) &&
+                          (!item.quotedMetric ||
+                            matchesAnnualQuote(
                               context,
-                              item.segment,
-                              item.table,
+                              item,
+                              claim.column === 'change',
                             )) &&
-                          (!datedTrade || (!!item.year && !!item.window))
-                        : !tradeRows.length)) &&
-                    (!segment || !item.segment || item.segment === segment),
-              )
+                          (!item.category ||
+                            matchesCategoryRate(context, item.category)) &&
+                          (!strict ||
+                            !item.shareOf ||
+                            (segment === item.segment &&
+                              !claim.metric &&
+                              claim.column !== 'change' &&
+                              /占|权重/.test(context) &&
+                              (!context.includes('收入') ||
+                                context.includes(item.shareOf)))) &&
+                          (!company ||
+                            !item.issuer ||
+                            (!listed && !listedNames.get(item.issuer)) ||
+                            listedNames.get(item.issuer) === company) &&
+                          (!strict ||
+                            !item.continued ||
+                            matchesContinuation(claim, item, prefix ?? '')) &&
+                          (!strict ||
+                            (item.trade
+                              ? claim.trade === item.trade &&
+                                (!item.statistical ||
+                                  matchesTradeTable(
+                                    context,
+                                    item.segment,
+                                    item.table,
+                                  )) &&
+                                (!datedTrade || (!!item.year && !!item.window))
+                              : !tradeRows.length)) &&
+                          (!segment ||
+                            !item.segment ||
+                            item.segment === segment);
+              })
             );
           });
           if (support.some((part) => !part.needsReview)) continue;
@@ -1344,6 +2102,9 @@ export function outlineIssues(
     '',
   );
   const issues = [];
+  for (const fence of markdownFences(text)) {
+    if (!fence.closed) issues.push('Incomplete Markdown fence at end of draft');
+  }
   const heads = [
     ...prose.matchAll(/^ {0,3}#{1,6}[ \t]+(.+?)[ \t]*#*[ \t]*$/gm),
   ];
@@ -1396,13 +2157,47 @@ export function outlineIssues(
       query,
     );
   const topLevel = new Set(assigned.map(titleKey));
+  const depth = (h: RegExpMatchArray) =>
+    h[0].trimStart().match(/^#+/)![0].length;
+  // Never count the prose and citations of an invented peer chapter towards
+  // the preceding assigned chapter. Allow one leading report title and any
+  // genuine subheadings below an assigned heading.
+  if (assigned.length) {
+    let level = 0;
+    for (const [i, h] of heads.entries()) {
+      const name = titleKey(h[1]);
+      if (topLevel.has(name)) level = depth(h);
+      else if (!known.has(name) && (!level || depth(h) <= level)) {
+        if (
+          !i &&
+          depth(h) === 1 &&
+          titleKey(assigned[0]) === titleKey(outline[0])
+        )
+          continue;
+        issues.push('Unexpected chapter heading: ' + h[1]);
+      }
+    }
+  }
+  // A provider may report a normal stop after an unfinished section.
+  // Require positive evidence of a broken ending, not a final full stop.
+  const tail = heads.at(-1);
+  if (
+    tail &&
+    !prose.slice(tail.index! + tail[0].length).trim() &&
+    !known.has(titleKey(tail[1]))
+  )
+    issues.push('Empty trailing heading: ' + tail[1]);
   for (const [i, heading] of matched.entries()) {
-    const depth = (h: RegExpMatchArray) =>
-      h[0].trimStart().match(/^#+/)![0].length;
     const next = matched.slice(i + 1).find((m) => depth(m) <= depth(heading));
     const section = prose.slice(heading.index + heading[0].length, next?.index);
     if (!/\p{L}/u.test(body(section)))
       issues.push('Empty section: ' + heading[1]);
+    else if (
+      /(?:[，、,]|\[\d+(?:[,，、]\s*\d*)*|\[\d+\]\s*[(（]\s*(?:PDF\s*)?(?:第|pp?\.)\s*\d*)$/i.test(
+        section.trimEnd(),
+      )
+    )
+      issues.push('Incomplete ending in section: ' + heading[1]);
     else if (
       perSection &&
       topLevel.has(titleKey(heading[1])) &&

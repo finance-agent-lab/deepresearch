@@ -138,23 +138,30 @@ export async function executeSearch(input: SearchInput): Promise<Chunk[]> {
       targets.map(async (item) => {
         const readStarted = Date.now();
         let reason: string | undefined;
+        const readingQuery = prior.length
+          ? statisticalReadingQuery(item.metadata, prior)
+          : item.metadata.query;
         const result = await readEvidence(
           item,
           (url) => Scraper.scrape(url, input.session),
           budget,
-          prior.length
-            ? statisticalReadingQuery(item.metadata, prior)
-            : item.metadata.query,
+          readingQuery,
           (failure) => {
             reason = failure;
           },
         );
-        return { item, result, reason, durationMs: Date.now() - readStarted };
+        return {
+          item,
+          result,
+          reason,
+          readingQuery,
+          durationMs: Date.now() - readStarted,
+        };
       }),
     );
     // Decide in ranked order, not download order. A wrapper or a syndicated
     // copy leaves its slot open for another candidate in the next wave.
-    for (const { item, result, reason, durationMs } of reads) {
+    for (const { item, result, reason, readingQuery, durationMs } of reads) {
       const skip =
         report && result
           ? (unusablePage(result) ??
@@ -165,6 +172,9 @@ export async function executeSearch(input: SearchInput): Promise<Chunk[]> {
         wave,
         url: item.metadata.url,
         query: item.metadata.query,
+        // A statistical release may need the series named in a previous
+        // query. Record the exact local input so replays select the same rows.
+        ...(readingQuery !== item.metadata.query && { readingQuery }),
         durationMs,
         maxChars: budget,
         reason: skip,

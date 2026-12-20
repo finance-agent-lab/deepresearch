@@ -1103,6 +1103,7 @@ test('upper bounds include headings and citations, excluding spaces, and never t
   for (const q of [
     '每章最多 450 字',
     '摘要 450 字以内',
+    '写一份带摘要的完整研究报告，摘要200至300字',
     '约450字',
     '最多450字节',
   ])
@@ -1384,7 +1385,13 @@ test('the complete editor sees the retained financial paragraph and can still bl
   const kept =
     '公司披露其工业软件业务在验收后开始计费 [1]（PDF 第 4 页）。经营层需按不同客户说明项目交付的实际节奏，单独披露存量客户续约率和净回款情况。';
   const checks =
-    '把合同按验收年份和产品类型分开，逐项比较客户回款和实际成本。'.repeat(13);
+    '把合同按验收年份和产品类型分开，逐项比较客户回款和实际成本。' +
+    '对交付进度相近的项目，应核对合同里的验收标准是否相同。即使实施周期相似，验收依赖客户系统切换的项目也可能更晚开始计费。' +
+    '如果验收完成后付款仍延迟，应检查账期、回款安排和客户预算，再判断影响来自交付还是结算。' +
+    '按签约年度汇总无法排除不同批次集中上线的影响，若用当年合同额估算回款，可能将次年才开始计费的合同一并计入。' +
+    '续约业务也须另行观察，客户减少新增采购与取消已部署服务对未来回款的影响并不相同。' +
+    '对既有客户，需要把到期未续的项目和继续服务却延迟付款的项目拆开，对照服务期间、开票时间及付款记录。' +
+    '若回款只是随验收顺延且实际成本未增加，短期资金安排会受影响，项目的长期经济性却未必恶化。若项目需要追加大量实施工时，风险会从收款时点扩展到履约成本。';
   for (const block of [false, true]) {
     let drafts = 0,
       editors = 0;
@@ -1422,4 +1429,146 @@ test('the complete editor sees the retained financial paragraph and can still bl
     assert.equal(drafts, 3);
     assert.equal(editors, 1);
   }
+});
+
+test('a length continuation joins an exact replay once and never publishes a repeated or unfinished draft', async () => {
+  const lead = '## 范围\n\n本研究仅讨论样本。';
+  const overlap = '样本市场的年度销售额与实际回款不能直接等同[1]。';
+  const ending = '回款还取决于账期。';
+  for (const [second, finish, expected] of [
+    [overlap + ending, 'stop', lead + overlap + ending],
+    [lead + overlap + ending, 'stop', lead + overlap + ending],
+    [ending, 'stop', lead + overlap + ending],
+    [overlap, 'stop', undefined],
+    [ending, 'length', undefined],
+  ]) {
+    let count = 0;
+    const request = input({
+      generateObject: async () => ({ facts: [], forecast: null }),
+      async *streamText({ messages }) {
+        count++;
+        if (count > 1) assert.equal(messages.at(-2).content, lead + overlap);
+        yield {
+          contentChunk: count === 1 ? lead + overlap : second,
+          additionalInfo: { finishReason: count === 1 ? 'length' : finish },
+        };
+      },
+    });
+    const stream = writeReport(request, sources, {
+      ...brief,
+      sections: ['范围'],
+    });
+    if (expected) assert.equal(await joined(stream), expected);
+    else await assert.rejects(stream.next(), /generation incomplete/);
+    assert.equal(count, 2);
+  }
+});
+
+test('a local length limit keeps the full research and writing plan', async () => {
+  const { briefRequested } =
+    await import('../src/lib/agents/search/reportDesign.ts');
+  for (const request of [
+    '摘要不超过200字，正文详细分析',
+    '生成带摘要的完整研究报告，摘要200至300字',
+    '每章1200字以内',
+    'Each under 500 words per chapter',
+    '写一份6000字以内的深度研报',
+  ]) {
+    assert.equal(briefRequested(request), false, request);
+    assert.equal(
+      sectionGroups(brief, { ...input({}, 'quality'), followUp: request })
+        .length,
+      2,
+      request,
+    );
+  }
+  for (const request of [
+    '只需给我中国半导体行业研究摘要（不超过300字）',
+    '研究中国半导体，输出摘要不超过300字。',
+  ]) {
+    assert.equal(briefRequested(request), true);
+    const { reportLengthRange } =
+      await import('../src/lib/agents/search/reportContext.ts');
+    assert.deepEqual(reportLengthRange(request), { min: 0, max: 300 });
+  }
+  assert.ok(briefRequested('全文不超过600字'));
+  assert.ok(briefRequested('简报，摘要不超过100字'));
+});
+
+test('deep link-only research reads beyond the first batch and audits the actual final numbering without public searches', async () => {
+  const links = Array.from(
+    { length: 7 },
+    (_, i) => 'https://example.org/record-' + i,
+  );
+  const calls = [];
+  const request = input(
+    {
+      async generateObject({ schema, messages }) {
+        if (schema.shape.sections)
+          return {
+            ...plan,
+            sections: ['对照'],
+            design: {
+              method: 'empirical',
+              question: '如何比较样本？',
+              scope: '仅限指定链接',
+              chapters: [
+                {
+                  question: '样本是否一致？',
+                  comparison: '同期样本',
+                  alternative: '抽样差异',
+                  evidence: '试验记录',
+                  query: '样本',
+                },
+              ],
+            },
+          };
+        assert.ok(schema.shape.coverage);
+        assert.ok(!schema.shape.queries);
+        const [header, ...records] = messages[1].content
+          .split('\n')
+          .map((s) => JSON.parse(s));
+        assert.deepEqual(header.searched, []);
+        const final = records.find((r) => r.url === links.at(-1));
+        return {
+          coverage: [
+            {
+              sectionIndex: 1,
+              sourceIndex: final.index,
+              quote: final.content,
+              gap: '',
+            },
+          ],
+        };
+      },
+    },
+    'quality',
+  );
+  request.config.deepResearch = true;
+  request.followUp =
+    '仅根据以下链接写一份样本报告 ' + [...links, links[0]].join(' ');
+  const output = await researchReport(
+    session,
+    request,
+    async (_, name, { urls }) => {
+      assert.equal(name, 'scrape_url');
+      calls.push(urls);
+      return {
+        type: 'search_results',
+        results: urls.map((url) =>
+          source(
+            url,
+            '此处记录了该组试验的样本口径及测量条件，编号为' + url.at(-1),
+          ),
+        ),
+      };
+    },
+  );
+  assert.deepEqual(calls, [
+    links.slice(0, 3),
+    links.slice(3, 6),
+    links.slice(6),
+  ]);
+  const id = output.report.sectionEvidence[0].supporting[0].sourceIndex;
+  assert.equal(output.searchFindings[id - 1].metadata.url, links.at(-1));
 });

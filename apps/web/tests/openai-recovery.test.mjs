@@ -5,6 +5,10 @@ import OpenAI from 'openai';
 import { z } from 'zod';
 import OpenAILLM from '../src/lib/models/providers/openai/openaiLLM.ts';
 import { ModelRecovery } from '../src/lib/models/providers/openai/recovery.ts';
+import {
+  rememberInterrupted,
+  takeInterrupted,
+} from '../src/lib/agents/search/reportRetry.ts';
 
 const input = { messages: [{ role: 'user', content: 'research' }] };
 const draft = { ...input, atomic: true };
@@ -81,14 +85,29 @@ test('one research run recovers a lost plan and interrupted private draft, then 
   assert.equal(requests.length, 5);
 });
 
-test('persistent stream failure never releases a partial draft and only replays once', async (t) => {
+test('persistent stream failure preserves prior groups but never the interrupted draft', async (t) => {
   const fetch = t.mock.method(globalThis, 'fetch', async () =>
     stream([['private']], true),
   );
   const parts = [];
-  await assert.rejects(async () => {
-    for await (const part of model().streamText(draft)) parts.push(part);
-  }, /terminated/);
+  const session = { id: 'broken', getAllBlocks: () => [] };
+  const research = {
+    report: { sections: ['背景', '机制'] },
+    searchFindings: [],
+  };
+  const saved = { groups: ['已核验的背景'] };
+  await assert.rejects(
+    async () => {
+      for await (const part of model().streamText(draft)) parts.push(part);
+    },
+    (error) => {
+      assert.ok(error instanceof OpenAI.APIConnectionError);
+      assert.equal(error.cause.message, 'terminated');
+      rememberInterrupted(session, 'same', research, saved, error);
+      return true;
+    },
+  );
+  assert.deepEqual(takeInterrupted(session, 'same').draft, saved);
   assert.deepEqual(parts, []);
   assert.equal(fetch.mock.callCount(), 2);
 });

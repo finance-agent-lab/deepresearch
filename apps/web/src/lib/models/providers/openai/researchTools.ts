@@ -58,8 +58,9 @@ export async function researchTools(
   };
   const record = traceModel('research_tools', request);
   let usage;
+  let result: OpenAI.Responses.Response | undefined;
   try {
-    const result = await client.responses.create(request, { signal });
+    result = await client.responses.create(request, { signal });
     if (result.usage)
       usage = {
         prompt_tokens: result.usage.input_tokens,
@@ -103,7 +104,18 @@ export async function researchTools(
     record?.({ id: result.id, model: result.model, ...answer }, usage);
     return answer;
   } catch (error) {
-    record?.(null, usage, error);
+    record?.(
+      result
+        ? {
+            id: result.id,
+            model: result.model,
+            status: result.status,
+            finishReason: result.incomplete_details?.reason ?? null,
+          }
+        : null,
+      usage,
+      error,
+    );
     throw error;
   }
 }

@@ -374,6 +374,7 @@ function ChatSession({
           if (controller.signal.aborted) return;
           update({ reportProgress, reportHistory });
         },
+        controller.signal,
       );
       if (controller.signal.aborted) return;
       const turn = completedTurnHistory(query, blocks);

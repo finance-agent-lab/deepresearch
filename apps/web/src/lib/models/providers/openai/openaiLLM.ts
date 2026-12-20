@@ -129,7 +129,19 @@ export default class OpenAILLM extends BaseLLM<OpenAIConfig> {
       );
       return content;
     } catch (error) {
-      record?.(null, response?.usage, error);
+      // Distinguish a token limit from a missing response without retaining
+      // a partial structured plan or review in the trace.
+      record?.(
+        response
+          ? {
+              id: response.id,
+              model: response.model,
+              finishReason: response.choices?.[0]?.finish_reason ?? null,
+            }
+          : null,
+        response?.usage,
+        error,
+      );
       throw error;
     }
   }

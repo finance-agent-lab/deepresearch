@@ -13,6 +13,7 @@ import { extractPdfText, pdfErrorReason } from '@vane/pdf';
 import { JSDOM, VirtualConsole } from 'jsdom';
 import { Readability } from '@mozilla/readability';
 import { Semaphore } from 'async-mutex';
+import { joinAnnualHeaders } from './agents/search/financialHeaders.ts';
 
 const reads = new Semaphore(4);
 const renderers = new Semaphore(2);
@@ -30,11 +31,28 @@ function decode(source: DownloadedSource) {
 
 // textContent alone concatenates adjacent cells, turning "12 | 34" into "1234".
 function articleText(root: Element) {
+  joinAnnualHeaders(root);
   for (const row of root.querySelectorAll('tr')) {
-    const values = Array.from(row.cells, (cell) =>
-      cell.textContent?.replace(/\s+/g, ' ').trim(),
+    // Some disclosure portals put the entire article in one layout cell.
+    // Flattening the parent first discards *all* nested row boundaries.
+    // Leave its descendants in the tree for the data-row and block passes.
+    if (row.querySelector('table')) {
+      for (const cell of Array.from(row.cells)) {
+        cell.before('\n');
+        cell.after('\n');
+      }
+      continue;
+    }
+    const values = Array.from(
+      row.cells,
+      (cell) => cell.textContent?.replace(/\s+/g, ' ').trim() ?? '',
     );
-    row.replaceWith('\n' + values.join(' | ') + '\n');
+    // A literal double pipe inside a cell cannot stand in for two checked
+    // header levels. Retain the complete text within outer row delimiters.
+    const line = values.join(' | ');
+    const conflict =
+      line.includes(' || ') && /^(?:项目|指标(?:名称)?) \| /.test(line);
+    row.replaceWith(conflict ? '\n| ' + line + ' |\n' : '\n' + line + '\n');
   }
   for (const node of root.querySelectorAll(
     'p,div,li,section,h1,h2,h3,h4,h5,h6,br,caption,table',
@@ -47,6 +65,42 @@ function articleText(root: Element) {
     .map((line) => line.trim().replace(/\s+/g, ' '))
     .filter(Boolean)
     .join('\n');
+}
+
+// On some journal pages a long bibliography wins Readability's scoring
+// over the study itself. Preserve only a unique, visible, labelled abstract
+// in the document body. Metadata and summaries of related articles are not
+// substitutes for an abstract printed on this page.
+function visibleAbstract(root: Element) {
+  const sections = Array.from(
+    root.querySelectorAll('section, [role="doc-abstract"], [id="abstract" i]'),
+  ).filter((section) => {
+    if (
+      section.closest(
+        'aside, [style*="display:none" i], [style*="display: none" i]',
+      )
+    )
+      return false;
+    const heading = section.querySelector('h1,h2,h3,h4,[role="heading"]');
+    return (
+      !!heading &&
+      /^(?:abstract|摘要)$/i.test(heading.textContent?.trim() ?? '') &&
+      !!section.querySelector('p')
+    );
+  });
+  const outer = sections.filter(
+    (section) =>
+      !sections.some((other) => other !== section && other.contains(section)),
+  );
+  if (outer.length !== 1) return;
+  const text = articleText(outer[0].cloneNode(true) as Element);
+  if (
+    text.length < 80 ||
+    text.length > 6000 ||
+    !/^(?:abstract|摘要)\n/i.test(text)
+  )
+    return;
+  return text;
 }
 
 export function extractHtmlSource(html: string, url: string) {
@@ -76,14 +130,26 @@ export function extractHtmlSource(html: string, url: string) {
     const fallback = main.cloneNode(true) as Element;
     fallback.querySelectorAll('script').forEach((el) => el.remove());
     const hasTable = !!fallback.querySelector('tr');
+    const abstract = hasTable ? undefined : visibleAbstract(fallback);
     const parsed = new Readability(doc, {
       maxElemsToParse: 60000,
       serializer: (node) => articleText(node as Element),
     }).parse();
-    const content =
+    let content =
       hasTable || !parsed?.content?.trim()
         ? articleText(fallback)
         : parsed.content;
+    if (abstract && parsed?.content?.trim()) {
+      const compact = (s: string) => s.replace(/\s+/g, '');
+      const body = compact(abstract.slice(abstract.indexOf('\n') + 1));
+      if (!compact(content).includes(body)) {
+        // Avoid mixing partial duplicates. Preserve the visible original
+        // ordering if the parser retained only a portion of the abstract.
+        content = compact(content).includes(body.slice(0, 60))
+          ? articleText(fallback)
+          : abstract + '\n\n' + content;
+      }
+    }
     if (
       /^(?:just a moment|access denied|captcha|安全验证|访问验证|请输入验证码|登录[ -])/i.test(
         title,

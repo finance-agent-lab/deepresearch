@@ -306,7 +306,7 @@ const plan = {
       question,
       comparison: '前期样本',
       alternative: '抽样偏差',
-      evidence: '原始记录',
+      evidence: question + '的原始记录',
       query: '样本 校正',
     })),
   },

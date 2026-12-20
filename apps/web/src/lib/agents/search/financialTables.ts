@@ -1,11 +1,19 @@
+import { segmentNoteCells } from './financialNote.ts';
 import type { Chunk } from '../../types';
 import { evidencePassages } from '../../utils/pdfEvidence.ts';
 import { scalePattern } from '../../utils/measurement.ts';
 import { claimContext, timeWindow } from './claimContext.ts';
 import { financialSegments, reportPeriod } from './financialSegments.ts';
+import { typedAnnualCells } from './financialHeaders.ts';
+import {
+  packedAnnualCells,
+  webAnnualFiling,
+  webFilingRows,
+} from './financialWeb.ts';
 import { wrappedVolumeRow } from './productVolumes.ts';
 
 export type FinancialCell = {
+  segmentNote?: '对外交易收入' | '净利润';
   partIndex: number;
   row: string;
   metric: string;
@@ -15,9 +23,15 @@ export type FinancialCell = {
   year?: string;
   period?: string;
   issuer?: string;
+  listedName?: string;
   segment?: string;
+  shareOf?: string;
   restated?: { current: string; prior: string };
   continued?: boolean;
+  annualPanel?: boolean;
+  packedAnnual?: boolean;
+  annualSummary?: true;
+  typedAnnual?: true;
   tableId: string;
 };
 
@@ -169,6 +183,80 @@ function quarterHeading(text: string) {
     return { year: match[2], endMonth: ('一二三四'.indexOf(match[3]) + 1) * 3 };
 }
 
+// Revenue mix panels print current quarter, previous quarter and the same
+// quarter last year. Recover each date only from the complete native heading,
+// including the month ranges. A percentage alone is not a growth rate.
+function quarterlyShares(lines: string[], partIndex: number): FinancialCell[] {
+  const report = quarterHeading(compact(lines[0]));
+  const issuer = report && claimContext(lines[0]).issuer;
+  if (!report || !issuer) return [];
+  const periods = [0, 1, 4].map((back) => {
+    const index = Number(report.year) * 4 + report.endMonth / 3 - 1 - back;
+    const year = String(Math.floor(index / 4));
+    const q = index % 4;
+    const label = year + '年第' + '一二三四'[q] + '季度';
+    return {
+      year,
+      label,
+      printed: label + '(' + (q * 3 + 1) + '-' + (q * 3 + 3) + '月)',
+    };
+  });
+  const header = periods.map((p) => p.printed).join('');
+  const cells: FinancialCell[] = [];
+  let shareOf: string | undefined;
+  for (let i = 1; i < lines.length; i++) {
+    const line = compact(lines[i]);
+    const title = line.match(/^([\p{L}\d]{2,16}收入)分析$/u);
+    if (title) {
+      shareOf = title[1];
+      continue;
+    }
+    const category = line.match(
+      /^以(?:地区|服务类型|应用|尺寸|产品|业务|行业)分类/,
+    );
+    if (!shareOf || !category) {
+      shareOf = undefined;
+      continue;
+    }
+    const end = wrappedEnd(lines, i, category[0] + header);
+    if (end === undefined) {
+      shareOf = undefined;
+      continue;
+    }
+    const tableId = 'share-' + i;
+    i = end;
+    while (lines[i + 1]) {
+      const row = lines[i + 1];
+      const [segment, ...values] = split(row);
+      if (
+        !/^[\p{L}\d·-]{2,24}$/u.test(segment) ||
+        values.length !== periods.length ||
+        !values.every(
+          (v) =>
+            /^\d{1,3}(?:\.\d+)?%$/.test(v) && Number(v.slice(0, -1)) <= 100,
+        )
+      )
+        break;
+      for (const [j, { year, label }] of periods.entries())
+        cells.push({
+          partIndex,
+          row,
+          tableId,
+          issuer,
+          segment,
+          shareOf,
+          year,
+          label,
+          metric: '收入占比',
+          unit: '%',
+          value: values[j].slice(0, -1),
+        });
+      i++;
+    }
+  }
+  return cells;
+}
+
 // Each period in a restated panel contains current, prior as published,
 // prior restated and the percent change against the restated comparator.
 const restatedPeriods = ['本报告期', '年初至报告期末'];
@@ -180,10 +268,20 @@ const restatedHeading =
 
 // Check the printed percentage to half a basis point using integral cents.
 // A damaged column cannot be repaired by computing a new growth figure.
-function reconciles(current: string, prior: string, change: string) {
+function reconciles(
+  current: string,
+  prior: string,
+  change: string,
+  wholeAmounts = false,
+) {
   const values = [current, prior, change];
   if (
-    !values.every((v) => number.test(v) && /\.\d{2}$/.test(v) && v.length <= 32)
+    !values.every(
+      (v, i) =>
+        v.length <= 32 &&
+        number.test(v) &&
+        (wholeAmounts && i < 2 ? !v.includes('.') : /\.\d{2}$/.test(v)),
+    )
   )
     return false;
   const [amount, base, rate] = values.map((v) =>
@@ -192,6 +290,33 @@ function reconciles(current: string, prior: string, change: string) {
   if (base <= BigInt(0)) return false;
   const error = (amount - base) * BigInt(10000) - rate * base;
   return (error < BigInt(0) ? -error : error) * BigInt(2) <= base;
+}
+
+// With native column boundaries the two printed amounts can each have
+// been rounded independently (e.g. to thousands). Reject a contradiction
+// only if no values in those rounding intervals can give the printed rate.
+function inconsistentAnnualChange([current, prior, change]: string[]) {
+  const rate = change.replace(/%$/, '');
+  if (
+    !change.endsWith('%') ||
+    !/^[+-]?\d{1,6}\.\d{2}$/.test(rate) ||
+    ![current, prior].every((v) => v.length <= 32 && number.test(v)) ||
+    (current.split('.')[1] ?? '').length !== (prior.split('.')[1] ?? '').length
+  )
+    return false;
+  const [amount, base, delta] = [current, prior, rate].map((v) =>
+    BigInt(v.replace(/[.,]/g, '')),
+  );
+  if (base <= BigInt(0)) return false;
+  const one = BigInt(1);
+  const factor = BigInt(20000);
+  const ratio = factor + delta * BigInt(2);
+  const low = base * BigInt(2) - one;
+  const high = low + BigInt(2);
+  const min = (ratio - one) * (ratio < one ? high : low);
+  const max = (ratio + one) * (ratio < -one ? low : high);
+  const observed = amount * BigInt(2) * factor;
+  return observed + factor < min || observed - factor > max;
 }
 
 function restatedRow(row: string) {
@@ -510,6 +635,157 @@ const operatingCash = '经营活动产生的现金流量净额';
 const purchases = '购建固定资产、无形资产和其他长期资产支付的现金';
 const changeHeading = '项目名称变动比例(%)主要原因';
 
+// Some annual summaries have no printed folio. A repeated title on its
+// own cannot justify carrying a unit to a new physical page. Verify every
+// year label, continuation row and quarterly total against the same table.
+function summaryContinuation(
+  before: string[],
+  after: string[],
+  title: string,
+  issuer: string,
+  year: string,
+  partIndex: number,
+) {
+  let stop = before.length;
+  while (stop && before[stop - 1].startsWith('表格 |')) stop--;
+  const start = before
+    .slice(0, stop)
+    .findLastIndex((line) =>
+      /^(?:\d+\.\d+)?近[3三]年的?主要会计数据和财务指标$/.test(compact(line)),
+    );
+  if (start < 0 || stop - start > 32) return;
+  const currency = compact(before[start + 1] ?? '');
+  const unit = currency.match(/^单位:((?:万|千|百万|亿)?元)币种:人民币$/)?.[1];
+  if (!unit) return;
+  const labels = [
+    year + '年',
+    Number(year) - 1 + '年',
+    '本年比上年增减(%)',
+    Number(year) - 2 + '年',
+  ];
+  const head = wrappedEnd(before, start + 2, labels.join(''));
+  if (head === undefined) return;
+  const profit = '归属于上市公司股东的净利润';
+  const adjusted = '归属于上市公司股东的扣除非经常性损益的净利润';
+  const amounts = new Map<string, string>();
+  const rows: FinancialCell[] = [];
+  // Only metric text may wrap. Every numeric cell must be complete
+  // on one native line and retain the original printed precision.
+  function read(lines: string[], start: number) {
+    let name = '';
+    for (let i = start; i < start + 5 && lines[i]; i++) {
+      const fields = split(lines[i]);
+      if (fields.length === 1 && /^[\p{Script=Han}]+$/u.test(fields[0])) {
+        name += fields[0];
+        continue;
+      }
+      if (fields.length === 5) name += fields.shift();
+      if (
+        !name ||
+        fields.length !== 4 ||
+        !fields.every(
+          (v) => v.length <= 32 && number.test(v) && /\.\d{2}$/.test(v),
+        )
+      )
+        return;
+      return {
+        metric: name.replace('损益后的', '损益的'),
+        fields,
+        row: lines[i],
+        end: i + 1,
+      };
+    }
+  }
+  let cursor = head + 1;
+  for (const metric of [
+    '总资产',
+    '归属于上市公司股东的净资产',
+    '营业收入',
+    '利润总额',
+    profit,
+  ]) {
+    const data = read(before, cursor);
+    if (metric === '利润总额' && data?.metric === profit) continue;
+    if (
+      !data ||
+      data.metric !== metric ||
+      !reconciles(data.fields[0], data.fields[1], data.fields[2])
+    )
+      return;
+    amounts.set(metric, data.fields[0]);
+    cursor = data.end;
+  }
+  if (cursor !== stop) return;
+  cursor = 1;
+  for (const metric of [adjusted, operatingCash]) {
+    const data = read(after, cursor);
+    if (
+      !data ||
+      data.metric !== metric ||
+      !reconciles(data.fields[0], data.fields[1], data.fields[2])
+    )
+      return;
+    amounts.set(metric, data.fields[0]);
+    cursor = data.end;
+    for (const [j, label] of labels.entries()) {
+      const period = j === 2 ? year : label.slice(0, 4);
+      rows.push({
+        partIndex,
+        row: data.row,
+        metric,
+        label,
+        year: period,
+        period,
+        issuer,
+        unit: j === 2 ? '%' : unit,
+        value: data.fields[j],
+        annualSummary: true,
+        tableId: 'summary-continuation-' + partIndex,
+      });
+    }
+  }
+  // Non-additive measures can sit between the monetary and quarterly panels.
+  while (
+    cursor < after.length &&
+    /^(?:加权平均净资产收益率\(%\)|百分点|(?:基本|稀释)每股收益\(元\/股\))[+−\d.-]/.test(
+      compact(after[cursor]),
+    )
+  )
+    cursor++;
+  if (
+    !/^(?:\d+\.\d+)?报告期分季度的主要会计数据$/.test(
+      compact(after[cursor++] ?? ''),
+    ) ||
+    compact(after[cursor++] ?? '') !== currency
+  )
+    return;
+  for (const [q, name] of [...'一二三四'].entries()) {
+    if (
+      compact(after[cursor++] ?? '') !== '第' + name + '季度' ||
+      compact(after[cursor++] ?? '') !==
+        '(' + (q * 3 + 1) + '-' + (q * 3 + 3) + '月份)'
+    )
+      return;
+  }
+  const cents = (v: string) => BigInt(v.replace(/[.,]/g, ''));
+  for (const metric of ['营业收入', profit, adjusted, operatingCash]) {
+    const data = read(after, cursor);
+    if (
+      !data ||
+      data.metric !== metric ||
+      data.fields.reduce((sum, v) => sum + cents(v), BigInt(0)) !==
+        cents(amounts.get(metric)!)
+    )
+      return;
+    cursor = data.end;
+  }
+  if (compact(after[cursor] ?? '') === '季度数据与已披露定期报告数据差异说明') {
+    if (compact(after[cursor + 1] ?? '') !== '□适用√不适用') return;
+    cursor += 2;
+  }
+  return { title, previousFolio: undefined, start, stop, end: cursor, rows };
+}
+
 // Keep the same physical spans at retrieval and audit. A reconstructed
 // “表格 |” appendix is never a column heading or a source of values.
 function filingContinuation(
@@ -525,6 +801,8 @@ function filingContinuation(
   if (!year || report?.firstHalf || !title.includes('公司' + year)) return;
   const issuer = claimContext(title).issuer;
   const folio = compact(after[1] ?? '').match(/^(\d+)(?:\/(\d+))?$/);
+  if (!folio && issuer && title === issuer + year + '年年度报告摘要')
+    return summaryContinuation(before, after, title, issuer, year, partIndex);
   if (
     !issuer ||
     !folio ||
@@ -757,8 +1035,14 @@ export function* filingContinuations(
     while (first > 0 && parts[first - 1].page === page - 1) first--;
     const prefix = parts[first].text.split('\n', 2).map(compact);
     if (prefix[0] === pair.title) {
-      if (prefix[1] !== pair.previousFolio) continue;
+      if (
+        pair.previousFolio === undefined
+          ? /^\d+(?:\/\d+)?$/.test(prefix[1] ?? '')
+          : prefix[1] !== pair.previousFolio
+      )
+        continue;
     } else if (
+      pair.previousFolio === undefined ||
       !repeatedYear ||
       repeatedYear !== pair.rows[0].year ||
       !reportPeriod(pair.title) ||
@@ -1041,6 +1325,21 @@ export function financialCells(
   const output: FinancialCell[] = [];
   const parts = evidencePassages(source);
   const filingYear = repeatedAnnualYear(parts, source.metadata.title);
+  const webSummary =
+    !source.metadata.fileId &&
+    !source.metadata.page &&
+    !parts.some((p) => p.page) &&
+    source.content.includes('年度报告') &&
+    /(?:证券|公司)代码\s*[:：]/.test(source.content);
+  const filing =
+    !source.metadata.unverified &&
+    source.metadata.method !== 'vision' &&
+    webSummary
+      ? webAnnualFiling(parts)
+      : undefined;
+  const owned = filing && webFilingRows(filing, parts);
+  if (filing && scope === 'audit' && source.content.includes('本年比上年增减'))
+    output.push(...packedAnnualCells(filing, parts, reconciles));
   const interimTotals = new Map<string, string>();
   const cover = !source.metadata.unverified ? halfYearCover(parts) : undefined;
   let summary: ReturnType<typeof halfYearCover>;
@@ -1057,12 +1356,14 @@ export function financialCells(
   let issuer: string | undefined;
   let table = 0;
   let labels: string[] = [];
+  let annualPanel = false;
   let unit = '';
   let incompatibleUnit = false;
   let continuation = '';
   const reset = () => {
     summary = undefined;
     labels = [];
+    annualPanel = false;
     unit = '';
     incompatibleUnit = false;
     continuation = '';
@@ -1077,16 +1378,47 @@ export function financialCells(
     }
     page = nextPage;
     if (part.needsReview) continue;
+    if (
+      !page &&
+      !source.metadata.fileId &&
+      !source.metadata.unverified &&
+      source.metadata.method !== 'vision'
+    )
+      output.push(...typedAnnualCells(part, partIndex));
     if (!source.metadata.unverified)
       output.push(...quarterlyDisclosures(parts, partIndex, scope));
     const lines = part.text.split('\n').map((s) => s.trim());
+    const webRows = owned?.get(partIndex);
+    if (
+      scope === 'audit' &&
+      part.page &&
+      !source.metadata.unverified &&
+      source.metadata.method !== 'vision'
+    ) {
+      if (
+        !source.metadata.needsReview &&
+        !source.metadata.pdfPartial &&
+        !source.metadata.truncated
+      )
+        output.push(...segmentNoteCells(lines, partIndex));
+      output.push(...quarterlyShares(lines, partIndex));
+    }
     for (let i = 0; i < lines.length; i++) {
       const row = lines[i];
       const text = compact(row);
+      if (webRows?.has(i + 1) && /^同表 \[网页 第 \d+ 段\]$/.test(row))
+        continue;
+      const printed = webRows?.has(i) ? filing : undefined;
       const heading = reportPeriod(text);
       const quarterReport = quarterHeading(text);
       if (heading || quarterReport) {
         reset();
+        // On an unsplit web page, a cover can precede unrelated companies'
+        // statements. Only propagate that identity to matched table rows.
+        if (webSummary && heading && !heading.firstHalf) {
+          report = interim = issuer = undefined;
+          continue;
+        }
         report = heading;
         interim = quarterReport;
         // A cover can repeat the running heading on two lines. Accept
@@ -1185,7 +1517,40 @@ export function financialCells(
           labels.length === header.length &&
           labels.some((h) => h.endsWith('年末')) &&
           labels.every((h, j) => h.replace(/年末/g, '年') === header[j]);
-        if (labels.length && !balanceToIncome) unit = '';
+        // A second printed form changes both 期末 labels to 期. Only
+        // carry the unit across these two complete panels in the same
+        // native annual filing, with the variance in its original column.
+        const year = Number(report?.year);
+        const balance = output.at(-1);
+        annualPanel = !!(
+          scope === 'audit' &&
+          issuer &&
+          part.page &&
+          report &&
+          !report.firstHalf &&
+          !source.metadata.unverified &&
+          source.metadata.method !== 'vision' &&
+          balance?.tableId === String(table) &&
+          balance.partIndex === partIndex &&
+          /(?:总资产|净资产)$/.test(balance.metric) &&
+          balance.unit === unit &&
+          unit &&
+          labels.join('|') ===
+            year +
+              '年末|' +
+              (year - 1) +
+              '年末|本期末比上年同期末增减(%)|' +
+              (year - 2) +
+              '年末' &&
+          header.join('|') ===
+            year +
+              '年|' +
+              (year - 1) +
+              '年|本期比上年同期增减(%)|' +
+              (year - 2) +
+              '年'
+        );
+        if (labels.length && !balanceToIncome && !annualPanel) unit = '';
         labels = header;
         table++;
         continuation = '';
@@ -1290,6 +1655,7 @@ export function financialCells(
       const year =
         mixed?.year ??
         summary?.year ??
+        printed?.year ??
         report?.year ??
         (page && !interim ? filingYear : undefined);
       const latest =
@@ -1298,6 +1664,39 @@ export function financialCells(
           .map((h) => h.slice(0, 4))
           .sort()
           .at(-1) ?? year;
+      // The native and archived forms of the same three-year summary
+      // carry identical columns. Apply the same claim constraints to both.
+      const annualSummary =
+        latest &&
+        /^(?:营业收入|归属于上市公司股东的(?:扣除非经常性损益后?的)?净利润|经营活动产生的现金流量净额)$/.test(
+          metric,
+        ) &&
+        labels.join('|').replace('增减(%)', '增减') ===
+          [
+            latest + '年',
+            Number(latest) - 1 + '年',
+            '本年比上年增减',
+            Number(latest) - 2 + '年',
+          ].join('|');
+      // An inconsistent web cover or non-reconciling quarter must not
+      // fall back to an anonymous statement under the same headings.
+      if (
+        webSummary &&
+        !printed &&
+        (labels.some((label) => /^本年(?:末)?比上年(?:末)?增减/.test(label)) ||
+          labels.every((label) => quarter.test(label)))
+      )
+        continue;
+      if (
+        annualSummary &&
+        ((report && (report.firstHalf || report.year !== latest)) ||
+          inconsistentAnnualChange(
+            labels[2].endsWith('(%)') && !amounts[2].endsWith('%')
+              ? [amounts[0], amounts[1], amounts[2] + '%']
+              : amounts,
+          ))
+      )
+        continue;
       for (const [j, label] of labels.entries()) {
         const change = rate.test(label);
         const delta = change && ratio ? amounts[j].match(points) : null;
@@ -1336,7 +1735,16 @@ export function financialCells(
           value,
           unit: delta ? '个百分点' : change ? '%' : denomination,
           year: cellYear,
-          issuer: summary?.issuer ?? issuer,
+          issuer: summary?.issuer ?? printed?.issuer ?? issuer,
+          ...(printed && { listedName: printed.listedName }),
+          ...(annualPanel && { annualPanel }),
+          ...((annualSummary ||
+            (quarter.test(label) &&
+              report &&
+              !report.firstHalf &&
+              compact(lines[0]).endsWith('年年度报告摘要'))) &&
+            scope === 'audit' &&
+            (printed?.issuer || issuer) && { annualSummary: true }),
           ...(period ? { period } : {}),
           tableId: String(table),
         });

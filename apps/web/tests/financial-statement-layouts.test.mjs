@@ -150,6 +150,84 @@ test('a wrapped four-column annual header keeps its earliest year after the vari
     assert.deepEqual(financialCells(source(bad)), []);
 });
 
+test('a paired annual summary keeps three cash flows on one row and matches years in the stated order', () => {
+  const table = [
+    '甲公司2025 年年度报告摘要',
+    '单位：千元   币种：人民币',
+    '2025年末   2024年末   本期末比上年同',
+    '期末增减（%）   2023年末',
+    '总资产   367,718,196   353,415,296   4.0   338,463,197',
+    '归属于上市公司股东的净资产   150,823,788   148,190,613   1.8   142,475,834',
+    '2025年   2024年   本期比上年同期',
+    '增减(%)   2023年',
+    '营业收入   67,323,192   57,795,570   16.5   45,250,425',
+    '归属于上市公司股东的扣除非经',
+    '常性损益的净利润',
+    '4,124,287   2,645,419   55.9   3,269,518',
+    '经营活动产生的现金流量净额   20,080,979   22,658,629   -11.4   23,047,761',
+  ].join('\n');
+  const sample = (text) => ({
+    content: page + '\n' + text,
+    metadata: { evidenceType: 'excerpt', title: '甲公司2025年年度报告摘要' },
+  });
+  const series =
+    '按年报摘要同表口径，2023年、2024年和2025年的经营现金流净额依次为人民币23,047,761千元、22,658,629千元和20,080,979千元，说明2025年现金承压并非仅与某个季度相比';
+  const current = '甲公司2025年经营现金流净额为20,080,979千元';
+  check(
+    sample(table),
+    [
+      current,
+      series,
+      '甲公司2025年经营现金流同比下降11.4%',
+      '2025年、2024年及2023年营业收入分别为67,323,192千元、57,795,570千元及45,250,425千元',
+    ],
+    [
+      current.replace('2025', '2024'),
+      current.replace('2025年', '2025年上半年'),
+      current.replace('经营现金流净额', '营业收入'),
+      current.replace('甲公司', '乙公司'),
+      series.replace('2024年', '2022年'),
+      series.replace('2024年', '2023年'),
+      series.replace('2023年、2024年', '2024年、2023年'),
+      series.replace('23,047,761', '20,080,979'),
+      series.replace('22,658,629', '57,795,570'),
+      series.replace('23,047,761', '-23,047,761'),
+      series.replace('千元', '万元'),
+      series.replace('人民币', '美元'),
+      series.replace('经营现金流净额', '营业收入'),
+      series.replace('经营现金流净额', '投资现金流净额'),
+      series.replace('和20,080,979千元', ''),
+      series.replace('和2025年', '和2025年上半年'),
+      '甲公司2025年经营现金流同比上升11.4%',
+      '甲公司2024年经营现金流同比下降11.4%',
+    ],
+  );
+  for (const raw of [
+    table.replace('单位：千元', '单位：万元'),
+    table.replace('币种：人民币', '币种：美元'),
+    table.replace('2025 年年度报告', '2024 年年度报告'),
+    table.replace('2023年末', '2022年末'),
+    table.replace('期末增减（%）', '期末变化（%）'),
+    table.replace('增减(%)', '增减'),
+    table.replace('本期比上年同期', '本期比上年'),
+    table.replace('2025年   2024年', '2024年   2025年'),
+    table.replace('   -11.4', ''),
+    table.replace('2025年   2024年', '[PDF 第 7 页]\n2025年   2024年'),
+    table.replace('2025年   2024年', '其他统计\n2025年   2024年'),
+  ])
+    check(sample(raw), [], [series]);
+  for (const patch of [
+    { unverified: true },
+    { method: 'vision' },
+    { method: 'ocr' },
+  ]) {
+    const src = sample(table);
+    check({ ...src, metadata: { ...src.metadata, ...patch } }, [], [series]);
+  }
+  const audit = createNumberAudit([sample(table)], '年度经营情况', true);
+  assert.ok(audit(series + ' [1]（PDF 第 5 页）。').length);
+});
+
 test('quarterly cash flows retain their metric after a wrapped adjusted-income row', () => {
   const src = filing(
     '单位：元 币种：人民币',

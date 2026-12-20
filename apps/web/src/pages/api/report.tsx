@@ -48,8 +48,9 @@ small{display:block;font-size:8.5pt;color:#476176}
 sup{font:8pt/0 sans-serif;white-space:nowrap}
 table{border-collapse:collapse;width:100%;font-size:9pt;margin:10pt 0;font-variant-numeric:tabular-nums}
 thead{display:table-header-group}
-th,td{text-align:left;padding:5pt;border-bottom:1px solid #cddce5;overflow-wrap:anywhere;vertical-align:top}
+th,td{text-align:left;padding:5pt;border-bottom:1px solid #cddce5;overflow-wrap:break-word;vertical-align:top}
 th{color:white;background:#184664}
+td a{overflow-wrap:anywhere}
 tr{break-inside:avoid}tr:nth-child(even){background:#eef5f7}
 math{font-size:1.12em}
 pre{white-space:pre-wrap}

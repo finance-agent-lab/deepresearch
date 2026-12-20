@@ -2,7 +2,7 @@
 import { readdir, readFile } from 'node:fs/promises';
 import { basename, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { inspectResearch } from './inspect-research.mjs';
+import { inspectResearch, incompleteProgress } from './inspect-research.mjs';
 
 const labels = {
   verified: '通过',
@@ -54,7 +54,11 @@ async function inspect(dir, index) {
       row.startedAt = new Date(run.startedAt).toISOString();
     if (!['running', 'failed', 'completed'].includes(run.status)) return row;
     row.runStatus = run.status;
-    if (run.status !== 'completed') return { ...row, status: 'incomplete' };
+    if (run.status !== 'completed') {
+      if (has('events.jsonl'))
+        row.pipeline = await incompleteProgress(dir).catch(() => undefined);
+      return { ...row, status: 'incomplete' };
+    }
     if (!files.every(has)) return row;
     const prompt = await read('prompt.md');
     const answer = await read('answer.md');
@@ -66,13 +70,21 @@ async function inspect(dir, index) {
       !sources.length
     )
       return row;
-    const { prose, issues } = await inspectResearch(
+    const { prose, issues, pipeline, grounding } = await inspectResearch(
       dir,
       prompt,
       answer,
       sources,
     );
     // Never print error messages, prompts, prose, section titles or source text.
+    row.pipeline = pipeline;
+    if (grounding)
+      row.grounding = {
+        status: grounding.status,
+        targets: grounding.targets.length,
+        numericIssues: grounding.numericIssues.length,
+        problems: grounding.problems.length,
+      };
     row.reviewIssues = issues.length;
     if (!prose) return { ...row, status: 'legacy' };
     row.proseIssues = prose.issues.length;
@@ -163,6 +175,31 @@ function print({ runs, totals }) {
       reviewIssues,
     } = row;
     const parts = [startedAt ?? '时间未知', id, labels[status]];
+    const p = row.pipeline;
+    if (row.grounding)
+      parts.push(
+        row.grounding.status === 'legacy'
+          ? '逐来源核对未记录'
+          : '引文核对 ' +
+              row.grounding.targets +
+              ' 处，问题 ' +
+              row.grounding.problems +
+              '，正文待核项 ' +
+              row.grounding.numericIssues,
+      );
+    if (p) {
+      if (status === 'incomplete') parts.push(`最后记录阶段为${p.stage}`);
+      if (p.plannedChapters)
+        parts.push(
+          `按原计划查询 ${p.dispatchedChapters}/${p.plannedChapters} 章`,
+        );
+      parts.push(
+        `查询 ${p.queries} 条，重复 ${p.duplicateQueries} 条，压缩摘录 ${p.compressed ?? '未记录'}，未读全 PDF ${p.partialDocuments ?? '未记录'}`,
+      );
+      parts.push(
+        `写作响应 ${p.draftResponses} 次，触及长度上限 ${p.lengthStops} 次，续写去重 ${p.continuationOverlaps} 次，改写 ${p.rewrites} 组，已保存 ${p.groupsSaved} 组，模型重试 ${p.modelRetries} 次`,
+      );
+    }
     if (chapters)
       parts.push(
         `分析 ${analyzed}/${chapters} 章，缺口 ${gaps} 章，正文问题 ${proseIssues}，提醒 ${warnings}`,

@@ -29,7 +29,7 @@ export async function researchObject<T extends z.ZodType>(
       feedback = issue;
       // A second editorial response must see which lines it selected and
       // why they failed. Keep this within the same private validation turn.
-      if (stage === 'report.editor') {
+      if (stage === 'report.editor' || stage === 'report.editor.corrections') {
         rejected = [{ role: 'assistant', content: JSON.stringify(value) }];
         feedback +=
           '\nCorrect the invalid review entries against the original manuscript. Preserve other verified findings and every unresolved material blocker. Return the full corrected review.';

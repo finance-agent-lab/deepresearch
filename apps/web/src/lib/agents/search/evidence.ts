@@ -1,3 +1,4 @@
+import { unrelatedPages } from './researchRelevance.ts';
 import { evidencePassages, pdfNeedsReview } from '../../utils/pdfEvidence.ts';
 import {
   isWebUrl,
@@ -8,6 +9,8 @@ import type { ChatTurnMessage, Chunk } from '@/lib/types';
 import {
   authority,
   createDispatchFilter,
+  dispatchPriority,
+  isEmbeddedPreview,
   topicWords,
   unusablePage,
 } from './researcher/actions/search/webQuality.ts';
@@ -62,7 +65,9 @@ export function recentHistory(history: ChatTurnMessage[], remaining = 12000) {
 function clip(text: string, size: number) {
   if (text.length <= size) return text;
   const head = text.slice(0, size - 1);
-  const boundary = Math.max(head.lastIndexOf('\n'), head.lastIndexOf('。'));
+  let boundary = -1;
+  for (const match of head.matchAll(/[\n。！？]|[.!?](?=\s)/g))
+    boundary = match.index;
   if (boundary >= size * 0.65) {
     // A cut immediately after a new location must not leave an empty page.
     return (
@@ -77,9 +82,38 @@ function clip(text: string, size: number) {
   return head.replace(/(?:[+−-]?[\d,.，]+|[\uD800-\uDBFF])$/, '') + '…';
 }
 
+// Ignore layout spaces around Han text only. Keep the boundary between
+// adjacent numeric cells and between words in running English text.
+export function quoteKey(text: string) {
+  return text
+    .normalize('NFKC')
+    .trim()
+    .replace(/\s+/g, ' ')
+    .replace(/(?<=\p{Script=Han}) | (?=\p{Script=Han})/gu, '');
+}
+
+type MatchesQuote = (text: string) => boolean;
+
 // Web excerpts already have physical paragraph labels. Re-running selectExcerpt
 // would number them again and could separate a table row from its header.
-function fitWebPassages(source: Chunk, query: string, size: number) {
+// Study descriptions with a sample and outcomes often sit between a
+// keyword-rich introduction and commentary. Keep the actual denominator
+// and study design available for source review. Never infer an effect here.
+const studySample = (s: string) =>
+  /\b(?:stud(?:y|ied|ies)|trials?|survey(?:ed)?|research(?:ers)?|compar(?:ed|ison)|enrolled|recruited|participants?)\b/i.test(
+    s,
+  ) &&
+  /\b\d[\d,]*\s+(?:(?:participating|control|eligible|full.time|adult)\s+)?(?:workers|employees|participants|organi[sz]ations|companies|students|subjects|people|respondents|households|patients|schools|teams)\b/i.test(
+    s,
+  );
+const abstractHeading = /^(?:abstract|摘要)(?:\s*$|\n)/im;
+
+function fitWebPassages(
+  source: Chunk,
+  query: string,
+  size: number,
+  quoted?: MatchesQuote,
+) {
   const parts = evidencePassages(source);
   if (
     parts.length < 2 ||
@@ -91,19 +125,34 @@ function fitWebPassages(source: Chunk, query: string, size: number) {
     const text = value.normalize('NFKC').toLowerCase();
     return words.filter((word) => text.includes(word)).length;
   };
+  const scholarly = abstractHeading.test(source.content);
   const ranked = parts.map((part, index) => ({
     index,
     matches: score(part.text),
+    study:
+      scholarly &&
+      /^(?:Results?|Findings|Conclusions?|结果|结论)\s*[:：]/im.test(part.text)
+        ? 3
+        : studySample(part.text)
+          ? 2
+          : abstractHeading.test(part.text)
+            ? 1
+            : 0,
+    quoted: !!quoted?.(part.text),
     // webTableExtract pairs the matching row and header in one passage.
     table: /^同表 \[网页 第 \d+ 段\]$/m.test(part.text),
   }));
   ranked.sort(
-    (a, b) => Number(b.table) - Number(a.table) || b.matches - a.matches,
+    (a, b) =>
+      Number(b.quoted) - Number(a.quoted) ||
+      Number(b.table) - Number(a.table) ||
+      b.study - a.study ||
+      b.matches - a.matches,
   );
   const selected = new Set<number>();
   let remaining = size;
-  for (const { index, matches, table } of ranked) {
-    if (!selected.size && !matches && !table) return;
+  for (const { index, matches, table, quoted, study } of ranked) {
+    if (!selected.size && !matches && !table && !quoted && !study) return;
     const cost = parts[index].content.length + (selected.size ? 2 : 0);
     if (cost > remaining) continue;
     selected.add(index);
@@ -125,16 +174,24 @@ function fitWebPassages(source: Chunk, query: string, size: number) {
   // Keep an informative opening when the alternative covers no more of the
   // query. A paired table is the exception: never cut through its data row.
   const opening = clip(source.content, size);
-  return ranked.some((p) => p.table && selected.has(p.index)) ||
-    score(excerpt) > score(opening)
+  return ranked.some(
+    (p) => (p.table || p.quoted || p.study) && selected.has(p.index),
+  ) || score(excerpt) > score(opening)
     ? excerpt
     : opening;
 }
 
-function fitEvidence(source: Chunk, size: number) {
+function fitEvidence(source: Chunk, size: number, quotes?: string[]) {
   const { content, metadata } = source;
   if (content.length <= size) return content;
   const { query, method, unverified } = metadata;
+  const keys = quotes?.map(quoteKey);
+  const quoted = keys?.length
+    ? (text: string) => {
+        const part = quoteKey(text);
+        return keys.some((q) => part.includes(q));
+      }
+    : undefined;
   // Search already ranked these passages, then put them back in page order.
   // A smaller budget needs a fresh ranking, not just the first few pages.
   if (
@@ -148,29 +205,80 @@ function fitEvidence(source: Chunk, size: number) {
       /^\[PDF 第 [1-9]\d* 页\]\n/.test(content) &&
       !/^\[(?:文件 第 \d+ 块|网页 第 \d+ 段)\]$/m.test(content)
     ) {
-      const excerpt = selectExcerpt(content, query, size);
+      const excerpt = selectExcerpt(content, query, size, quoted);
       if (excerpt) return excerpt;
     } else if (
       !metadata.fileId &&
       isWebUrl(metadata.url) &&
       content.startsWith('[网页 第 ')
     ) {
-      const excerpt = fitWebPassages(source, query, size);
+      const excerpt = fitWebPassages(source, query, size, quoted);
       if (excerpt) return excerpt;
     }
   }
   return clip(content, size);
 }
 
+// A source can support several chapters. Whole paragraphs rarely fit the
+// first allocation exactly. Use only the resulting slack to regain a missing
+// passage, preserving every existing excerpt and its physical location.
+function restoreQuotes(
+  source: Chunk,
+  content: string,
+  quotes: string[],
+  limit: number,
+) {
+  if (
+    limit <= content.length ||
+    quotes.length < 2 ||
+    source.metadata.fileId ||
+    source.metadata.unverified ||
+    pdfNeedsReview(source.content) ||
+    (source.metadata.method && source.metadata.method !== 'native')
+  )
+    return content;
+  const kept = evidencePassages({ ...source, content });
+  const missing = quotes
+    .map(quoteKey)
+    .filter(
+      (quote) => !kept.some((part) => quoteKey(part.text).includes(quote)),
+    );
+  if (!missing.length) return content;
+  const expanded = fitEvidence(source, limit, quotes);
+  if (expanded.length <= content.length || expanded.length > limit)
+    return content;
+  const parts = evidencePassages({ ...source, content: expanded });
+  return kept.every((part) =>
+    parts.some((p) => p.content.startsWith(part.content)),
+  ) &&
+    missing.some((quote) =>
+      parts.some((part) => quoteKey(part.text).includes(quote)),
+    )
+    ? expanded
+    : content;
+}
+
 // The same disclosure can be hosted by both the exchange and a news site.
 // When slots run out, prefer a new record over a mirror. Keep the original
 // URL and order of each selected record, including distinct local files.
-function evidencePool(ranked: Chunk[], limit: number) {
+function evidencePool(
+  ranked: Chunk[],
+  limit: number,
+  { prior, requested }: SelectionOptions,
+) {
   if (ranked.length <= limit) return ranked;
   const seen = new Set<string>();
   const filings = new Map<string, string[]>();
   const mirrors = new Set<Chunk>();
-  for (const source of ranked) {
+  // Check originals before copies without changing final source order.
+  const ordered = requested?.size
+    ? [...ranked].sort(
+        (a, b) =>
+          Number(requested.has(b.metadata.url)) -
+          Number(requested.has(a.metadata.url)),
+      )
+    : ranked;
+  for (const source of ordered) {
     const { metadata, content } = source;
     if (
       !isWebUrl(metadata.url) ||
@@ -180,12 +288,16 @@ function evidencePool(ranked: Chunk[], limit: number) {
       content.length < 60
     )
       continue;
-    if (seen.has(content)) mirrors.add(source);
+    if (seen.has(content) && !requested?.has(metadata.url)) mirrors.add(source);
     seen.add(content);
     if (!metadata.title || !content.startsWith('[PDF 第 ')) continue;
     const earlier = filings.get(metadata.title) ?? [];
     const prefix = content.replace(/…$/, '').trimEnd();
-    if (earlier.some((text) => text.startsWith(prefix))) mirrors.add(source);
+    if (
+      !requested?.has(metadata.url) &&
+      earlier.some((text) => text.startsWith(prefix))
+    )
+      mirrors.add(source);
     earlier.push(content);
     filings.set(metadata.title, earlier);
   }
@@ -194,21 +306,66 @@ function evidencePool(ranked: Chunk[], limit: number) {
   const candidates = ranked.filter((record) => !deferred.has(record));
   // Keep round-robin order within each priority and restore that order for
   // citation IDs. A late original table must not lose the final slot to news.
-  const wanted = new Set(
-    candidates
-      .map((record) => ({
-        record,
-        weight: evidenceWeight(record),
-      }))
-      .sort((a, b) => b.weight - a.weight)
-      .slice(0, limit)
-      .map(({ record }) => record),
-  );
+  const rankedCandidates = candidates
+    .map((record) => ({ record, weight: evidenceWeight(record, requested) }))
+    .sort((a, b) => b.weight - a.weight);
+  // After protecting original tables, conflicts and attachments, reserve
+  // one result per search before taking more results for the same question.
+  const represented = new Set<string>();
+  const wanted = new Set<Chunk>();
+  if (requested?.size) {
+    // One native record per supplied document before secondary matches or
+    // extra OCR variants. Preserve at least one link in a mixed request.
+    const documents = new Map<string, Chunk>();
+    const unverified = (record: Chunk) =>
+      record.metadata.unverified ||
+      record.metadata.method === 'ocr' ||
+      pdfNeedsReview(record.content);
+    for (const record of candidates) {
+      const { url, fileId } = record.metadata;
+      if (!fileId && !requested.has(url)) continue;
+      const other = documents.get(url);
+      if (!other || (unverified(other) && !unverified(record)))
+        documents.set(url, record);
+    }
+    const links = [...requested].filter((url) => documents.has(url));
+    for (const record of documents.values()) {
+      if (wanted.size === limit - Number(links.length > 0)) break;
+      if (record.metadata.fileId) wanted.add(record);
+    }
+    for (const url of links) {
+      if (wanted.size === limit) break;
+      wanted.add(documents.get(url)!);
+    }
+  }
+  for (const { record, weight } of rankedCandidates) {
+    if (wanted.size === limit) break;
+    const query = record.metadata.query;
+    if (
+      weight < 2 &&
+      (!query || represented.has(query)) &&
+      !(prior?.has(record.metadata.url) && !pdfNeedsReview(record.content))
+    )
+      continue;
+    wanted.add(record);
+    if (query) represented.add(query);
+  }
+  for (const { record } of rankedCandidates) {
+    if (wanted.size === limit) break;
+    wanted.add(record);
+  }
   return candidates.filter((item) => wanted.has(item));
 }
 
-function evidenceWeight({ content, metadata }: Chunk) {
-  if (metadata.fileId || metadata.evidenceRole === 'conflict') return 3;
+function evidenceWeight({ content, metadata }: Chunk, requested?: Set<string>) {
+  if (
+    metadata.fileId ||
+    metadata.evidenceRole === 'conflict' ||
+    requested?.has(metadata.url)
+  )
+    return 3;
+  if (/^\[网页 第 \d+ 段\]\n(?:Abstract|摘要)\n[^\n]{80,}/im.test(content))
+    return 2;
   const table =
     /营业收入|经营活动产生的现金流量净额|毛利率|表格 \||cash flows?|gross margin|\|\s*[+-]?[\d,.]+\s*\|/i.test(
       content,
@@ -218,7 +375,12 @@ function evidenceWeight({ content, metadata }: Chunk) {
   );
   const original = isWebUrl(metadata.url) && authority(metadata.url);
   if ((filing || original) && table && !pdfNeedsReview(content)) return 2;
-  return original || table ? 1 : 0;
+  return original ||
+    table ||
+    abstractHeading.test(content) ||
+    studySample(content)
+    ? 1
+    : 0;
 }
 
 // A document can have both native excerpts and unverified transcriptions.
@@ -290,11 +452,102 @@ export function uploadedEvidence(results: Chunk[]) {
   return mergeEvidence([marked]);
 }
 
+type ReducedRecord = { index: number; before: number; after: number };
+type SelectionOptions = {
+  // Exact web URLs supplied by the user, never inferred from search hits.
+  requested?: Set<string>;
+  // Verified quotations from the previous review by URL.
+  // These guide ranking only. Never append old text to new sources.
+  prior?: Map<string, string[]>;
+  onBudget?: (summary: {
+    budget: number;
+    used: number;
+    outsideLimit: number;
+    reduced: ReducedRecord[];
+  }) => void;
+};
+
+export const evidenceLimits = { speed: 12, balanced: 20, quality: 32 };
+
+// A pre-publication copy of a final rule is not necessarily a draft rule.
+// Record only how this copy identifies itself, never an inferred legal
+// status or effective date. Keep the notice out of the quotable passages.
+function publicationNotice(source: Chunk) {
+  const { metadata, content } = source;
+  if (
+    metadata.evidenceType !== 'excerpt' ||
+    metadata.unverified ||
+    (metadata.method && metadata.method !== 'native') ||
+    !/pre[-\s]?publication|official\s+version|\bdraft\b|proposed\s+rule|草案|征求意见稿/i.test(
+      content,
+    )
+  )
+    return;
+  let heading;
+  for (const [index, part] of evidencePassages(source).entries()) {
+    if (part.needsReview) continue;
+    const page = part.page ? { noticePage: part.page } : {};
+    const text = part.text.normalize('NFKC').replace(/\s+/g, ' ');
+    const notice = text.match(
+      /(?:^|[.!?] )this(?: (?:document|copy|text|version))? is (?:(?:an?|the) )?(pre[- ]?publication (?:(?:internet|online|web) )?(?:version|copy)|not (?:the|an) official version|draft(?=[.,;:]|$| (?:of|rule|version|copy|regulation|document)\b))\b[^.!?]{0,180}/i,
+    );
+    if (notice) {
+      const version = /^pre/i.test(notice[1])
+        ? 'pre-publication'
+        : /^draft/i.test(notice[1])
+          ? 'draft'
+          : 'unofficial';
+      const unofficial =
+        /\bis not (?:the|an) official version\b/i.test(notice[0]) ||
+        /\. (?:It|This (?:copy|document|version)) is not (?:the|an) official version\b/i.test(
+          text.slice(
+            notice.index! + notice[0].length,
+            notice.index! + notice[0].length + 60,
+          ),
+        );
+      return {
+        version,
+        ...(unofficial ? { officialVersion: false } : {}),
+        ...page,
+      };
+    }
+    if (
+      /(?:^|[。！？] *)(?:本文件|本稿|本办法|本规定|本条例)(?:为|系|是)(?:草案|征求意见稿)(?:[，。；]|$)/.test(
+        text,
+      )
+    )
+      return { version: 'draft', ...page };
+    if (index || (part.page && part.page !== 1)) continue;
+    const opening = part.text.normalize('NFKC').split('\n').slice(0, 18);
+    const header = opening.slice(0, 4).map((s) => s.trim());
+    if (header.some((s) => /^pre[- ]?publication (?:version|copy)$/i.test(s)))
+      heading = { version: 'pre-publication', ...page };
+    else if (
+      header.some((s) =>
+        /^(?:DRAFT(?: RULE| REGULATION)?|(?:[^。，；]{1,68}(?:法|条例|办法|规定|细则|规章|指南)》?\s*)?\((?:草案|征求意见稿)\)》?)$/i.test(
+          s,
+        ),
+      )
+    )
+      heading = { version: 'draft', ...page };
+    else if (
+      opening.some((s) =>
+        /^ACTION:\s*(?:proposed rule|notice of proposed rulemaking)[.;]?$/i.test(
+          s.trim(),
+        ),
+      )
+    )
+      heading = { version: 'proposed rule', ...page };
+  }
+  return heading;
+}
+
 export function selectEvidence(
   batches: Chunk[][],
   mode: SearchAgentConfig['mode'],
+  { prior, requested, onBudget }: SelectionOptions = {},
 ) {
-  const limit = { speed: 12, balanced: 20, quality: 32 }[mode];
+  const limit = evidenceLimits[mode];
   const maxLength = { speed: 3200, balanced: 5600, quality: 8500 }[mode];
   const eligible = batches.map((batch) =>
     batch.filter(
@@ -309,22 +562,43 @@ export function selectEvidence(
   // A later round may finally find the original bulletin. Prefer it to an
   // exact syndicated copy without sorting the remaining sources by domain.
   const duplicate = createDispatchFilter();
+  const explicit = new Set<string>();
   const mirrors = new Set(
     [...new Set(eligible.flat())]
       .filter((item) => isWebUrl(item.metadata.url))
       .sort(
         (a, b) =>
-          Number(authority(b.metadata.url)) - Number(authority(a.metadata.url)),
+          Number(!!requested?.has(b.metadata.url)) -
+            Number(!!requested?.has(a.metadata.url)) ||
+          dispatchPriority(b) - dispatchPriority(a),
       )
-      .filter(duplicate),
+      .filter((source) => {
+        const { url } = source.metadata;
+        if (requested?.has(url)) {
+          // A tracking alias cannot replace an explicitly read URL.
+          if (source.content.trim()) explicit.add(sourceKey(url));
+          duplicate(source);
+          return false;
+        }
+        return (
+          (explicit.size > 0 && explicit.has(sourceKey(url))) ||
+          duplicate(source)
+        );
+      }),
   );
+  const unrelated = unrelatedPages(eligible.flat(), requested, prior);
   const ranked = mergeEvidence(
-    eligible.map((batch) => batch.filter((item) => !mirrors.has(item))),
+    eligible.map((batch) =>
+      batch.filter((item) => !mirrors.has(item) && !unrelated.has(item)),
+    ),
+  ).filter(
+    (item, _, records) =>
+      requested?.has(item.metadata.url) || !isEmbeddedPreview(item, records),
   );
   const budget = { speed: 14000, balanced: 28000, quality: 48000 }[mode];
   // Reserve space across rounds before distributing the rest. A long
   // early document must not push out a later filing or opposing result.
-  const pool = evidencePool(ranked, limit);
+  const pool = evidencePool(ranked, limit, { prior, requested });
   const reserve = Math.min(800, Math.floor(budget / Math.max(pool.length, 1)));
   const allocation = pool.map(({ content }) =>
     Math.min(reserve, content.length),
@@ -332,31 +606,81 @@ export function selectEvidence(
   let remaining = budget - allocation.reduce((a, b) => a + b, 0);
   const priority = pool.map((item, index) => ({
     index,
-    weight: evidenceWeight(item),
+    weight: evidenceWeight(item, requested),
   }));
-  for (const { index } of priority.sort((a, b) => b.weight - a.weight)) {
+  // Keep priority tables and file passages intact when possible. Share
+  // any remaining space among equally ranked articles in long studies.
+  for (const weight of [3, 2, 1, 0]) {
     if (!remaining) break;
-    const spare =
-      Math.min(maxLength, pool[index].content.length) - allocation[index];
-    const extra = Math.min(spare, remaining);
-    allocation[index] += extra;
-    remaining -= extra;
+    const peers = priority.filter((p) => p.weight === weight);
+    const shareEqually =
+      mode === 'quality' && (weight < 2 || (weight === 3 && requested?.size));
+    if (shareEqually)
+      peers.sort(
+        (a, b) => pool[a.index].content.length - pool[b.index].content.length,
+      );
+    for (const [i, { index }] of peers.entries()) {
+      const spare =
+        Math.min(maxLength, pool[index].content.length) - allocation[index];
+      const share = shareEqually
+        ? Math.floor(remaining / (peers.length - i))
+        : remaining;
+      const extra = Math.min(spare, share);
+      allocation[index] += extra;
+      remaining -= extra;
+    }
   }
-  return pool.map((source, i) => ({
-    ...source,
-    content: fitEvidence(source, allocation[i]),
-  }));
+  const excerpts = pool.map((source, i) =>
+    fitEvidence(source, allocation[i], prior?.get(source.metadata.url)),
+  );
+  let slack = budget - excerpts.reduce((n, text) => n + text.length, 0);
+  const reduced: ReducedRecord[] = [];
+  const selected = pool.map((source, i) => {
+    const quotes = prior?.get(source.metadata.url);
+    const content =
+      slack && quotes && excerpts[i].length < source.content.length
+        ? restoreQuotes(
+            source,
+            excerpts[i],
+            quotes,
+            Math.min(maxLength, excerpts[i].length + slack),
+          )
+        : excerpts[i];
+    slack -= content.length - excerpts[i].length;
+    const publicationStatus = publicationNotice(source);
+    const metadata = publicationStatus
+      ? { ...source.metadata, publicationStatus }
+      : source.metadata;
+    if (content.length >= source.content.length)
+      return publicationStatus ? { content, metadata } : source;
+    reduced.push({
+      index: i + 1,
+      before: source.content.length,
+      after: content.length,
+    });
+    return { content, metadata: { ...metadata, excerptReduced: true } };
+  });
+  onBudget?.({
+    budget,
+    used: budget - slack,
+    outsideLimit: ranked.length - pool.length,
+    reduced,
+  });
+  return selected;
 }
 
 // Fact and figure selection work from passage lists, not the full records.
 // Keep provenance available there without forwarding signed URLs or file IDs.
-export function passageSource({ metadata: m }: Chunk) {
+export function passageSource(source: Chunk) {
+  const { metadata: m } = source;
   return {
     title: m.title,
     host: isWebUrl(m.url) ? new URL(m.url).hostname : undefined,
     uploaded: m.fileId ? true : undefined,
     publishedDate: m.publishedDate,
+    publicationStatus: m.publicationStatus ?? publicationNotice(source),
     pdfPartial: m.pdfPartial,
+    excerptReduced: m.excerptReduced,
     retrievalRole: m.evidenceRole,
   };
 }
@@ -371,7 +695,9 @@ export function evidenceContext(sources: Chunk[], length?: number) {
         title: m.title,
         url: m.url,
         publishedDate: m.publishedDate,
+        publicationStatus: m.publicationStatus ?? publicationNotice(source),
         pdfPartial: m.pdfPartial,
+        excerptReduced: m.excerptReduced,
         pdfNeedsReview:
           pdfNeedsReview(content) || m.method === 'vision' || undefined,
         evidenceType: m.evidenceType ?? 'other',

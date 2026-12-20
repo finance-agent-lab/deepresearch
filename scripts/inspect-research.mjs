@@ -1,4 +1,16 @@
-import { auditProse } from '../apps/web/src/lib/agents/search/reportProse.ts';
+import { causalFindings } from '../apps/web/src/lib/agents/search/reportCausality.ts';
+import { verifyInferences } from '../apps/web/src/lib/agents/search/reportInferenceScope.ts';
+import {
+  auditProse,
+  chapterLines,
+  narrativeScope,
+  contrastSchema,
+  contrastIssue,
+} from '../apps/web/src/lib/agents/search/reportProse.ts';
+import {
+  citationReview,
+  evidenceChecks,
+} from '../apps/web/src/lib/agents/search/reportGrounding.ts';
 import {
   financialResearch,
   currentSeries,
@@ -29,6 +41,7 @@ import { reportMarkdown } from '../apps/web/src/lib/utils/reportMarkdown.ts';
 import { sourceReference } from '../apps/web/src/lib/utils/answerMarkdown.ts';
 import { evidencePassages } from '../apps/web/src/lib/utils/pdfEvidence.ts';
 import {
+  createNumberAudit,
   outlineIssues,
   titleKey,
 } from '../apps/web/src/lib/agents/search/reportAudit.ts';
@@ -37,6 +50,7 @@ import {
   isFormatSection,
   synthesisIssues,
   synthesisSchema,
+  linkedSynthesisSchema,
 } from '../apps/web/src/lib/agents/search/reportDesign.ts';
 
 const unique = (items) => [...new Set(items)];
@@ -83,10 +97,118 @@ const searchSummary = ({ round, name, results }) => ({
   results: results.length,
 });
 
+// Count work at its original stage, including runs that never published.
+// Only allow fixed labels and counts into the cross-run monitor.
+const stages = new Map([
+  ['report.research.start', '规划'],
+  ['report.plan', '规划'],
+  ['report.search.start', '检索'],
+  ['report.gaps.start', '证据覆盖'],
+  ['report.review.start', '写前分析'],
+  ['report.figures.start', '图表'],
+  ['report.group.start', '分组写作'],
+  ['report.draft.start', '分组写作'],
+  ['report.audit', '分组核验'],
+  ['report.rewrite', '分组核验'],
+  ['report.editor.start', '全文审稿'],
+  ['report.final_review', '终审'],
+  ['report.writer.end', '发布'],
+]);
+
+function pipelineCounters() {
+  const queries = new Set();
+  const dispatched = new Set();
+  const keyOf = (query) =>
+    query.normalize('NFKC').trim().toLowerCase().replace(/\s+/g, ' ');
+  let planned = [];
+  const counts = {
+    queries: 0,
+    duplicateQueries: 0,
+    draftResponses: 0,
+    lengthStops: 0,
+    continuationOverlaps: 0,
+    rewrites: 0,
+    groupsSaved: 0,
+    modelRetries: 0,
+  };
+  let stage, budget, partial;
+  return {
+    record(name, data) {
+      stage = stages.get(name) ?? stage;
+      if (
+        name === 'report.plan' &&
+        Array.isArray(data.plan?.design?.chapters)
+      ) {
+        planned = data.plan.design.chapters.flatMap((chapter, i) =>
+          nonempty(chapter?.query) &&
+          !isFormatSection(data.plan.sections?.[i] ?? '')
+            ? [keyOf(chapter.query)]
+            : [],
+        );
+      } else if (
+        name === 'report.search.start' &&
+        ['web_search', 'academic_search', 'social_search'].includes(data.name)
+      ) {
+        for (const query of data.args?.queries ?? []) {
+          if (nonempty(query)) dispatched.add(keyOf(query));
+        }
+      } else if (name === 'report.queries') {
+        for (const query of data.queries ?? []) {
+          if (!nonempty(query)) continue;
+          const key = keyOf(query);
+          counts.queries++;
+          if (queries.has(key)) counts.duplicateQueries++;
+          queries.add(key);
+        }
+      } else if (name === 'report.evidence.budget') {
+        // Each round replaces the last selection, never add them together.
+        if (Array.isArray(data.reduced)) budget = data.reduced.length;
+      } else if (name === 'report.evidence' && Array.isArray(data.selected)) {
+        partial = data.selected.filter(
+          (s) => s.metadata?.pdfPartial === true,
+        ).length;
+      } else if (name === 'report.draft.end') {
+        counts.draftResponses++;
+        if (data.truncated === true) counts.lengthStops++;
+        if (data.overlap > 0) counts.continuationOverlaps++;
+      } else if (name === 'report.group.end') counts.groupsSaved++;
+      else if (name === 'report.audit' && data.rewrite) counts.rewrites++;
+      else if (name === 'model.retry') counts.modelRetries++;
+    },
+    result() {
+      return stage
+        ? {
+            stage,
+            ...counts,
+            compressed: budget,
+            partialDocuments: partial,
+            ...(dispatched.size && planned.length
+              ? {
+                  plannedChapters: planned.length,
+                  dispatchedChapters: planned.filter((q) => dispatched.has(q))
+                    .length,
+                }
+              : {}),
+          }
+        : undefined;
+    },
+  };
+}
+
+export async function incompleteProgress(dir) {
+  const pipeline = pipelineCounters();
+  const issues = [];
+  for await (const { name, data } of events(dir, issues))
+    pipeline.record(name, data);
+  return issues.length ? undefined : pipeline.result();
+}
+
 async function decisions(dir, issues) {
   const last = new Map();
+  const pipeline = pipelineCounters();
   const completed = [];
   const searches = [];
+  const inserted = [];
   const webQueries = [];
   const resumes = [];
   const reusedGroups = [];
@@ -94,11 +216,13 @@ async function decisions(dir, issues) {
   let count = 0;
   let ordered = true;
   for await (const { name, data, seq } of events(dir, issues)) {
+    pipeline.record(name, data);
     if (++count !== seq || finish) ordered = false;
     if (name === 'run.start' && count === 1) start = data;
     else if (name === 'run.start' || name === 'run.failed') ordered = false;
     else if (name === 'run.completed') finish = data;
     else if (name === 'report.resume') resumes.push(data);
+    else if (name === 'report.comparison.insert') inserted.push(data);
     else if (name === 'report.group.resume') reusedGroups.push(data.group);
     else if (name === 'report.group.end') {
       completed.push(data.group);
@@ -117,6 +241,7 @@ async function decisions(dir, issues) {
         'report.writer.start',
         'report.review',
         'report.editor',
+        'report.inference',
         'report.groups',
         'report.final_review',
         'report.writer.end',
@@ -127,6 +252,8 @@ async function decisions(dir, issues) {
   }
   return {
     last: (key) => last.get('report.' + key),
+    pipeline: pipeline.result(),
+    inserted,
     completed,
     searches,
     webQueries,
@@ -454,6 +581,31 @@ export async function inspectResearch(dir, prompt, answer, sources) {
   const mandate =
     brief?.finance ??
     financialResearch(prompt, design, run.startedAt?.slice(0, 10));
+  if (writer?.comparisonCount !== undefined || current.inserted.length) {
+    if (writer?.comparisonCount !== current.inserted.length)
+      issues.push('原表复算记录数量不符');
+    if (current.inserted.length) {
+      const { planComparisons, comparisonInSection } =
+        await import('../apps/web/src/lib/agents/search/reportComparisons.ts');
+      const expected = mandate
+        ? planComparisons(sources, mandate, sections, facts, prompt)
+        : [];
+      const used = new Set();
+      for (const { group, ...item } of current.inserted) {
+        if (
+          !expected.some((c) => same(c, item)) ||
+          !groups[group - 1]?.includes(item.section) ||
+          !comparisonInSection(answer, sections, item) ||
+          !editor?.protectedLines?.includes(
+            answer.split('\n').indexOf(item.text) + 1,
+          ) ||
+          used.has(item.kind)
+        )
+          issues.push('无法按原始证据重现计算及所在章节 · ' + item.section);
+        used.add(item.kind);
+      }
+    }
+  }
   let financial;
   if (mandate) {
     const bases = sectorBases(sources, facts, mandate);
@@ -519,7 +671,16 @@ export async function inspectResearch(dir, prompt, answer, sources) {
       !nonempty(design.scope)
     )
       issues.push('研究设计与章节不完整');
-    const synthesis = synthesisSchema.safeParse(review?.synthesis);
+    const linked =
+      review?.linked ||
+      review?.synthesis?.chapters?.some?.(
+        (chapter) =>
+          chapter?.buildsOn !== undefined ||
+          chapter?.contribution !== undefined,
+      );
+    const synthesis = (
+      linked ? linkedSynthesisSchema : synthesisSchema
+    ).safeParse(review?.synthesis);
     if (!synthesis.success) issues.push('缺少可核验的综合分析记录');
     else
       issues.push(
@@ -630,6 +791,8 @@ export async function inspectResearch(dir, prompt, answer, sources) {
           .map((f) => f.sourceIndex),
       ),
       synthesisIds: digest?.sourceIndices,
+      buildsOn: digest?.buildsOn,
+      contribution: digest?.contribution,
       gap,
       check,
       interpretationText: prose(check?.interpretationLine)
@@ -637,6 +800,9 @@ export async function inspectResearch(dir, prompt, answer, sources) {
         : undefined,
     };
   });
+  const protectedText = (editor?.protectedLines ?? [])
+    .filter((n) => Number.isSafeInteger(n) && n > 0 && n <= raw.length)
+    .map((n) => raw[n - 1]);
   const prose = design
     ? auditProse(
         answer,
@@ -651,11 +817,89 @@ export async function inspectResearch(dir, prompt, answer, sources) {
         prompt,
         checks,
         editor?.integration,
-        (editor?.protectedLines ?? [])
-          .filter((n) => Number.isSafeInteger(n) && n > 0 && n <= raw.length)
-          .map((n) => raw[n - 1]),
+        protectedText,
       )
     : undefined;
+  let grounding;
+  if (design) {
+    const review = citationReview(answer, sources, protectedText);
+    const required =
+      last('writer.start')?.citationReview ||
+      editor?.evidenceChecks !== undefined;
+    const validated = evidenceChecks.safeParse(editor?.evidenceChecks);
+    const problems = required
+      ? review.verify(validated.success ? validated.data : [])
+      : review.issues;
+    // Recheck the exported manuscript with today's rules. A source-page
+    // match on one sentence does not validate another number on that page.
+    // Keep blank lines in place so unrelated table headers cannot carry over.
+    const generated = new Set(editor?.protectedLines ?? []);
+    const numericIssues = required
+      ? createNumberAudit(
+          sources,
+          prompt,
+          true,
+        )(raw.map((s, i) => (generated.has(i + 1) ? '' : s)).join('\n'))
+      : [];
+    if (numericIssues.length)
+      problems.push(
+        '当前规则复核正文数值及单位，仍有 ' + numericIssues.length + ' 项待核',
+      );
+    const inference = last('inference');
+    const causal = causalFindings(answer, sources);
+    for (const f of causal) problems.push('第' + f.line + '行，' + f.reason);
+    if (last('writer.start')?.inferenceReview) {
+      const issue = verifyInferences(
+        answer,
+        sources,
+        protectedText,
+        inference?.reviews,
+        editor?.rebuttalEvidence,
+      );
+      if (issue) problems.push(issue);
+      if (!inference || inference.pass !== editor?.pass)
+        problems.push('推论复核与末轮审稿不匹配。');
+    }
+    const chapters = chapterLines(
+      answer,
+      sections.map((section) => ({ section })),
+      protectedText,
+    );
+    const contrast = contrastSchema.safeParse(editor?.contrast);
+    if (required && !validated.success)
+      problems.push('缺少有效的引文原文复核记录');
+    if (
+      required &&
+      narrativeScope(chapters, prompt).bridge &&
+      prose?.analyzed
+    ) {
+      const issue = contrastIssue(
+        answer,
+        chapters,
+        contrast.success ? contrast.data : null,
+      );
+      if (issue) problems.push(issue);
+    }
+    grounding = {
+      status: !required ? 'legacy' : problems.length ? 'failed' : 'verified',
+      targets: review.targets,
+      checks: validated.success ? validated.data : [],
+      numericIssues,
+      causal,
+      inference:
+        last('writer.start')?.inferenceReview &&
+        Array.isArray(inference?.reviews)
+          ? {
+              count: inference.reviews.length,
+              rebuttals: editor?.rebuttalEvidence?.length ?? 0,
+            }
+          : undefined,
+      contrast: contrast.success ? contrast.data : undefined,
+      problems,
+    };
+    if (required) issues.push(...problems);
+    else if (prose) prose.warnings.push(...problems);
+  }
   if (prose) issues.push(...prose.issues);
   const locatorIssues = [];
   for (const { index, ids, pages } of scanCitations(answer)) {
@@ -686,6 +930,9 @@ export async function inspectResearch(dir, prompt, answer, sources) {
   if (locatorIssues.length) issues.push('引文原文或页码无法核实');
   return {
     status: run.status,
+    pipeline: current.pipeline,
+    computedComparisons: current.inserted,
+    grounding,
     resume: original?.resume,
     prose,
     financial,

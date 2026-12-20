@@ -123,6 +123,15 @@ const endpoint = createServer(async (req, res) => {
           edits: [],
           notes: ['同一口径下的条件测算。'],
           integration: null,
+          contrast: null,
+          evidenceChecks: [
+            {
+              id: 1,
+              line: 3,
+              claim: '样本市场销售额为100亿元',
+              quote: fixtureText,
+            },
+          ],
           blockers: [],
           chapterChecks: [
             {

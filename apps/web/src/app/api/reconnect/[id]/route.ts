@@ -46,6 +46,7 @@ export const POST = async (
   return new Response(stream, {
     headers: {
       'Content-Type': 'text/event-stream',
+      'X-Vane-Session-Id': session.id,
       Connection: 'keep-alive',
       'Cache-Control': 'no-cache, no-transform',
     },

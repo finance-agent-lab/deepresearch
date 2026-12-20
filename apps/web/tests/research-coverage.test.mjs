@@ -23,13 +23,15 @@ const hooks = registerHooks({
     return next(s, c);
   },
 });
-const { researchReport, validateCoverage } =
+const { cleanQueries, researchReport, validateCoverage } =
   await import('../src/lib/agents/search/reportResearch.ts');
 const { selectEvidence } = await import('../src/lib/agents/search/evidence.ts');
 hooks.deregister();
 
 test('deferred sources compete with repetitive searches and the gap audit receives requested subtopics', async () => {
   const quote = '样本服务2024年已有正式结算。';
+  const qualified =
+    '### ' + '各地实际销售及结算情况，'.repeat(15) + '不含未验收订单';
   const plan = {
     topic: '样本服务',
     market: '行业 收入 历史',
@@ -48,7 +50,11 @@ test('deferred sources compete with repetitive searches and the gap audit receiv
     async generateObject({ messages, schema }) {
       if (!schema.shape.coverage) return plan;
       const payload = JSON.parse(messages.at(-1).content.split('\n')[0]);
-      assert.deepEqual(payload.subtopics, ['1.1 设备数与年费', '### 复购率']);
+      assert.deepEqual(payload.subtopics, [
+        '1.1 设备数与年费',
+        '### 复购率',
+        qualified,
+      ]);
       assert.doesNotMatch(JSON.stringify(payload), /password=|private.test/);
       return {
         coverage: [{ sectionIndex: 1, sourceIndex: 1, quote, gap: '缺口' }],
@@ -63,12 +69,19 @@ test('deferred sources compete with repetitive searches and the gap audit receiv
       };
     },
   };
-  await researchReport(
+  const result = await researchReport(
     { emitBlock() {} },
     {
       config: { llm, mode: 'quality', fileIds: [], sources: ['web'] },
       chatHistory: [],
-      followUp: '## 规模\n1.1 设备数与年费\n### 复购率\n1.2 user@private.test',
+      followUp: [
+        '## 规模',
+        '1.1 设备数与年费',
+        '### 复购率',
+        '1.2 user@private.test',
+        qualified,
+        '### ' + '甲'.repeat(520),
+      ].join('\n'),
     },
     async (_id, tool, { queries }) => {
       assert.equal(tool, 'web_search');
@@ -85,6 +98,10 @@ test('deferred sources compete with repetitive searches and the gap audit receiv
     },
   );
   assert.equal(calls.length, 3);
+  assert.match(
+    result.report.limitations.join(' '),
+    /Subheadings omitted.*size: 1/,
+  );
   assert.ok(calls.every((batch) => batch.length <= 3));
   assert.deepEqual(calls[2], [
     '样本服务 复购率',
@@ -180,4 +197,120 @@ test('a cover needs no invented evidence or empty-gap correction, while factual 
     validateCoverage({ coverage: [empty] }, ['封面公司分析'], sources),
     /Section 1/,
   );
+});
+
+test('planned and follow-up searches reject reordered keywords without discarding a different comparison', () => {
+  const seen = new Set();
+  const first = '样本 甲 2025 销量 原始数据';
+  const second = '样本 乙 2025 销量 原始数据';
+  const period = '样本 甲 2024 销量 原始数据';
+  const metric = '样本 甲 2025 收入 原始数据';
+  assert.deepEqual(
+    cleanQueries(
+      [first, '原始数据 甲 样本 销量 ２０２５', second, period],
+      seen,
+    ),
+    [first, second, period],
+  );
+  assert.deepEqual(cleanQueries(['乙 2025 原始数据 样本 销量', metric], seen), [
+    metric,
+  ]);
+  const ordered = [
+    'exports from China to Brazil',
+    'exports from Brazil to China',
+  ];
+  assert.deepEqual(cleanQueries(ordered), ordered);
+});
+
+test('planned chapter searches survive repeated gap proposals, including later chapters with no source', async () => {
+  const topics = [
+    '北京',
+    '上海',
+    '深圳',
+    '广州',
+    '成都',
+    '武汉',
+    '杭州',
+    '南京',
+  ];
+  const chapters = topics.map((city) => ({
+    question: city + '的降温是否与树冠相关？',
+    comparison: '相邻街区',
+    alternative: '风速差异',
+    evidence: '同一季节的观测记录',
+    query: city + ' 夏季 地表温度 树冠 覆盖率 实测',
+  }));
+  const quote = '按相邻街区的气温记录开展配对比较。';
+  const gap = '缺其他街区的同口径记录。'.repeat(33) + '因此不能外推全市。';
+  const calls = [];
+  const plan = {
+    topic: '行道树降温',
+    market: '气象局 监测站 城市热岛',
+    industry: '树冠 遮阴 机制 实验',
+    sections: topics,
+    checks: ['气象局 城市热岛 监测站', '城区 绿化率 统计'],
+    filings: ['夏季 卫星 观测记录'],
+    forecastRequested: false,
+    design: {
+      question: '行道树如何影响街区气温？',
+      scope: '城市街区夏季地表温度',
+      method: 'empirical',
+      chapters,
+    },
+  };
+  const llm = {
+    async generateObject({ schema }) {
+      if (schema.shape.design) return plan;
+      return {
+        coverage: chapters.map((_, i) => ({
+          sectionIndex: i + 1,
+          sourceIndex: i === 7 ? 0 : 1,
+          quote: i === 7 ? '' : quote,
+          gap: i === 7 ? gap : '缺风速数据',
+        })),
+        queries: ['风速 观测', '热应激 调查', '树种 区别'].map(
+          (q) => q + ' ' + calls.length,
+        ),
+      };
+    },
+  };
+  const { report } = await researchReport(
+    { emitBlock() {} },
+    {
+      followUp: '行道树降温',
+      chatHistory: [],
+      config: {
+        deepResearch: true,
+        mode: 'quality',
+        fileIds: [],
+        sources: ['web'],
+        llm,
+      },
+    },
+    async (_id, tool, { queries }) => {
+      calls.push(queries);
+      return {
+        type: 'search_results',
+        results: [
+          {
+            content: quote + '第' + calls.length + '次记录',
+            metadata: {
+              url: 'https://example.org/' + calls.length,
+              evidenceType: 'excerpt',
+            },
+          },
+        ],
+      };
+    },
+  );
+  assert.ok(!calls.flat().includes(plan.checks[0]));
+  assert.ok(calls[2].includes(chapters.at(-1).query));
+  for (const { query } of chapters)
+    assert.ok(calls.flat().includes(query), query);
+  assert.ok(calls.length <= 7 && calls.every((batch) => batch.length <= 3));
+  assert.ok(
+    calls.slice(2).every((batch) => batch.some((q) => q.startsWith('风速'))),
+  );
+  assert.equal(report.sectionEvidence.at(-1).gap, gap);
+  assert.ok(report.limitations.at(-1).endsWith(gap));
 });
