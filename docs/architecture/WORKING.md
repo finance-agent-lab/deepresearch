@@ -24,6 +24,8 @@ The search stage combines the initial plan with follow-up questions suggested by
 
 If a web record no longer fits its evidence budget, [evidence selection](../../apps/web/src/lib/agents/search/evidence.ts) compares the opening with whole paragraphs ranked for the search terms. Paired table headers and rows stay together when they fit. Selected paragraphs keep their original labels and order. Fact and chart selection also receive the source host, publication date and partial-document flag when available.
 
+Quality reports keep a bounded, session-local cache of extracted text. The writer can reopen an original when the first excerpt omits a decisive observation. When public research is allowed, it can also request a targeted search within the original plan. Supplements receive new source numbers. See the [evidence audit and replay instructions](deep-research-evidence.md) for budgets, scope and test results.
+
 The writer distinguishes verbatim passages from hypotheses. A preliminary synthesis ties each inference to the relevant chapter and source records. Chapters are written in groups, then checked for coverage, unsupported amounts, citation pages, chart consistency and developed prose. An independent pass of the same model reviews the manuscript against the evidence, identifying the exact lines that contain the findings and their interpretation. A short requested answer can use fewer stages.
 
 ## Publication and API compatibility

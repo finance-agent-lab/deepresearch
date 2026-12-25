@@ -1,3 +1,4 @@
+import { focusEvidence } from './reportFocus.ts';
 import {
   rebuttals,
   verifyInferences,
@@ -829,8 +830,25 @@ export async function reviewManuscript(
     const grounding = design
       ? citationReview(report, sources, protectedText)
       : undefined;
+    // Review all cited evidence and its assigned alternatives. Preserve
+    // full discovery coverage on pass one and whenever a chapter lacks facts.
+    const evidence =
+      pass > 1 && design && !chapters.some((c) => !c.supporting.length)
+        ? focusEvidence(
+            context,
+            sections,
+            report,
+            financial?.bases.map((b) => b.sourceIndex),
+          )
+        : context;
+    traceEvent('report.context', {
+      stage: 'editor',
+      pass,
+      full: context.length,
+      used: evidence.length,
+    });
     const locations = reviewQuoteLocations(
-      context,
+      evidence,
       sources,
       grounding?.targets ?? [],
     );
@@ -1215,12 +1233,35 @@ export async function reviewManuscript(
       const key = targets.join(',');
       if (attempted.has(key)) return { notes, issues: decision.blockers };
       attempted.add(key);
+      const affected = chapters.filter((c) =>
+        targets.some(
+          (t) => c.proseLines.includes(t) || c.citationLines.includes(t),
+        ),
+      );
+      const repairContext =
+        affected.length && affected.every((c) => c.supporting.length)
+          ? focusEvidence(
+              context,
+              affected,
+              [
+                ...decision.blockers,
+                ...targets.map((t) => lines[t - 1].text),
+              ].join('\n'),
+              financial?.bases.map((b) => b.sourceIndex),
+            )
+          : context;
+      traceEvent('report.context', {
+        stage: 'correction',
+        pass,
+        full: context.length,
+        used: repairContext.length,
+      });
       const edits = await correctFindings(
         input,
         decision.blockers,
         targets,
         lines,
-        context,
+        repairContext,
         audit,
         financial?.bases ?? [],
         tables,

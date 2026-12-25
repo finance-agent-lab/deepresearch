@@ -262,6 +262,7 @@ test('planned chapter searches survive repeated gap proposals, including later c
     async generateObject({ schema }) {
       if (schema.shape.design) return plan;
       return {
+        revisions: [],
         coverage: chapters.map((_, i) => ({
           sectionIndex: i + 1,
           sourceIndex: i === 7 ? 0 : 1,

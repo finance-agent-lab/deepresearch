@@ -92,3 +92,87 @@ test('missing or shifted columns, mismatched totals, split boundaries and provis
   ])
     assert.deepEqual(cells(note, meta), []);
 });
+
+test('a filing attribution can precede a statement, without bypassing owner and scope checks', () => {
+  const audit = createNumberAudit([source(note)], '分部', true);
+  const body = '示例交通2024年水运分部净利润为-225千元[1]（PDF 第 42 页）。';
+  for (const prefix of [
+    '根据年报，',
+    '据年报，',
+    '按年度报告披露，',
+    '根据示例交通年度报告，',
+    '示例交通年报显示，',
+  ]) {
+    assert.deepEqual(audit(prefix + body), [], prefix);
+    assert.ok(
+      audit(prefix + body.replace('示例交通', '其他公司')).length,
+      prefix,
+    );
+  }
+  for (const prefix of [
+    '根据其他企业年报，',
+    '根据其他公司公报，',
+    '据半年报，',
+    '估算，',
+    '据年报，合并口径',
+  ])
+    assert.ok(audit(prefix + body).length, prefix);
+});
+
+test('only a complete native note outside all excluded pages can survive a partially scanned report', () => {
+  const partial = { pdfPartial: true, pdfExcludedPages: [1, 2, 3] };
+  assert.equal(cells(note, partial).length, 4);
+  for (const pdfExcludedPages of [
+    [],
+    [1, 42],
+    [-1],
+    [0],
+    [null],
+    ['42'],
+    null,
+    undefined,
+  ]) {
+    assert.deepEqual(cells(note, { ...partial, pdfExcludedPages }), []);
+  }
+  for (const extra of [
+    { truncated: true },
+    { method: 'ocr' },
+    { unverified: true },
+  ])
+    assert.deepEqual(cells(note, { ...partial, ...extra }), []);
+});
+
+// The row total survives a swap. The two prior figures alone do not prove
+// a displacement. Require corroborating, severe anomalies on that column.
+test('withhold a strongly ambiguous revenue pair without guessing a repair or suppressing the profits', () => {
+  const prior = note.replace('10,500   6,850', '15,500   1,850');
+  const current = prior
+    .replace('42 页', '41 页')
+    .replace('(b)', '(a)')
+    .replaceAll('2024', '2025');
+  const swapped = current.replace('15,500   1,850', '1,850   15,500');
+  const both = (first, second = prior) => [first, second].join('\n\n');
+  assert.equal(cells(both(current)).length, 8);
+  const remaining = cells(both(swapped));
+  assert.equal(remaining.length, 6);
+  assert.ok(remaining.every((c) => c.year === '2024' || c.metric === '净利润'));
+  const audit = createNumberAudit([source(both(swapped))], '分部', true);
+  for (const amount of ['1,850', '15,500'])
+    assert.ok(
+      audit(
+        '示例交通2025年公路分部对外交易收入为' +
+          amount +
+          '千元[1]（PDF 第 41 页）。',
+      ).length,
+    );
+  assert.equal(
+    cells(both(swapped.replace('9,800', '4,800').replace('16,110', '11,110')))
+      .length,
+    8,
+  );
+  assert.equal(
+    cells(both(swapped, prior.replace('示例交通', '其他运输'))).length,
+    8,
+  );
+  assert.equal(cells(both(swapped, prior.replace('42 页', '47 页'))).length, 8);
+});

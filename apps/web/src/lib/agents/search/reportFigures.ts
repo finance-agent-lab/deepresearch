@@ -77,6 +77,17 @@ function splitPassages(source: Chunk) {
         if (tail && tail.index! > 0 && /[\d.,，%％]/.test(rest[end]))
           end = tail.index!;
       }
+      // A short tail can reverse the sentence (e.g. a trailing negation).
+      // Keep it in the preceding window, even on the exact 360 boundary.
+      if (end < rest.length && rest.slice(end).trim().length < 8) {
+        const boundary = rest
+          .slice(0, end - 8)
+          .search(/[。！？；\n][^。！？；\n]*$/u);
+        let split = boundary >= 100 ? boundary + 1 : end - 8;
+        while (split > 0 && /[+−\-0-9.,，\uDC00-\uDFFF]/.test(rest[split]))
+          split--;
+        if (split > 8) end = split;
+      }
       const text = rest.slice(0, end).trim();
       if (text.length >= 8) {
         result.push({

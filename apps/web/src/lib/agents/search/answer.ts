@@ -21,7 +21,18 @@ export function prepareAnswer(
   if (results?.report) {
     return {
       sources,
-      answerStream: writeReport(input, sources, results.report),
+      answerStream: writeReport(
+        {
+          ...input,
+          onReportSources(next) {
+            // Keep a technical-retry checkpoint aligned with the latest IDs.
+            results.searchFindings = [...next];
+            input.onReportSources?.(next);
+          },
+        },
+        sources,
+        results.report,
+      ),
     };
   }
   const evidence = evidenceContext(sources);

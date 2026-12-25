@@ -180,7 +180,7 @@ Example of streamed response objects:
 Clients should process each line as a separate JSON object. The different message types include:
 
 - **`init`**: Initial connection message
-- **`sources`**: All sources used for the response
+- **`sources`** contains the full numbered list at the time of the event. Deep research may emit a later snapshot when a draft calls for additional evidence. Replace the previous array with the latest snapshot. Existing positions stay fixed. Several records can refer to different passages of one publication.
 - **`response`**: Chunks of the generated answer text
 - **`done`**: Indicates the stream is complete
 

@@ -2,15 +2,27 @@ import type { Chunk } from '../../types';
 import { evidencePassages } from '../../utils/pdfEvidence.ts';
 
 type Location = { sourceIndex: number; page: number };
-type Target = Location & { id: number };
+// Keep the sentence with this review only. A symbol avoids printing the
+// manuscript twice in the prompt or mistaking returned text for our anchor.
+export const focusedClaim = Symbol('focusedClaim');
+type Target = Location & {
+  id: number;
+  focus?: { line: number };
+  [focusedClaim]?: string;
+};
 type Review = {
   edits?: { replacement: string }[];
   chapterChecks?: { finance?: Location & { quote: string } }[];
-  evidenceChecks?: { id: number; quote: string }[];
+  evidenceChecks?: {
+    id: number;
+    quote: string;
+    claim?: string;
+    line?: number;
+  }[];
 };
 
 const instructions =
-  'For the required verbatim source quotes (finance.quote on supported verdicts and evidenceChecks.quote), prefer returning JUST the single @q<number> token printed immediately before the supporting text in numberedEvidence. The program will extract that exact quote. Match the cited source and physical page, including the period, metric, numbers and meaning. Never choose unrelated text to pass a check. Without a suitable token, copy one continuous exact source quote as before. Tokens are not evidence and must never appear in claims, manuscript edits or other fields. ';
+  'For the required verbatim source quotes (finance.quote on supported verdicts and evidenceChecks.quote), prefer returning JUST the single @q<number> token printed immediately before the supporting text in numberedEvidence. The program will extract that exact quote. Match the cited source and physical page, including the period, metric, numbers and meaning. Never choose unrelated text to pass a check. Without a suitable token, copy one continuous exact source quote as before. Quote tokens are not evidence and must never appear in claims, manuscript edits or other fields. ';
 
 // PDF text often wraps a single row across several short lines. Keep
 // adjacent fragments with their row, never cross a block or join two
@@ -151,10 +163,9 @@ export function reviewQuoteLocations(
   // literal by similarity, repair a number, or silently move to another page.
   // Keep the existing verbatim validators and archived review format intact.
   function resolve(review: Review) {
-    if (!quotes.size) return;
-    if (review.edits?.some((e) => /@q\d/.test(e.replacement)))
+    if (review.edits?.some((e) => /@q\d|@c(?![a-z0-9])/i.test(e.replacement)))
       return 'Remove private quote tokens from manuscript edits. Keep the original citation syntax.';
-    const replacements: [{ quote: string }, string][] = [];
+    const replacements: (() => void)[] = [];
     const errors: string[] = [];
     function bind(check: { quote: string }, expected: Location | undefined) {
       if (!/^@q\d/.test(check.quote)) {
@@ -178,7 +189,9 @@ export function reviewQuoteLocations(
             matching[0].text.includes(body + '；') &&
             !matching[0].text.includes(check.quote)
           )
-            replacements.push([check, body]);
+            replacements.push(() => {
+              check.quote = body;
+            });
         }
         return;
       }
@@ -195,14 +208,28 @@ export function reviewQuoteLocations(
             expected?.page +
             '.',
         );
-      } else replacements.push([check, match.text]);
+      } else
+        replacements.push(() => {
+          check.quote = match.text;
+        });
     }
     for (const { finance } of review.chapterChecks ?? [])
       if (finance) bind(finance, finance);
-    for (const check of review.evidenceChecks ?? [])
-      bind(check, byId.get(check.id));
+    for (const check of review.evidenceChecks ?? []) {
+      const target = byId.get(check.id);
+      if (check.claim === '@c') {
+        const claim = target?.[focusedClaim];
+        if (!claim || check.line !== target?.focus?.line)
+          errors.push('Use @c only for the exact focused target and its line.');
+        else
+          replacements.push(() => {
+            check.claim = claim;
+          });
+      }
+      bind(check, target);
+    }
     if (errors.length) return errors.join(' ') + ' ' + instructions;
-    for (const [check, text] of replacements) check.quote = text;
+    for (const replace of replacements) replace();
   }
   return {
     numberedEvidence,

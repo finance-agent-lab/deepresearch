@@ -2,6 +2,7 @@ import z from 'zod';
 import { traceEvent } from '@/lib/trace';
 import type { ResearchAction } from '../../types';
 import Scraper from '@/lib/scraper';
+import { readReportEvidence } from './search/originals.ts';
 import {
   isWebUrl,
   readEvidence,
@@ -34,15 +35,25 @@ const scrapeURLAction: ResearchAction<typeof schema> = {
       urls,
       maxChars: budget,
     });
+    const retain = config.report && config.mode === 'quality';
+    const read = (target: string) =>
+      Scraper.scrape(target, config.session, retain);
     const sources = await Promise.all(
-      urls.map((url) =>
-        readEvidence(
-          { content: '', metadata: { url, title: new URL(url).hostname } },
-          (target) => Scraper.scrape(target, config.session),
-          budget,
-          config.question,
-        ),
-      ),
+      urls.map((url) => {
+        const item = {
+          content: '',
+          metadata: { url, title: new URL(url).hostname },
+        };
+        return retain
+          ? readReportEvidence(
+              config.session,
+              item,
+              read,
+              budget,
+              config.question,
+            )
+          : readEvidence(item, read, budget, config.question);
+      }),
     );
     const results = sources.filter((item) => !!item);
     traceEvent('scrape.explicit.results', {

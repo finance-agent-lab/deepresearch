@@ -691,6 +691,7 @@ test('a bare topic uses a falsifiable design and searches deferred controls even
           const data = JSON.parse(messages[1].content.split('\n')[0]);
           assert.deepEqual(data.design, design);
           return {
+            revisions: [],
             coverage: outline.map((_, i) => ({
               sectionIndex: i + 1,
               sourceIndex: 1,

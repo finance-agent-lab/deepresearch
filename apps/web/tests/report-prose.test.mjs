@@ -468,3 +468,36 @@ test('reject extra chapters and cut-off sections without forbidding a title or r
   ])
     assert.ok(inspect(text).length, text);
 });
+
+test('an interpretation can repeat the words of a previous question when the chosen line contains both excerpts', () => {
+  const manuscript = [
+    '## 采购',
+    '项目审议时提出两个问题，交付周期明显拉长时是否应当推迟采购，需求回落时如何处理[1]。',
+    '我们认为应当推迟采购，因为交付周期明显拉长将使关键设备错过生产旺季。若能锁定交期，判断将改变。',
+    '另一个风险是需求回落后出现存货积压。',
+  ].join('\n');
+  const review = (interpretationLine) =>
+    auditProse(
+      manuscript,
+      [{ ...sections[0], section: '采购' }],
+      '完整报告',
+      [
+        {
+          line: 2,
+          interpretationLine,
+          treatment: 'analysis',
+          argument: {
+            judgment: '应当推迟采购',
+            reason: '交付周期明显拉长',
+            challenge: '若能锁定交期，判断将改变',
+          },
+        },
+      ],
+      null,
+    );
+  const correct = review(3);
+  assert.equal(correct.status, 'verified', correct.issues.join(' '));
+  assert.equal(correct.results[0].judgmentLine, 3);
+  assert.equal(correct.results[0].reasonLine, 3);
+  assert.notEqual(review(4).status, 'verified');
+});

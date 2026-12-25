@@ -63,6 +63,29 @@ test('truncation, cancellation and OCR-disabled failure are explicit', async () 
   );
 });
 
+test('long web reports can reach a late page without lifting the default PDF character limit', async () => {
+  const pdf = new jsPDF();
+  pdf.setFontSize(0.22);
+  const lines = Array.from(
+    { length: 100 },
+    (_, i) => 'Record ' + i + ' ' + 'observations '.repeat(76),
+  );
+  for (let i = 0; i < 10; i++) {
+    if (i) pdf.addPage();
+    pdf.text(lines, 4, 4);
+  }
+  pdf.addPage();
+  pdf.text('Individual endpoints: 1145', 10, 40);
+  const bytes = Buffer.from(pdf.output('arraybuffer'));
+  const usual = await extractPdfText(bytes);
+  assert.equal(usual.pdf.truncated, 'characters');
+  assert.equal(usual.pdf.scannedPages, 10);
+  assert.doesNotMatch(usual.content, /Individual endpoints/);
+  const full = await extractPdfText(bytes, { maxChars: 2_500_000 });
+  assert.equal(full.pdf.truncated, undefined);
+  assert.match(full.content, /\[PDF 第 11 页\]\nIndividual endpoints: 1145/);
+});
+
 test('CJK compatibility radicals are searchable without altering units or numbers', () => {
   const example = '⼈⼯智能与中国电⼒市场，１２.３％、−２１ ㎾ ①';
   assert.equal(

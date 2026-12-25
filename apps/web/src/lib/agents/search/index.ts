@@ -97,17 +97,21 @@ class SearchAgent {
         data: { widgetType: output.type, params: output.data },
       });
     }
+    const sourceId = crypto.randomUUID();
+    const publishSources = (
+      data: NonNullable<typeof searchResults>['searchFindings'],
+    ) => session.emitBlock({ id: sourceId, type: 'source', data: [...data] });
     const { sources, answerStream } = prepareAnswer(
-      identity ? { ...input, draftState } : input,
+      {
+        ...input,
+        ...(identity && { draftState }),
+        onReportSources: publishSources,
+      },
       searchResults,
       widgetOutputs,
     );
     if (searchResults || sources.length) {
-      session.emitBlock({
-        id: crypto.randomUUID(),
-        type: 'source',
-        data: sources,
-      });
+      publishSources(sources);
     }
     session.emit('data', { type: 'researchComplete' });
 

@@ -104,7 +104,7 @@ export function customOutline(text: string) {
 export const designInstructions = `
 A topic as short as one noun still calls for a full investigation. Resolve follow-ups against relevant history and retain the user's constraints. In design.question pose the central unresolved issue in the user's language. If no geography is stated, use the natural scope of the topic and make it explicit. Do not invent a local focus, client, investment mandate, date or requested decision.
 Choose a method to fit the question. For an unconstrained topic propose 6–8 substantive headings that build an argument: decisive finding and scope, comparable base and change over time, evidence for a mechanism, a matched contrast or negative case, consequences and boundaries, and observable tests of the outlook. Adapt this sequence to the discipline. No generic chapter labels or news chronology. A user outline or a length constraint takes priority.
-Choose neutral headings. They will be fixed before retrieval. Unless supplied verbatim, avoid presupposing a direction of change, an event or a causal effect. Ask how the measures changed, not what offset an assumed decline.
+Choose provisional neutral headings. After retrieval, narrow any unsupported premise, respecting the user’s outline. Unless supplied verbatim, avoid presupposing a direction of change, an event or a causal effect. Ask how the measures changed, not what offset an assumed decline.
 Return exactly one design.chapters entry per heading, in order. For pure formatting entries use empty strings. Every substantive entry needs a distinct question, specific comparison, alternative, evidence test and focused public query. Give each observation a primary home. Order questions so that resolving one changes what needs testing next. Merge overlapping questions, unless the user fixed the outline, in which case distinguish their evidence tests. Reserve the ending for a judgment that requires earlier comparisons together. In all fields keep public subject terms only, never quote private text. Write the research questions in the user's language. Use the primary source language for queries.
 Where a question asks what caused a change, search for the link itself. Specify exposure, outcome, comparison group or counterfactual, timing and population. Seek a direct test of the mechanism, null results or a rival cause in the original study or filing.
 For an industry, target actual volume AND value and the previous comparable period, composition, costs, customers, and a contrast between participants. Seek original statistical tables, full filings and independent checks, not a news roundup. For empirical work look for methods, systematic evidence, effect sizes, limits and null results. For policy compare text and measured implementation. For history distinguish contemporary sources and competing interpretations. For comparisons use matched conditions and failure cases. For explanation test the mechanism with a worked case and a case where it breaks. Do not impose market, financial or forecast sections on unrelated topics.`;
@@ -161,8 +161,14 @@ export function validateDesign(
         ' needs a distinct question, specific comparison, rival, discriminating evidence and a safe public query.'
       );
     seen.add(key);
+    // Renumbering a placeholder does not create a new investigation.
+    // Preserve years, legal provisions and numerical identifiers in queries.
+    const observation = row.evidence.replace(
+      /(?:第\s*[一二三四五六七八九十0-9]+\s*项|(?:证据|材料|资料|观察|evidence|item)\s*#?\s*\d{1,2})\s*$/i,
+      '',
+    );
     const test = JSON.stringify(
-      [row.comparison, row.alternative, row.evidence, row.query].map(
+      [row.comparison, row.alternative, observation, row.query].map(
         statementKey,
       ),
     );
@@ -243,7 +249,7 @@ export type Synthesis = Omit<Summary, 'chapters'> & {
 };
 
 export const progressionInstructions = `
-Plan the argument again in light of the retrieved evidence. Preserve the assigned headings. In buildsOn list only earlier substantive section indices whose results this chapter tests, qualifies or uses. Independent comparisons can start with []. Connect at least one later chapter to an earlier one. In contribution state the new inference that this step makes possible, or the narrower question it can resolve in light of a gap. Use the user's language. Give each chapter a different job. A repeated finding, renamed heading, recap or generic recommendation is insufficient. The final synthesis should resolve a tension using earlier results. Leave formatting sections out.`;
+Plan the argument again in light of the retrieved evidence. Preserve the assigned headings. In buildsOn list only earlier substantive section indices whose results this chapter tests, qualifies or uses. Independent comparisons can start with []. Connect at least one later chapter to an earlier one. In contribution state the new inference that this step makes possible, or the narrower question it can resolve in light of a gap. Use the user's language. Give each chapter a different job. A repeated finding, renamed heading, recap or generic recommendation is insufficient. The final synthesis should resolve a tension using earlier results. Give the main measured contrast a single home in the analytical body. The opening states its consequence, the closing resolves the remaining dispute. Where comparable data exist, perform the test now using the observations, identify which rival loses support and why. Never substitute a future research checklist for that comparison. Leave formatting sections out.`;
 
 export function synthesisIssues(
   synthesis: Synthesis,
@@ -252,6 +258,7 @@ export function synthesisIssues(
 ) {
   const issues: string[] = [];
   const contributions = new Set<string>();
+  const argumentsUsed = new Set<string>();
   let connected = false;
   if (
     !synthesis.answer.trim() ||
@@ -282,6 +289,14 @@ export function synthesisIssues(
           c.sectionIndex +
           ' repeats an assertion across roles. Explain why the observed comparison favors or weakens one explanation and what that changes.',
       );
+    const argument = JSON.stringify([roles[0], roles[1]]);
+    if (argumentsUsed.has(argument))
+      issues.push(
+        'Chapter ' +
+          c.sectionIndex +
+          ' repeats the same finding and explanation. Use a distinct comparison or resolve a different implication.',
+      );
+    argumentsUsed.add(argument);
     if ('buildsOn' in c) {
       const step = statementKey(c.contribution);
       if (!step || contributions.has(step) || roles.includes(step))

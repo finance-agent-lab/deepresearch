@@ -258,3 +258,50 @@ test('a full stop added to a verbatim clause is never evidence and cannot change
     assert.equal(audit.verify([check]).length === 0, text === body);
   }
 });
+
+test('a focused claim address is local, resolves atomically and is stored as verifiable manuscript text', () => {
+  const observations = ['甲公司已完成交付', '乙公司已通过验收'];
+  const manuscript = observations.map((s) => s + '[1]。').join('\n');
+  const sources = [source(observations.join('。\n') + '。')];
+  const audit = citationReview(manuscript, sources);
+  const locations = reviewQuoteLocations(
+    evidenceContext(sources),
+    sources,
+    audit.targets,
+  );
+  const checks = audit.targets.map(({ id, focus }) => ({
+    id,
+    line: focus.line,
+    claim: focus.claim,
+    quote: '@q' + id,
+  }));
+  assert.deepEqual(
+    checks.map((c) => c.claim),
+    ['@c', '@c'],
+  );
+  assert.doesNotMatch(JSON.stringify(audit.targets), /focusedClaim/);
+  assert.ok(audit.verify(checks).length);
+  for (const change of [{ line: 1 }, { id: 0 }, { quote: '@q9' }]) {
+    const broken = structuredClone(checks);
+    Object.assign(broken[1], change);
+    assert.ok(locations.resolve({ evidenceChecks: broken }));
+    assert.equal(broken[0].claim, '@c');
+    assert.equal(broken[0].quote, '@q1');
+  }
+  assert.match(
+    locations.resolve({ edits: [{ replacement: '未还原 @c' }] }),
+    /private/,
+  );
+  assert.equal(locations.resolve({ evidenceChecks: checks }), undefined);
+  assert.deepEqual(
+    checks.map((c) => c.claim),
+    observations,
+  );
+  const saved = JSON.parse(JSON.stringify(checks));
+  assert.deepEqual(citationReview(manuscript, sources).verify(saved), []);
+  assert.ok(
+    citationReview(manuscript.replace('乙公司', '丙公司'), sources).verify(
+      saved,
+    ).length,
+  );
+});

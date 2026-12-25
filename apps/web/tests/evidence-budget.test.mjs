@@ -650,3 +650,70 @@ test('repacking an empirical paper preserves its result and a separate study sam
   );
   assert.ok(kept.reduce((n, s) => n + s.content.length, 0) <= 14000);
 });
+
+test('the second budget ranks a recovered passage using its own question and retains one source ID', () => {
+  const article = (i) =>
+    filing(
+      i,
+      Array.from(
+        { length: 7 },
+        (_, n) =>
+          '[网页 第 ' +
+          (n + 1) +
+          ' 段]\nStreet temperature ' +
+          i +
+          ' ' +
+          n +
+          '. ' +
+          'Public observations. '.repeat(22),
+      ).join('\n\n'),
+      { title: 'Study', query: 'Street temperature' },
+    );
+  const originals = Array.from({ length: 32 }, (_, i) => article(i));
+  const late = filing(
+    0,
+    '[网页 第 32 段]\nWind velocity ratio fell by 13 percent.',
+    { title: 'Study', query: 'Wind velocity ratio' },
+  );
+  const selected = selectEvidence([originals, [late]], 'quality');
+  assert.equal(selected.length, 32);
+  assert.equal(selected[0].metadata.query, 'Street temperature');
+  assert.ok(selected[0].content.includes('Street temperature'));
+  assert.ok(selected[0].content.includes(late.content));
+  assert.doesNotMatch(originals[0].content, /Wind velocity/);
+  assert.equal(
+    JSON.parse(evidenceContext([originals[0]], 250)).excerptReduced,
+    true,
+  );
+});
+
+test('a single query cannot use all quality filing slots while a new question or reviewed filing is waiting', () => {
+  const documents = Array.from({ length: 34 }, (_, i) =>
+    filing(i, page(8, '营业收入 ' + (5000 + i) + ' 万元'), {
+      query: i === 32 ? '另一家公司的收入数据' : '同一公司年度报告',
+    }),
+  );
+  const prior = new Map([[documents[33].metadata.url, ['营业收入 5033 万元']]]);
+  const selected = selectEvidence([documents], 'quality', { prior });
+  assert.deepEqual(
+    selected.map((s) => s.metadata.url),
+    [...documents.slice(0, 30), ...documents.slice(32)].map(
+      (s) => s.metadata.url,
+    ),
+  );
+});
+
+test('a verified physical passage takes priority over a generic financial highlight', () => {
+  const quote = '本期产成品期末库存与上一期可比。';
+  const earlier = page(
+    2,
+    '经营活动产生的现金流量净额 9500 万元。' + '本期收款。'.repeat(90),
+  );
+  const verified = page(11, quote + '库存实物量。'.repeat(64));
+  const content = earlier + '\n\n' + verified;
+  assert.equal(selectExcerpt(content, query, 700), earlier);
+  assert.equal(
+    selectExcerpt(content, query, 700, (s) => s.includes(quote)),
+    verified,
+  );
+});

@@ -9,7 +9,7 @@ import {
 } from './vision/web.ts';
 import { imageType } from './vision/image.ts';
 import { failedPdfSummary, pdfVisionFailure } from './vision/pdf.ts';
-import { extractPdfText, pdfErrorReason } from '@vane/pdf';
+import { extractPdfText, pdfErrorReason, type PdfSummary } from '@vane/pdf';
 import { JSDOM, VirtualConsole } from 'jsdom';
 import { Readability } from '@mozilla/readability';
 import { Semaphore } from 'async-mutex';
@@ -18,6 +18,13 @@ import { joinAnnualHeaders } from './agents/search/financialHeaders.ts';
 const reads = new Semaphore(4);
 const renderers = new Semaphore(2);
 const maxHtmlBytes = 4 * 1024 * 1024;
+
+// The last scanned page can itself be partial. Report only pages that were
+// never reached here, and retain the truncation cause in the PDF summary.
+function unscannedPages(pdf?: PdfSummary) {
+  if (pdf && pdf.scannedPages < pdf.totalPages)
+    return { from: pdf.scannedPages + 1, to: pdf.totalPages };
+}
 
 function decode(source: DownloadedSource) {
   // Chinese filings often declare GBK in the page rather than the HTTP headers.
@@ -103,7 +110,11 @@ function visibleAbstract(root: Element) {
   return text;
 }
 
-export function extractHtmlSource(html: string, url: string) {
+export function extractHtmlSource(
+  html: string,
+  url: string,
+  retainArticle = false,
+) {
   const dom = new JSDOM(html, { url, virtualConsole: new VirtualConsole() });
   try {
     const doc = dom.window.document;
@@ -118,6 +129,16 @@ export function extractHtmlSource(html: string, url: string) {
         'nav,aside,footer,noscript,form,iframe,style,svg,[hidden],[aria-hidden="true"]',
       )
       .forEach((el) => el.remove());
+    if (retainArticle) {
+      // Readability can drop study limitations, appendices and table notes
+      // by CSS class alone. Keep the delimited article, excluding hidden text.
+      for (const node of doc.querySelectorAll<HTMLElement>('[style]'))
+        if (
+          node.style?.display === 'none' ||
+          node.style?.visibility === 'hidden'
+        )
+          node.remove();
+    }
     const main =
       doc.querySelector('main,[role="main"]') ??
       (doc.querySelectorAll('article').length === 1
@@ -130,13 +151,14 @@ export function extractHtmlSource(html: string, url: string) {
     const fallback = main.cloneNode(true) as Element;
     fallback.querySelectorAll('script').forEach((el) => el.remove());
     const hasTable = !!fallback.querySelector('tr');
-    const abstract = hasTable ? undefined : visibleAbstract(fallback);
+    const keepBody = hasTable || (retainArticle && main !== doc.body);
+    const abstract = keepBody ? undefined : visibleAbstract(fallback);
     const parsed = new Readability(doc, {
       maxElemsToParse: 60000,
       serializer: (node) => articleText(node as Element),
     }).parse();
     let content =
-      hasTable || !parsed?.content?.trim()
+      keepBody || !parsed?.content?.trim()
         ? articleText(fallback)
         : parsed.content;
     if (abstract && parsed?.content?.trim()) {
@@ -158,7 +180,7 @@ export function extractHtmlSource(html: string, url: string) {
       throw new Error('Source requires verification');
     return {
       figures,
-      content: content.slice(0, 360000),
+      content,
       title: parsed?.title?.trim() || title,
       publishedDate: published || parsed?.publishedTime || undefined,
     };
@@ -169,7 +191,11 @@ export function extractHtmlSource(html: string, url: string) {
 
 // Rendering is a last resort for JS-only pages. Serve the original download
 // locally and proxy a bounded set of same-origin GETs through downloadSource.
-async function render(source: DownloadedSource, timeoutMs: number) {
+async function render(
+  source: DownloadedSource,
+  timeoutMs: number,
+  retainArticle: boolean,
+) {
   const { chromium } = await import('playwright');
   // Launch, navigation, proxied resources and DOM readiness share one budget.
   const started = Date.now();
@@ -246,7 +272,7 @@ async function render(source: DownloadedSource, timeoutMs: number) {
     const html = await page.content();
     deadline.throwIfAborted();
     if (html.length > maxHtmlBytes) throw new Error('Rendered page too large');
-    return extractHtmlSource(html, source.url.href);
+    return extractHtmlSource(html, source.url.href, retainArticle);
   } catch (error) {
     deadline.throwIfAborted();
     throw error;
@@ -273,7 +299,7 @@ function failureReason(error: unknown) {
 }
 
 export default class Scraper {
-  static async scrape(url: string, session?: object) {
+  static async scrape(url: string, session?: object, longDocument = false) {
     const vision = webVision(session);
     const limits = timeouts();
     const started = Date.now();
@@ -299,6 +325,7 @@ export default class Scraper {
           const pdf = await extractPdfText(source.bytes, {
             vision,
             ocr: false,
+            ...(longDocument && { maxChars: 2_500_000 }),
             timeoutMs: limits.webPdf,
             visionTimeoutMs: limits.vision,
           });
@@ -324,13 +351,13 @@ export default class Scraper {
           throw new Error('Page too large');
         const mime = source.contentType.split(';')[0].trim().toLowerCase();
         if (mime === 'text/plain' || mime === 'text/csv') {
-          return { title: '', content: decode(source).trim().slice(0, 360000) };
+          return { title: '', content: decode(source).trim() };
         }
         if (mime && mime !== 'text/html' && mime !== 'application/xhtml+xml')
           throw new Error('Unsupported source type');
         const html = decode(source);
         stage = 'html';
-        const page = extractHtmlSource(html, source.url.href);
+        const page = extractHtmlSource(html, source.url.href, longDocument);
         if (
           page.content.length >= 120 ||
           !/<script\b/i.test(html) ||
@@ -342,10 +369,10 @@ export default class Scraper {
         traceEvent('scrape.render.start', {
           readId,
           finalUrl,
-          staticPage: page,
+          characters: page.content.length,
         });
         const rendered = await renderers
-          .runExclusive(() => render(source, limits.render))
+          .runExclusive(() => render(source, limits.render, longDocument))
           .catch((error) => {
             traceEvent('scrape.render.error', {
               readId,
@@ -362,7 +389,7 @@ export default class Scraper {
             readId,
             finalUrl,
             durationMs: Date.now() - renderStarted,
-            rendered,
+            characters: rendered.content.length,
           });
         if (
           page.content.length < 30 ||
@@ -378,7 +405,11 @@ export default class Scraper {
         finalUrl,
         stage,
         durationMs: Date.now() - started,
-        document,
+        characters: document.content?.length,
+        ...('pdf' in document && {
+          pdf: document.pdf,
+          unscannedPages: unscannedPages(document.pdf),
+        }),
       });
       return document;
     } catch (error) {
@@ -391,6 +422,7 @@ export default class Scraper {
         durationMs: Date.now() - started,
         reason: stage === 'pdf' ? pdfErrorReason(error) : failureReason(error),
         pdf,
+        unscannedPages: unscannedPages(pdf),
       });
       if (pdfVisionFailure(pdf))
         throw new Error('OpenAI vision failed', { cause: error });

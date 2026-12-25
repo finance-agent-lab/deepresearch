@@ -219,43 +219,47 @@ function fitEvidence(source: Chunk, size: number, quotes?: string[]) {
   return clip(content, size);
 }
 
-// A source can support several chapters. Whole paragraphs rarely fit the
-// first allocation exactly. Use only the resulting slack to regain a missing
-// passage, preserving every existing excerpt and its physical location.
-function restoreQuotes(
+// Budgeting complete passages can leave unused space. Expand an excerpt only
+// when it preserves the original passages at their physical locations. For a
+// reviewed source, spend the extra space on missing verified quotations first.
+function extendExcerpt(
   source: Chunk,
-  content: string,
-  quotes: string[],
+  current: string,
   limit: number,
+  quotes?: string[],
 ) {
+  if (limit <= current.length) return current;
   if (
-    limit <= content.length ||
-    quotes.length < 2 ||
-    source.metadata.fileId ||
-    source.metadata.unverified ||
-    pdfNeedsReview(source.content) ||
-    (source.metadata.method && source.metadata.method !== 'native')
+    quotes &&
+    (!quotes.length ||
+      source.metadata.fileId ||
+      source.metadata.unverified ||
+      pdfNeedsReview(source.content) ||
+      (source.metadata.method && source.metadata.method !== 'native'))
   )
-    return content;
-  const kept = evidencePassages({ ...source, content });
+    return current;
+  const kept = evidencePassages({ ...source, content: current });
   const missing = quotes
-    .map(quoteKey)
+    ?.map(quoteKey)
     .filter(
       (quote) => !kept.some((part) => quoteKey(part.text).includes(quote)),
     );
-  if (!missing.length) return content;
+  if (missing && !missing.length) return current;
   const expanded = fitEvidence(source, limit, quotes);
-  if (expanded.length <= content.length || expanded.length > limit)
-    return content;
+  if (expanded.length <= current.length || expanded.length > limit)
+    return current;
+  if (!missing && expanded.startsWith(current.replace(/…$/, '')))
+    return expanded;
   const parts = evidencePassages({ ...source, content: expanded });
   return kept.every((part) =>
     parts.some((p) => p.content.startsWith(part.content)),
   ) &&
-    missing.some((quote) =>
-      parts.some((part) => quoteKey(part.text).includes(quote)),
-    )
+    (!missing ||
+      missing.some((quote) =>
+        parts.some((part) => quoteKey(part.text).includes(quote)),
+      ))
     ? expanded
-    : content;
+    : current;
 }
 
 // The same disclosure can be hosted by both the exchange and a news site.
@@ -263,9 +267,10 @@ function restoreQuotes(
 // URL and order of each selected record, including distinct local files.
 function evidencePool(
   ranked: Chunk[],
-  limit: number,
+  mode: SearchAgentConfig['mode'],
   { prior, requested }: SelectionOptions,
 ) {
+  const limit = evidenceLimits[mode];
   if (ranked.length <= limit) return ranked;
   const seen = new Set<string>();
   const filings = new Map<string, string[]>();
@@ -306,9 +311,21 @@ function evidencePool(
   const candidates = ranked.filter((record) => !deferred.has(record));
   // Keep round-robin order within each priority and restore that order for
   // citation IDs. A late original table must not lose the final slot to news.
+  const originalQueries = new Set<string>();
   const rankedCandidates = candidates
-    .map((record) => ({ record, weight: evidenceWeight(record, requested) }))
-    .sort((a, b) => b.weight - a.weight);
+    .map((record) => {
+      const weight = evidenceWeight(record, requested);
+      const { query, url } = record.metadata;
+      // Repeated filings from one question should not displace the only
+      // filing for a different question or an already reviewed observation.
+      const first =
+        weight === 2 &&
+        mode === 'quality' &&
+        (prior?.has(url) || (query && !originalQueries.has(query)));
+      if (weight === 2 && query) originalQueries.add(query);
+      return { record, weight, first: !!first };
+    })
+    .sort((a, b) => b.weight - a.weight || Number(b.first) - Number(a.first));
   // After protecting original tables, conflicts and attachments, reserve
   // one result per search before taking more results for the same question.
   const represented = new Set<string>();
@@ -383,9 +400,41 @@ function evidenceWeight({ content, metadata }: Chunk, requested?: Set<string>) {
     : 0;
 }
 
+// A table with a printed denomination and several numeric rows needs room
+// for column headers, preceding units and sometimes a continuation page.
+// This is a space reservation, never a finding that the figures are valid.
+function budgetTier(
+  item: Chunk,
+  mode: SearchAgentConfig['mode'],
+  options: SelectionOptions,
+) {
+  const weight = evidenceWeight(item, options.requested);
+  if (mode !== 'quality' || weight < 2) return weight;
+  if (weight === 3) return 5;
+  const { content, metadata } = item;
+  if (
+    !metadata.unverified &&
+    !pdfNeedsReview(content) &&
+    (/^\[PDF 第 /.test(content) || /^同表 \[网页 第 /m.test(content)) &&
+    /单位[：:]|以(?:千|百万)?(?:美元|港币|人民币)计/u.test(content) &&
+    content
+      .split('\n')
+      .filter(
+        (row) =>
+          row
+            .split(/\s{2,}|\|/)
+            .filter((cell) =>
+              /^[(（+−-]?\d[\d,]*(?:\.\d+)?[%％)）]?$/.test(cell.trim()),
+            ).length >= 2,
+      ).length >= 2
+  )
+    return 4;
+  return options.prior?.has(metadata.url) ? 3 : weight;
+}
+
 // A document can have both native excerpts and unverified transcriptions.
 // Keep their citation indices separate and never blend snippets into either.
-function mergeEvidence(batches: Chunk[][]) {
+function mergeEvidence(batches: Chunk[][], rereads?: Map<Chunk, Set<string>>) {
   type Group = { records: Chunk[]; seen: Set<string> };
   const unique = new Map<string, Group>();
   const keys = batches.map((batch) =>
@@ -410,6 +459,17 @@ function mergeEvidence(batches: Chunk[][]) {
             r.metadata.evidenceRole === source.metadata.evidenceRole,
         );
         if (existing) {
+          const { query } = source.metadata;
+          if (
+            rereads &&
+            isWebUrl(url) &&
+            query &&
+            query !== existing.metadata.query
+          ) {
+            const topics = rereads.get(existing) ?? new Set<string>();
+            topics.add(query);
+            rereads.set(existing, topics);
+          }
           existing.content += '\n\n' + part.content;
           if (existing.metadata.page !== part.page)
             delete existing.metadata.page;
@@ -462,6 +522,8 @@ type SelectionOptions = {
   onBudget?: (summary: {
     budget: number;
     used: number;
+    available: number;
+    before: number;
     outsideLimit: number;
     reduced: ReducedRecord[];
   }) => void;
@@ -547,7 +609,6 @@ export function selectEvidence(
   mode: SearchAgentConfig['mode'],
   { prior, requested, onBudget }: SelectionOptions = {},
 ) {
-  const limit = evidenceLimits[mode];
   const maxLength = { speed: 3200, balanced: 5600, quality: 8500 }[mode];
   const eligible = batches.map((batch) =>
     batch.filter(
@@ -587,10 +648,12 @@ export function selectEvidence(
       }),
   );
   const unrelated = unrelatedPages(eligible.flat(), requested, prior);
+  const rereads = new Map<Chunk, Set<string>>();
   const ranked = mergeEvidence(
     eligible.map((batch) =>
       batch.filter((item) => !mirrors.has(item) && !unrelated.has(item)),
     ),
+    mode === 'quality' ? rereads : undefined,
   ).filter(
     (item, _, records) =>
       requested?.has(item.metadata.url) || !isEmbeddedPreview(item, records),
@@ -598,7 +661,7 @@ export function selectEvidence(
   const budget = { speed: 14000, balanced: 28000, quality: 48000 }[mode];
   // Reserve space across rounds before distributing the rest. A long
   // early document must not push out a later filing or opposing result.
-  const pool = evidencePool(ranked, limit, { prior, requested });
+  const pool = evidencePool(ranked, mode, { prior, requested });
   const reserve = Math.min(800, Math.floor(budget / Math.max(pool.length, 1)));
   const allocation = pool.map(({ content }) =>
     Math.min(reserve, content.length),
@@ -606,19 +669,27 @@ export function selectEvidence(
   let remaining = budget - allocation.reduce((a, b) => a + b, 0);
   const priority = pool.map((item, index) => ({
     index,
-    weight: evidenceWeight(item, requested),
+    weight: budgetTier(item, mode, { prior, requested }),
   }));
-  // Keep priority tables and file passages intact when possible. Share
-  // any remaining space among equally ranked articles in long studies.
-  for (const weight of [3, 2, 1, 0]) {
+  // Within each tier, fill short records first and split the rest evenly.
+  // An equally ranked filing must not lose its table for being retrieved last.
+  // Break rounding ties by URL, without changing the user's citation order.
+  const shareEqually = mode === 'quality';
+  if (shareEqually)
+    priority.sort(
+      (a, b) =>
+        b.weight - a.weight ||
+        pool[a.index].content.length - pool[b.index].content.length ||
+        (pool[a.index].metadata.url ?? '').localeCompare(
+          pool[b.index].metadata.url ?? '',
+        ),
+    );
+  const tiers = [...new Set(priority.map((p) => p.weight))].sort(
+    (a, b) => b - a,
+  );
+  for (const weight of tiers) {
     if (!remaining) break;
     const peers = priority.filter((p) => p.weight === weight);
-    const shareEqually =
-      mode === 'quality' && (weight < 2 || (weight === 3 && requested?.size));
-    if (shareEqually)
-      peers.sort(
-        (a, b) => pool[a.index].content.length - pool[b.index].content.length,
-      );
     for (const [i, { index }] of peers.entries()) {
       const spare =
         Math.min(maxLength, pool[index].content.length) - allocation[index];
@@ -630,23 +701,71 @@ export function selectEvidence(
       remaining -= extra;
     }
   }
-  const excerpts = pool.map((source, i) =>
+  // Rank newly recovered passages against all questions that located them,
+  // while leaving the public metadata and citation IDs of the first hit intact.
+  const focused = pool.map((source) => {
+    const topics = rereads.get(source);
+    if (!topics) return source;
+    const query = [source.metadata.query, ...topics]
+      .join(' ')
+      .trim()
+      .slice(0, 1200);
+    return { ...source, metadata: { ...source.metadata, query } };
+  });
+  const excerpts = focused.map((source, i) =>
     fitEvidence(source, allocation[i], prior?.get(source.metadata.url)),
   );
   let slack = budget - excerpts.reduce((n, text) => n + text.length, 0);
+  for (const { index: i } of priority) {
+    if (!slack) break;
+    const source = focused[i];
+    const quotes = prior?.get(source.metadata.url);
+    if (!quotes || excerpts[i].length >= source.content.length) continue;
+    const restored = extendExcerpt(
+      source,
+      excerpts[i],
+      Math.min(maxLength, excerpts[i].length + slack),
+      quotes,
+    );
+    slack -= restored.length - excerpts[i].length;
+    excerpts[i] = restored;
+  }
+  if (shareEqually && slack) {
+    for (const weight of tiers) {
+      const peers = priority.filter(
+        ({ index, weight: w }) =>
+          w === weight &&
+          !prior?.has(pool[index].metadata.url) &&
+          excerpts[index].length <
+            Math.min(maxLength, pool[index].content.length),
+      );
+      // Give every peer the same chance to extend its excerpt. Reassign the
+      // share of documents for which even a larger budget adds no passage.
+      let pending = peers;
+      for (
+        let pass = 0;
+        pass < 2 && pending.length && slack >= pending.length;
+        pass++
+      ) {
+        const extra = Math.floor(slack / pending.length);
+        const next = pending.filter(({ index: i }) => {
+          const source = focused[i];
+          const limit = Math.min(maxLength, excerpts[i].length + extra);
+          if (limit <= allocation[i]) return false;
+          const expanded = extendExcerpt(source, excerpts[i], limit);
+          if (expanded === excerpts[i]) return false;
+          slack -= expanded.length - excerpts[i].length;
+          excerpts[i] = expanded;
+          return expanded.length < Math.min(maxLength, source.content.length);
+        });
+        if (next.length === pending.length) break;
+        pending = next;
+      }
+    }
+  }
   const reduced: ReducedRecord[] = [];
   const selected = pool.map((source, i) => {
-    const quotes = prior?.get(source.metadata.url);
-    const content =
-      slack && quotes && excerpts[i].length < source.content.length
-        ? restoreQuotes(
-            source,
-            excerpts[i],
-            quotes,
-            Math.min(maxLength, excerpts[i].length + slack),
-          )
-        : excerpts[i];
-    slack -= content.length - excerpts[i].length;
+    const content = excerpts[i];
     const publicationStatus = publicationNotice(source);
     const metadata = publicationStatus
       ? { ...source.metadata, publicationStatus }
@@ -663,6 +782,8 @@ export function selectEvidence(
   onBudget?.({
     budget,
     used: budget - slack,
+    available: slack,
+    before: pool.reduce((sum, s) => sum + s.content.length, 0),
     outsideLimit: ranked.length - pool.length,
     reduced,
   });
@@ -680,6 +801,7 @@ export function passageSource(source: Chunk) {
     publishedDate: m.publishedDate,
     publicationStatus: m.publicationStatus ?? publicationNotice(source),
     pdfPartial: m.pdfPartial,
+    pdfExcludedPages: m.pdfExcludedPages,
     excerptReduced: m.excerptReduced,
     retrievalRole: m.evidenceRole,
   };
@@ -697,7 +819,10 @@ export function evidenceContext(sources: Chunk[], length?: number) {
         publishedDate: m.publishedDate,
         publicationStatus: m.publicationStatus ?? publicationNotice(source),
         pdfPartial: m.pdfPartial,
-        excerptReduced: m.excerptReduced,
+        pdfExcludedPages: m.pdfExcludedPages,
+        excerptReduced:
+          m.excerptReduced ||
+          (length && length < content.length ? true : undefined),
         pdfNeedsReview:
           pdfNeedsReview(content) || m.method === 'vision' || undefined,
         evidenceType: m.evidenceType ?? 'other',

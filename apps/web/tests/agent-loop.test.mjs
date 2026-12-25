@@ -319,6 +319,7 @@ const plan = {
   forecastRequested: false,
 };
 const audit = (quote = sample) => ({
+  revisions: [],
   coverage: objectives.map((_, i) => ({
     sectionIndex: i + 1,
     sourceIndex: 1,
@@ -397,6 +398,7 @@ test('empty deep research retries with a new targeted query before accepting an 
       if (reviews === 2)
         assert.match(messages.at(-1).content, /different targeted query/);
       return {
+        revisions: [],
         coverage: objectives.map((_, i) => ({
           sectionIndex: i + 1,
           sourceIndex: 0,
@@ -516,6 +518,7 @@ test('a report cannot claim coverage after repeated empty searches or stale prop
       reviews++;
       if (reviews === 3) assert.ok(!schema.shape.queries);
       return {
+        revisions: [],
         coverage: objectives.map((_, i) => ({
           sectionIndex: i + 1,
           sourceIndex: 0,

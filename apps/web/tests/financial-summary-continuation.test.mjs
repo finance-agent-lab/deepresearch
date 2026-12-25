@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { financialCells } from '../src/lib/agents/search/financialTables.ts';
+import { selectEvidence } from '../src/lib/agents/search/evidence.ts';
 import { createNumberAudit } from '../src/lib/agents/search/reportAudit.ts';
 import { selectExcerpt } from '../src/lib/agents/search/researcher/actions/search/evidence.ts';
 
@@ -97,6 +98,52 @@ const verify = (body) => {
       assert.ok(check(bad).length, bad);
   }
 };
+
+test('equal-priority filings keep the complete cross-page panel regardless of retrieval order', () => {
+  const peer = (id) =>
+    source(
+      Array.from(
+        { length: 7 },
+        (_, n) =>
+          '[PDF 第 ' +
+          (n + 6) +
+          ' 页]\n对照公司' +
+          id +
+          '股份有限公司2024年年度报告\n单位：万元\n2024年   2023年\n营业收入   ' +
+          (2000 + id + n) +
+          '   1998\n营业成本   1500   1499\n' +
+          '业务概况。'.repeat(90),
+      ).join('\n\n'),
+      { query, url: 'https://example.org/peer/' + id + '.pdf' },
+    );
+  const peers = Array.from({ length: 31 }, (_, i) => peer(i));
+  const sample = source(
+    selectExcerpt(document + '\n\n' + peer(99).content, query, 4000),
+    { query, url: 'https://example.org/panel.pdf' },
+  );
+  let prior;
+  for (const i of [0, 15, 31]) {
+    const records = [...peers];
+    records.splice(i, 0, sample);
+    let summary;
+    const selected = selectEvidence([records], 'quality', {
+      onBudget(s) {
+        summary = s;
+      },
+    });
+    const result = selected[i];
+    assert.equal(result.metadata.url, sample.metadata.url);
+    verify(result.content);
+    assert.equal(result.content, prior ?? result.content);
+    prior = result.content;
+    assert.equal(
+      summary.used,
+      selected.reduce((n, s) => n + s.content.length, 0),
+    );
+    assert.equal(summary.used + summary.available, 48000);
+    assert.ok(summary.used <= 48000 && summary.before > summary.used);
+  }
+});
 
 test('native rows survive both budgets and recover the continued amounts on their actual page', () => {
   verify(document);

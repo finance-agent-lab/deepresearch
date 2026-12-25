@@ -3,6 +3,7 @@ import { maskNonProse, scanCitations } from '../../utils/citations.ts';
 import { evidencePassages } from '../../utils/pdfEvidence.ts';
 import { claimContext } from './claimContext.ts';
 import { financialCells, type FinancialCell } from './financialTables.ts';
+import { measuredProductivity } from './reportInferenceScope.ts';
 import { sentences } from './reportProse.ts';
 import { webScope, webParagraphParts } from './reportWebParagraphs.ts';
 
@@ -94,6 +95,7 @@ function cited(line: string, sources: Chunk[]) {
 // to the semantic review.
 function assertion(claim: string): Kind | undefined {
   const lead = claim.split(/[,;](?:但|不过|然而|同时)/, 1)[0];
+  if (measuredProductivity(claim)) return 'measurement';
   if (
     /若|如果|假如|假设|可能|或许|有望|推测|假说|相容|能否|是否|尚待|有待|尚需|仍需|待验证|[?“”「」"]/.test(
       lead,
@@ -143,12 +145,6 @@ function assertion(claim: string): Kind | undefined {
     )
   )
     return 'delivery';
-  if (
-    /(?:研究|试验|实验|论文)[^,;]{0,10}(?:测量|分析|测算|实测|验证|证实|测得)了?(?:企业|公司)(?:整体|总体)生产率/.test(
-      lead,
-    )
-  )
-    return 'measurement';
   if (
     /(?:证明|证实|说明|表明|可见|因此)[^;]{0,14}(?:同一批|同一家|每家|所有参试)(?:企业|公司)[^;]{0,24}(?:双赢|同时达标|同时实现|两项均达标)/.test(
       lead,

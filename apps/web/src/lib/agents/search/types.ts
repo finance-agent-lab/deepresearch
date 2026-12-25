@@ -24,6 +24,7 @@ export type SearchAgentConfig = {
 };
 
 export type SearchAgentInput = {
+  onReportSources?: (sources: Chunk[]) => void;
   draftState?: import('./reportWriter').ReportDraftState;
   onReportProgress?: (progress: ReportProgress) => void;
   chatHistory: ChatTurnMessage[];

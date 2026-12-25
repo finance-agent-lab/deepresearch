@@ -132,6 +132,16 @@ function pipelineCounters() {
     modelRetries: 0,
   };
   let stage, budget, partial;
+  const reads = {
+    attempts: 0,
+    cached: 0,
+    reduced: 0,
+    notRetained: 0,
+    reread: 0,
+    added: 0,
+    unavailable: 0,
+  };
+  const context = {};
   return {
     record(name, data) {
       stage = stages.get(name) ?? stage;
@@ -160,6 +170,27 @@ function pipelineCounters() {
           if (queries.has(key)) counts.duplicateQueries++;
           queries.add(key);
         }
+      } else if (name === 'search.original') {
+        reads.attempts++;
+        if (data.cached || data.shared) reads.cached++;
+        if (data.reduced) reads.reduced++;
+        if (data.storageLimit) reads.notRetained++;
+      } else if (name === 'search.reread') reads.reread++;
+      else if (name === 'report.followup.unavailable') reads.unavailable++;
+      else if (name === 'report.followup' && Array.isArray(data.selected))
+        reads.added += data.selected.length;
+      else if (
+        name === 'report.context' &&
+        ['draft', 'editor', 'correction'].includes(data.stage) &&
+        Number.isSafeInteger(data.full) &&
+        Number.isSafeInteger(data.used) &&
+        data.used >= 0 &&
+        data.used <= data.full
+      ) {
+        const row = (context[data.stage] ??= { calls: 0, full: 0, used: 0 });
+        row.calls++;
+        row.full += data.full;
+        row.used += data.used;
       } else if (name === 'report.evidence.budget') {
         // Each round replaces the last selection, never add them together.
         if (Array.isArray(data.reduced)) budget = data.reduced.length;
@@ -180,6 +211,8 @@ function pipelineCounters() {
         ? {
             stage,
             ...counts,
+            ...(Object.values(reads).some(Boolean) && { reads }),
+            ...(Object.keys(context).length && { context }),
             compressed: budget,
             partialDocuments: partial,
             ...(dispatched.size && planned.length
@@ -392,7 +425,9 @@ async function interruptedResearch(original, prior, resume, request, sources) {
   let count = 0;
   let saved = 0;
   let plan, research;
-  let selected = false;
+  let selected = 0;
+  let revision;
+  let followupRound;
   let interrupted = false;
   let failed = false;
   for await (const { seq, name, data } of events(original, issues)) {
@@ -414,16 +449,30 @@ async function interruptedResearch(original, prior, resume, request, sources) {
       )
         return;
     } else if (name === 'run.start') return;
-    else if (name === 'report.plan') {
-      if (plan || !data.plan?.sections?.length) return;
+    else if (name === 'report.replan') {
+      if (!plan || selected || revision || !same(data.previous, plan.sections))
+        return;
+      revision = data.headings;
+    } else if (name === 'report.plan') {
+      if (
+        !data.plan?.sections?.length ||
+        (plan &&
+          !(data.revised && revision && same(data.plan.sections, revision)))
+      )
+        return;
       plan = data.plan;
+      revision = undefined;
+    } else if (name === 'report.queries' && data.reason === 'writing_gap') {
+      if (!research || interrupted || pending.size) return;
+      followupRound = data.round;
     } else if (name === 'report.search.start') {
       const args =
         data.name === 'scrape_url' ? data.args?.urls : data.args?.queries;
       const key = data.round + ':' + data.name;
       if (
         !plan ||
-        selected ||
+        (selected &&
+          (data.round !== followupRound || !research || interrupted)) ||
         !request.sources.includes(toolSource.get(data.name)) ||
         !Number.isSafeInteger(data.round) ||
         data.round < 1 ||
@@ -435,6 +484,13 @@ async function interruptedResearch(original, prior, resume, request, sources) {
         return;
       pending.add(key);
       if (data.name === 'web_search') webQueries.push(...args);
+    } else if (name === 'report.search.error') {
+      if (
+        !research ||
+        data.round !== followupRound ||
+        !pending.delete(data.round + ':' + data.name)
+      )
+        return;
     } else if (name === 'report.search.end') {
       if (
         !pending.delete(data.round + ':' + data.name) ||
@@ -445,29 +501,37 @@ async function interruptedResearch(original, prior, resume, request, sources) {
       for (const result of data.results)
         if (result.evidenceType === 'excerpt' && nonempty(result.url))
           found.add(result.url);
-    } else if (name === 'report.evidence') {
+    } else if (name === 'report.evidence' || name === 'report.followup') {
+      const initial = name === 'report.evidence';
       if (
-        selected ||
-        !searches.length ||
+        !Array.isArray(data.selected) ||
         pending.size ||
-        !same(
-          data.selected,
-          sources.map((s, i) => ({ ...s, index: i + 1 })),
-        ) ||
-        !sources.every(
-          (s) =>
-            nonempty(s.content) &&
-            s.metadata?.evidenceType === 'excerpt' &&
-            found.has(s.metadata.url),
-        )
+        !searches.length ||
+        (initial
+          ? selected || !data.selected.length
+          : !research || interrupted || data.added !== data.selected.length)
       )
         return;
-      selected = true;
+      // Supplements are append-only. A replaced anchor or a silent index
+      // change invalidates reuse of the interrupted manuscript.
+      for (const row of data.selected) {
+        const source = sources[selected];
+        if (
+          !source ||
+          !nonempty(source.content) ||
+          source.metadata?.evidenceType !== 'excerpt' ||
+          !found.has(source.metadata.url) ||
+          !same(row, { ...source, index: selected + 1 })
+        )
+          return;
+        selected++;
+      }
+      followupRound = undefined;
     } else if (name === 'report.research.end') {
       if (
         !selected ||
         research ||
-        data.sourceCount !== sources.length ||
+        data.sourceCount !== selected ||
         !same(data.report, resume.report) ||
         !same(data.report.sections, plan.sections)
       )
@@ -477,6 +541,8 @@ async function interruptedResearch(original, prior, resume, request, sources) {
       if (!research || interrupted || data.group !== ++saved) return;
     } else if (name === 'report.interrupted') {
       if (
+        selected !== sources.length ||
+        pending.size ||
         !research ||
         interrupted ||
         data.evidenceTraceId !== id ||
@@ -585,11 +651,32 @@ export async function inspectResearch(dir, prompt, answer, sources) {
     if (writer?.comparisonCount !== current.inserted.length)
       issues.push('原表复算记录数量不符');
     if (current.inserted.length) {
-      const { planComparisons, comparisonInSection } =
+      const { planComparisons, followupComparisons, comparisonInSection } =
         await import('../apps/web/src/lib/agents/search/reportComparisons.ts');
-      const expected = mandate
-        ? planComparisons(sources, mandate, sections, facts, prompt)
-        : [];
+      const scope = mandate ?? {
+        kind: 'observation',
+        cutoff:
+          run.startedAt?.slice(0, 10) ?? new Date().toISOString().slice(0, 10),
+        current: false,
+      };
+      const expected =
+        mandate || design
+          ? research?.sourceCount < sources.length
+            ? [
+                ...new Set(current.inserted.map((item) => item.section)),
+              ].flatMap((title) =>
+                followupComparisons(
+                  sources,
+                  scope,
+                  sections,
+                  facts,
+                  prompt,
+                  research.sourceCount,
+                  title,
+                ),
+              )
+            : planComparisons(sources, scope, sections, facts, prompt)
+          : [];
       const used = new Set();
       for (const { group, ...item } of current.inserted) {
         if (

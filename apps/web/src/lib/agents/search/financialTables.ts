@@ -1324,6 +1324,21 @@ export function financialCells(
     return [];
   const output: FinancialCell[] = [];
   const parts = evidencePassages(source);
+  // A complete native note is self-contained, even if other pages are
+  // scans. Require an explicit inventory from a completed extraction.
+  // Legacy partial documents without page provenance stay ineligible.
+  const excluded = source.metadata.pdfExcludedPages;
+  const excludedPages =
+    Array.isArray(excluded) &&
+    excluded.length &&
+    excluded.every((n) => Number.isSafeInteger(n) && n > 0)
+      ? new Set<number>(excluded)
+      : undefined;
+  const noteParts = excludedPages
+    ? parts.map((p) =>
+        p.page && excludedPages.has(p.page) ? { ...p, needsReview: true } : p,
+      )
+    : parts;
   const filingYear = repeatedAnnualYear(parts, source.metadata.title);
   const webSummary =
     !source.metadata.fileId &&
@@ -1397,10 +1412,11 @@ export function financialCells(
     ) {
       if (
         !source.metadata.needsReview &&
-        !source.metadata.pdfPartial &&
+        (!source.metadata.pdfPartial || !!excludedPages) &&
+        !noteParts[partIndex].needsReview &&
         !source.metadata.truncated
       )
-        output.push(...segmentNoteCells(lines, partIndex));
+        output.push(...segmentNoteCells(lines, partIndex, noteParts));
       output.push(...quarterlyShares(lines, partIndex));
     }
     for (let i = 0; i < lines.length; i++) {

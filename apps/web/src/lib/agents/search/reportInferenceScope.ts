@@ -5,22 +5,49 @@ import { evidencePassages } from '../../utils/pdfEvidence.ts';
 import { sentences } from './reportProse.ts';
 import { webScope, webParagraphParts } from './reportWebParagraphs.ts';
 
+export function measuredProductivity(claim: string) {
+  // Limit negation to the measurement claim. Words such as “不同”
+  // elsewhere in the sentence do not negate the study's reported scope.
+  const measurement =
+    /(?:研究|试验|实验|论文)(?:也|还|同时|直接|明确|已经?|实际|确实|进一步)*(?:测量|分析|测算|实测|验证|证实|测得)了?(?:企业|公司)(?:整体|总体)生产率/.exec(
+      claim,
+    );
+  return !!(
+    measurement &&
+    !/若|如果|假设|假如|即使|可能|能否|是否|据称|(?:报道|原文|作者)(?:称|指出|认为)|未(?:能|曾|见|经|证实|确认|证明)|不(?:能|足|是|代表|应)|并非|没有|无法|难以|缺乏|否认/.test(
+      claim.slice(0, measurement.index),
+    ) &&
+    !/[?“”「」"]|待核|待验证|的说法|的假[设说]|尚未|未经证实|的证据不足/.test(
+      claim,
+    )
+  );
+}
+
 // Selection is deliberately more inclusive than the deterministic checks.
 // A connective only nominates a sentence. It cannot establish an error.
 const signal =
   /导致|造成|促成|引发|归因|归功|得益于|受益于|源于|决定了|驱动|推动|带动|拉动|使得|主因|主要(?:原因|来自|取决于|由)|之所以|摊薄|贡献更大|解释力更强|排除(?:了)?其他|证明了?|足以断定|由此可见|(?:因此|因而|据此|所以|由此|表明|说明|意味着).{0,52}(?:提高|降低|减少|产生|实现|已经|来自|改善|下降|盈利|亏损|回本|回报|增长|摊薄|得出)|(?:扩产|产线|项目)(?:的)?(?:已经?|一定|必然|整体|全部)?(?:回报|盈利|亏损|回本)|\b(?:caus(?:e[sd]?|ing|al)|result(?:s|ed)? in|attribut(?:ed|able) to|led to|driven by|because of|due to|prov(?:e[sd]?|ing)|responsible for|the reason|explains? (?:the|why))\b/i;
 const limited =
-  /^(?:如果|即使|即便|假设|例如假定|要检验|若|只有|if |even if |suppose )|(?:不足以|不能|没有|无法|未能|并未|尚未|尚不足以|难以|不代表|不等于|不意味着|是否|能否|cannot |unable to |does not |did not )[^。；，,]{0,18}$/i;
+  /^(?:如果|即使|即便|假设|例如假定|要检验|若|只有|if |even if |suppose )|(?:不足以|不能|不应|不得|不宜|没有|无法|未能|并未|尚未|尚不足以|难以|不代表|不等于|不意味着|是否|能否|cannot |unable to |does not |did not )[^。；，,]{0,18}$/i;
 function selected(sentence: string) {
   if (/[?？]$/.test(sentence)) return false;
   const plain = sentence.replace(/\*+/g, '');
-  // A decision rule may be conditional and still use the wrong outcome.
-  if (
-    /(?:下调|上调|推翻|转而支持|认定|确认).{0,28}(?:回报|盈利|亏损|回本|盈亏|因果|主因|生产率|收益率|归因|持续性)|(?<!不)(?:足以|即可).{0,12}(?:归因|证明|断定)|(?:would|should) (?:upgrade|downgrade|prove|establish)/i.test(
-      plain,
-    )
-  )
+  // The review must see claims about which outcome a study measured even
+  // when the writer never uses an explicit causal connective.
+  if (measuredProductivity(plain.normalize('NFKC').replace(/\s+/g, '')))
     return true;
+  // A decision rule may be conditional and still use the wrong outcome.
+  const decisions =
+    /(?:下调|上调|推翻|转而支持|认定|确认)(?=.{0,28}(?:回报|盈利|亏损|回本|盈亏|因果|主因|生产率|收益率|归因|持续性))|(?:足以|即可)(?=.{0,12}(?:归因|证明|断定))|(?:would|should) (?:upgrade|downgrade|prove|establish)/gi;
+  for (const m of plain.matchAll(decisions)) {
+    const before = plain.slice(0, m.index);
+    if (
+      !/(?:不|不能|不应|不宜|不可|不得|不足以|无法|未能|未|没有|尚难|难以)(?:据此|直接|轻易|简单|就|贸然){0,3}$/.test(
+        before,
+      )
+    )
+      return true;
+  }
   for (const m of plain.matchAll(new RegExp(signal, 'gi'))) {
     const before = plain
       .slice(0, m.index)

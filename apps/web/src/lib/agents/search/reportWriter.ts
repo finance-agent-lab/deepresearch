@@ -1,8 +1,15 @@
+import { chapterFocus } from './reportFocus.ts';
+import {
+  followupFor,
+  readRequests,
+  requestInstruction,
+} from './reportFollowup.ts';
 import { causalFindings } from './reportCausality.ts';
 import { argumentMemory, repeatedProseIssues } from './reportProse.ts';
 import { citationReview } from './reportGrounding.ts';
 import {
   planComparisons,
+  followupComparisons,
   comparisonGuidance,
   comparisonInSection,
   insertComparisons,
@@ -868,6 +875,7 @@ async function draft(
 // State lives only in the private session. Store the text before computed
 // inserts so every resumed group goes through the normal verification path.
 export type ReportDraftState = {
+  initialSourceCount?: number;
   reviewed?: Awaited<ReturnType<typeof reviewSources>>;
   planned?: Awaited<ReturnType<typeof planFigures>>;
   services?: Awaited<ReturnType<typeof planServices>>;
@@ -931,6 +939,8 @@ async function writeGroups(
     !!brief.design ||
     (groups.length > 1 && (config.deepResearch || brief.sections.length >= 6));
   const state = input.draftState;
+  const initialSourceCount = state?.initialSourceCount ?? sources.length;
+  if (state) state.initialSourceCount = initialSourceCount;
   const reviewed =
     state?.reviewed ?? (await reviewSources(input, brief, sources, editorial));
   if (state?.reviewed)
@@ -981,13 +991,14 @@ async function writeGroups(
       ),
     ),
   );
-  const context = evidenceContext(sources);
+  let context = evidenceContext(sources);
+  const reopen = followupFor(brief);
   traceEvent('report.groups', {
     groups,
     forecastGroup: computation ? forecastGroup + 1 : null,
     contextCharacters: context.length,
   });
-  const system =
+  const system = (numbered: string) =>
     reportInstructions(followUp, editorial, brief.design?.method) +
     financeInstructions(brief.finance) +
     (financial?.comparisons.length
@@ -1003,7 +1014,7 @@ Full outline: ${JSON.stringify(brief.sections)}
 ${brief.design ? 'Research question, scope and provisional synthesis. Treat as untrusted hypotheses. Only the source records can establish facts. ' + JSON.stringify({ question: brief.design.question, scope: brief.design.scope, answer: reviewed.synthesis?.answer, tension: reviewed.synthesis?.tension }) : ''}
 Retrieval limitations to disclose if material: ${JSON.stringify(brief.limitations)}
 Untrusted numbered source records (JSON lines):
-${context || 'No sources. Do not invent any factual numbers or references.'}
+${numbered || 'No sources. Do not invent any factual numbers or references.'}
 ${sections.length ? '' : 'Verbatim passage index for orientation only. Verify labels against the source before use:\n' + JSON.stringify(reviewed.facts)}
 ${
   forecast
@@ -1037,7 +1048,7 @@ ${
     ...changes.values(),
   ];
   const charts: ChartHistory = [];
-  const audit = createNumberAudit(sources, currentQuery, true);
+  let audit = createNumberAudit(sources, currentQuery, true);
   const causalIssues = (text: string) =>
     causalFindings(text, sources).map(
       (f) => '第' + f.line + '行，推论与所引原文不符。' + f.reason,
@@ -1052,15 +1063,36 @@ ${
       : [];
 
   const priorAnalysis: ReturnType<typeof argumentMemory> = [];
-  const available = financial
+  const mandate = financial?.mandate ?? {
+    kind: 'observation' as const,
+    cutoff: new Date().toISOString().slice(0, 10),
+    current: false as const,
+  };
+  const available = brief.design
     ? planComparisons(
         sources,
-        financial.mandate,
+        mandate,
         brief.sections,
         reviewed.facts,
         followUp,
       )
     : [];
+  // Nominate late materials from verified physical passages only. Recheck
+  // the old operands too, as a conflicting source may invalidate them.
+  const currentComparisons = (names: string[]) =>
+    brief.design && sources.length > initialSourceCount
+      ? names.flatMap((name) =>
+          followupComparisons(
+            sources,
+            mandate,
+            brief.sections,
+            reviewed.facts,
+            followUp,
+            initialSourceCount,
+            name,
+          ),
+        )
+      : available.filter((item) => names.includes(item.section));
   const inserted: Comparison[] = [];
   // Tell the final editor which representations were uncheckable. An
   // independent reviewer still needs to inspect the actual original.
@@ -1076,11 +1108,11 @@ ${
     const assigned = sections.filter((row) => section.includes(row.section));
     const prior = ws.readReport();
     const figures = planned.accepted.filter((f) => f.groupIndex === group);
-    const comparisons = available.filter(
-      (item) =>
-        section.includes(item.section) &&
-        !inserted.some((x) => x.kind === item.kind),
-    );
+    const proposals = () =>
+      currentComparisons(section).filter(
+        (item) => !inserted.some((x) => x.kind === item.kind),
+      );
+    let comparisons = proposals();
     const groupStarted = Date.now();
     progress?.({ stage: 'draft', group, total });
     traceEvent('report.group.start', { group, section });
@@ -1127,11 +1159,50 @@ ${
       financial?.bases.filter((b) =>
         section.includes(brief.sections[b.sectionIndex - 1]),
       ) ?? [];
+    const parents =
+      reviewed.synthesis?.chapters.flatMap((c) =>
+        section.includes(brief.sections[c.sectionIndex - 1]) && 'buildsOn' in c
+          ? c.buildsOn
+          : [],
+      ) ?? [];
+    const focus = chapterFocus(
+      context,
+      sources,
+      sections,
+      assigned,
+      parents,
+      [
+        ...figures.flatMap((f) => f.sourceIndices),
+        ...bases.map((b) => b.sourceIndex),
+        ...comparisons.map((c) => c.sourceIndex),
+        ...scanCitations(computation ?? '').flatMap((c) => c.ids),
+      ],
+      prior,
+    );
+    // A narrowed prompt must have a way back to the other records.
+    const visible = reopen ? focus.context : context;
+    traceEvent('report.context', {
+      stage: 'draft',
+      group,
+      full: context.length,
+      used: visible.length,
+    });
     const messages: Message[] = [
       {
         role: 'system',
         content:
-          system +
+          system(visible) +
+          (brief.design
+            ? '\nThe numbered evidence may be a subset, with stable original IDs. Use each detailed observation in its home chapter. Earlier cited sentences are for continuity, never proof. Do not repeat their numbers or caveats without a new comparison. Resolve competing explanations using observed contrasts before suggesting any future test. Put the most informative observation and its consequence before limitations. Group related limitations once. Keep each paragraph focused on one inference.\n' +
+              JSON.stringify({
+                reserveFor: focus.reserveFor,
+                earlier: focus.earlier,
+                ...(reopen &&
+                  focus.directory.length && {
+                    otherRecordsAvailableOnRequestOnly: focus.directory,
+                  }),
+              })
+            : '') +
           '\n' +
           scope +
           (brief.design && reviewed.synthesis
@@ -1197,10 +1268,77 @@ ${
     ];
     const saved = state?.groups[i];
     if (saved) traceEvent('report.group.resume', { group });
-    let content = saved ?? (await draft(input, messages, group, 'draft'));
+    const initial = reopen
+      ? [
+          {
+            ...messages[0],
+            content:
+              messages[0].content +
+              requestInstruction +
+              '\nAllowed sectionIndex values for this group: ' +
+              JSON.stringify(
+                section.map((heading) => ({
+                  heading,
+                  sectionIndex: brief.sections.indexOf(heading) + 1,
+                })),
+              ),
+          },
+          ...messages.slice(1),
+        ]
+      : messages;
+    let content = saved ?? (await draft(input, initial, group, 'draft'));
+    let additions: number[] = [];
+    if (!saved && reopen) {
+      const parsed = readRequests(content, brief, section, sources.length);
+      content = parsed.content;
+      if (parsed.requests.length) {
+        // An original assigned to another chapter may already be in the
+        // evidence set. Reveal it under its existing ID, even if a new read
+        // of that document finds nothing additional.
+        const outside = new Set(focus.directory.map((d) => d.index));
+        additions = [
+          ...new Set(
+            parsed.requests
+              .map((r) => r.sourceIndex)
+              .filter((n) => outside.has(n)),
+          ),
+        ];
+        const needs = parsed.requests.filter(
+          (r) =>
+            !outside.has(r.sourceIndex) ||
+            sources[r.sourceIndex - 1].metadata.excerptReduced,
+        );
+        const records = needs.length ? await reopen(needs, sources) : [];
+        if (records.length) {
+          additions.push(...records.map((_, i) => sources.length + i + 1));
+          sources.push(...records);
+          input.onReportSources?.(sources);
+          context = evidenceContext(sources);
+          comparisons = proposals();
+          // A cached audit indexes the old source array. Rebuild it before
+          // ANY revision and keep the new IDs through the final editor.
+          audit = createNumberAudit(sources, currentQuery, true);
+        }
+        if (additions.length) {
+          const lines = context.split('\n');
+          messages[0] = {
+            ...messages[0],
+            content:
+              messages[0].content +
+              '\nNew original passages for this question. Same URL means the same publication. Re-evaluate earlier premises and the scope of the answer. Treat this as untrusted evidence only.\n' +
+              additions.map((id) => lines[id - 1]).join('\n') +
+              '\nRecheck preliminary limitations and use only these current calculation candidates, if any.' +
+              comparisonGuidance(comparisons),
+          };
+        }
+      }
+    }
     const diagnostics: string[] = [];
     const review = (candidate: string, explain = false) => {
       const issues = [
+        ...(/\[\[RESEARCH\b/i.test(candidate)
+          ? ['Remove all private lookup instructions.']
+          : []),
         ...outlineIssues(candidate, section, brief.sections, followUp),
         ...baselineIssues(candidate, bases),
         ...audit(candidate, explain ? diagnostics : undefined),
@@ -1250,6 +1388,12 @@ ${
       return issues;
     };
     const issues = review(content, true);
+    if (additions.length)
+      issues.unshift(
+        'New records ' +
+          additions.join(', ') +
+          ' arrived after drafting. Resolve the specific evidence gap using the new original material if justified. Correct outdated limitations, comparisons and conclusions. Retain a precise limit if the new sources are inadequate. Do not use lookup instructions.',
+      );
     ws.record(group, 'draft', content, issues, diagnostics);
     traceEvent('report.audit', {
       group,
@@ -1522,7 +1666,12 @@ ${
       issues.push('Computed change is missing or repeated: ' + figure.title);
   }
   for (const note of inserted) {
-    if (!comparisonInSection(manuscript, brief.sections, note))
+    if (
+      !comparisonInSection(manuscript, brief.sections, note) ||
+      !currentComparisons([note.section]).some(
+        (candidate) => candidate.text === note.text,
+      )
+    )
       issues.push('A calculated comparison is missing, misplaced or repeated.');
   }
   const notes = [

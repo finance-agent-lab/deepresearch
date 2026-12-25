@@ -492,7 +492,12 @@ export const proseInstructions = [
   'A digest, a summary missing that link, or an evasive repeated caveat is a material defect. On the first pass actively rewrite the exact weak paragraph on an editable line, preserving valid evidence and the user’s limits. When submitting edits or blockers you may leave unavailable excerpts empty and integration null. The confirmation pass must point to the corrected text. Never address these defects only in notes.',
 ].join(' ');
 
-function locate(fragment: string, candidates: number[], lines: string[]) {
+function locate(
+  fragment: string,
+  candidates: number[],
+  lines: string[],
+  preferred?: number,
+) {
   const excerpt = key(fragment);
   if (
     words(fragment).length < 5 ||
@@ -501,7 +506,12 @@ function locate(fragment: string, candidates: number[], lines: string[]) {
     emptyJudgment.test(excerpt)
   )
     return;
-  return candidates.find((n) => key(lines[n - 1]).includes(excerpt));
+  const matches = (n: number) => key(lines[n - 1]).includes(excerpt);
+  // A question and its answer can repeat a phrase. Honour the reviewer's
+  // actual interpretation line only if this chapter contains the span there.
+  if (preferred && candidates.includes(preferred) && matches(preferred))
+    return preferred;
+  return candidates.find(matches);
 }
 function overlap(first: string, second: string) {
   const a = proseKey(first),
@@ -563,8 +573,18 @@ export function auditProse(
       return { section: c.section, verified: false };
     }
     const { judgment, reason, challenge } = a.data;
-    const judgmentLine = locate(judgment, c.proseLines, lines);
-    const reasonLine = locate(reason, c.proseLines, lines);
+    const judgmentLine = locate(
+      judgment,
+      c.proseLines,
+      lines,
+      check.interpretationLine,
+    );
+    const reasonLine = locate(
+      reason,
+      c.proseLines,
+      lines,
+      check.interpretationLine,
+    );
     const challengeLine = locate(challenge, c.proseLines, lines);
     const claims = [judgment, reason, ...(challenge ? [challenge] : [])];
     const locations = [judgmentLine, reasonLine, challengeLine];

@@ -226,3 +226,21 @@ test('a segment amount is not labelled revenue by a separate net profit comparis
     [line.replace('[1]', '[1][2]')],
   );
 });
+
+test('unrelated variation is not negation and a proposed measurement is not an outcome', () => {
+  const records = [
+    source('The study didn’t analyse company-wide productivity.'),
+  ];
+  for (const line of [
+    '该研究分析了企业整体生产率，结果因行业而不同[1]。',
+    '受访员工来自不同国家，研究分析了企业整体生产率[1]。',
+  ])
+    assert.equal(causalFindings(line, records)[0]?.kind, 'measurement', line);
+  expectNone(records, [
+    '该研究拟于下阶段分析企业整体生产率[1]。',
+    '该研究计划分析企业整体生产率[1]。',
+    '未证实该研究分析了企业整体生产率[1]。',
+    '假如该研究分析了企业整体生产率，仍需核对样本[1]。',
+    '不能确认该研究分析了企业整体生产率[1]。',
+  ]);
+});

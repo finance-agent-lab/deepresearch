@@ -11,7 +11,12 @@ class APISearchAgent {
       input,
     );
     const { sources, answerStream } = prepareAnswer(
-      input,
+      {
+        ...input,
+        onReportSources(data) {
+          session.emit('data', { type: 'searchResults', data: [...data] });
+        },
+      },
       searchResults,
       widgetOutputs,
     );

@@ -358,6 +358,15 @@ const md = [
     : '未记录单独的研究设计，以下按实际提纲核对。',
   ...(trace.scope ? ['研究范围　' + cell(trace.scope)] : []),
   `${trace.resume ? '原始运行检索' : '执行检索'} ${trace.searches.length} 次，已写入 ${trace.completed.length}/${trace.groups} 组，独立审稿 ${trace.editorialPass ?? 0} 轮。终审记录${trace.finalReview ? '已保存' : '缺失'}。`,
+  ...(trace.pipeline?.reads
+    ? [
+        `原件读取 ${trace.pipeline.reads.attempts} 次，共享或命中缓存 ${trace.pipeline.reads.cached} 次，原件有选段或缩减 ${trace.pipeline.reads.reduced} 次，因存储上限未保留 ${trace.pipeline.reads.notRetained} 次。写作阶段重读成功 ${trace.pipeline.reads.reread} 次，新增 ${trace.pipeline.reads.added} 条证据，补查网络失败 ${trace.pipeline.reads.unavailable} 次。`,
+      ]
+    : []),
+  ...Object.entries(trace.pipeline?.context ?? {}).map(
+    ([stage, row]) =>
+      `${{ draft: '初稿', editor: '独立审稿', correction: '局部修订' }[stage]}共 ${row.calls} 次，编号证据使用 ${row.used} / ${row.full} 字符。仅计每轮选材，不含其他提示、重试或输出。`,
+  ),
   ...trace.locatorIssues.map(
     (r) => '- 行 ' + r.line + '　#' + r.id + '　' + r.problem,
   ),
@@ -487,8 +496,14 @@ const md = [
         trace.grounding.status === 'legacy'
           ? '生成时未记录逐来源复核，本次仅检查可定位的归因和引文问题。'
           : '共 ' +
-            trace.grounding.targets.length +
-            ' 个来源与物理页组合。每组抽取一处代表性主张。文字匹配只确认位置，仍须逐句核对证据是否支持推论。',
+            new Set(
+              trace.grounding.targets.map((t) => t.sourceIndex + '/' + t.page),
+            ).size +
+            ' 个来源与物理页组合，' +
+            trace.grounding.targets.filter((t) => t.focus).length +
+            ' 项定位到具体判断，' +
+            trace.grounding.targets.filter((t) => !t.focus).length +
+            ' 项抽取代表性主张。文字匹配只确认位置，仍须逐句核对证据是否支持推论。',
         trace.grounding.inference
           ? '归因复核涉及 ' +
             trace.grounding.inference.count +

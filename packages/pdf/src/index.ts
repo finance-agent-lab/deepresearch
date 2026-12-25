@@ -225,7 +225,12 @@ export async function parsePdf(bytes: Uint8Array, options: PdfOptions = {}) {
       throw new RangeError('Invalid PDF timeout');
   }
   const limit = bounded(options.maxPages, upload ? 1000 : 500);
-  const maxChars = bounded(options.maxChars, upload ? 2500000 : 900000);
+  // An explicit long-document read can use the upload character allowance.
+  // Retain the smaller default, byte, page and time caps for web sources.
+  const maxChars = bounded(
+    options.maxChars ?? (upload ? 2500000 : 900000),
+    2500000,
+  );
   if (!hasPdfHeader(bytes)) throw new Error('Missing PDF signature');
   if (bytes.length > (upload ? 64 : 20) * 1024 * 1024)
     throw new Error('PDF too large');

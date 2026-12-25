@@ -232,3 +232,108 @@ test('denials and targets cannot by themselves certify completed work', () => {
     [],
   );
 });
+
+const excerpt = (content) => ({
+  content,
+  metadata: { evidenceType: 'excerpt' },
+});
+test('delivery, acceptance and contracting are separate events of the named actor', () => {
+  const review = (source, claim) =>
+    citationReview(claim + '[1]。', [excerpt(source)]);
+  const delivered = '甲公司中标后已完成设备交付，尚未通过验收。';
+  assert.deepEqual(review(delivered, '甲公司已完成交付').issues, []);
+  for (const source of [
+    delivered,
+    '甲公司中标后未通过验收。',
+    '甲公司已交付，计划下月通过验收。',
+    '甲公司已完成交付。乙公司已通过验收。',
+    '甲公司已通过验收的说法尚未得到证实。',
+    '该公告未证实甲公司已通过验收。',
+  ])
+    assert.ok(review(source, '甲公司已通过验收').issues.length, source);
+  assert.deepEqual(
+    review(delivered + '甲公司随后通过验收。', '甲公司已通过验收').issues,
+    [],
+  );
+  for (const split of ['，', '。', '。\n[网页 第 2 段]\n']) {
+    const source =
+      '[网页 第 1 段]\n甲公司中标后尚未签署合同' + split + '乙公司已签署合同。';
+    assert.ok(review(source, '甲公司已签署合同').issues.length, source);
+    assert.deepEqual(review(source, '乙公司已签署合同').issues, []);
+  }
+  for (const phrase of [
+    '甲公司已通过验收的说法尚未得到证实',
+    '原文未证实甲公司已通过验收',
+    '甲公司已签署合同的说法有待核实',
+    '如果甲公司已完成交付，仍需核对验收安排',
+  ]) {
+    assert.deepEqual(review(delivered, phrase).issues, [], phrase);
+    assert.deepEqual(citationReview(phrase + '。', []).issues, [], phrase);
+  }
+});
+
+test('a second material observation on one page needs its own matching claim and status quote', () => {
+  const delivery = '甲公司已完成设备交付。';
+  const acceptance = '甲公司随后通过验收。';
+  const records = [excerpt(delivery + acceptance)];
+  const first = { id: 1, line: 1, claim: '甲公司已完成交付', quote: delivery };
+  for (const sep of ['[1]。\n', '[1]。', '，']) {
+    const body = '甲公司已完成交付' + sep + '甲公司已通过验收[1]。';
+    const audit = citationReview(body, records);
+    assert.equal(audit.targets.length, 2, body);
+    const second = {
+      id: 2,
+      line: sep.includes('\n') ? 2 : 1,
+      claim: '甲公司已通过验收',
+      quote: acceptance,
+    };
+    assert.deepEqual(audit.verify([first, second]), [], body);
+    assert.ok(audit.verify([first]).length, 'legacy page-level check');
+    assert.ok(
+      audit.verify([first, { ...second, quote: delivery }]).length,
+      body,
+    );
+    assert.ok(
+      audit.verify([first, { ...second, claim: first.claim }]).length,
+      body,
+    );
+  }
+  const same = '甲公司已完成交付[1]。';
+  assert.equal(citationReview(same + same, records).targets.length, 1);
+  const local = citationReview('甲公司已完成交付[1]，甲公司已通过验收[2]。', [
+    excerpt(delivery),
+    excerpt(acceptance),
+  ]);
+  assert.deepEqual(
+    local.verify([
+      first,
+      { id: 2, line: 1, claim: '甲公司已通过验收', quote: acceptance },
+    ]),
+    [],
+  );
+});
+
+test('focus follows each research observation, without spending a target on an identical source sentence', () => {
+  const source = excerpt('东区有两个观测点。西区的观测未完成。');
+  const report =
+    '研究发现东区有两个观测点[1]。研究指出西区的观测还没完成[1]。东区有两个观测点[1]。';
+  const audit = citationReview(report, [source]);
+  assert.deepEqual(
+    audit.targets.map((t) => t.focus.sentence),
+    [1, 2],
+  );
+  const check = {
+    id: 1,
+    line: 1,
+    claim: '东区有两个观测点',
+    quote: '东区有两个观测点。',
+  };
+  const second = {
+    id: 2,
+    line: 1,
+    claim: '西区的观测还没完成',
+    quote: '西区的观测未完成。',
+  };
+  assert.deepEqual(audit.verify([check, second]), []);
+  assert.ok(audit.verify([check, { ...check, id: 2 }]).length);
+});

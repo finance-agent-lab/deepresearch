@@ -175,7 +175,18 @@ test('a failed quote in the seventh round clears the stale earlier passage only 
         return { coverage };
       }
       return {
-        coverage: [coverage[0], { ...coverage[1], quote: original }],
+        // Each batch resolves a distinct primary observation. Otherwise the
+        // research loop correctly stops before the seventh round.
+        coverage: [
+          rounds <= 2
+            ? coverage[0]
+            : {
+                ...coverage[0],
+                sourceIndex: rounds,
+                quote: '同口径核验对照原始记录' + rounds,
+              },
+          { ...coverage[1], quote: original },
+        ],
         queries: ['样本复核 ' + rounds],
       };
     },
@@ -196,7 +207,7 @@ test('a failed quote in the seventh round clears the stale earlier passage only 
     async () => {
       rounds++;
       const source = sources[rounds - 1] ?? {
-        content: '补充样本' + rounds,
+        content: '同口径核验对照原始记录' + rounds,
         metadata: {
           url: 'https://example.org/' + rounds,
           evidenceType: 'excerpt',

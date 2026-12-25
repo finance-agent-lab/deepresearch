@@ -558,6 +558,7 @@ export function selectExcerpt(
   question: string,
   maxChars: number,
   quoted?: (text: string) => boolean,
+  onOmission?: () => void,
 ) {
   const terms = queryTerms(question);
   const topics = investorTopics(question, content);
@@ -593,7 +594,11 @@ export function selectExcerpt(
   function flush() {
     const text = buffer.trim();
     buffer = '';
-    if (!text || text.length > maxChars) return;
+    if (!text) return;
+    if (text.length > maxChars) {
+      onOmission?.();
+      return;
+    }
     const key = page + '\n' + review + '\n' + text;
     if (seen.has(key)) return;
     seen.add(key);
@@ -856,9 +861,10 @@ export function selectExcerpt(
   if (cash && cashFlow.test(question)) preferred.add(cash);
   const answer = highlights.get('answer');
   if (answer) preferred.add(answer);
+  const cited = new Set<Passage>();
   if (quoted) {
     for (const passage of passages)
-      if (quoted(passage.text)) preferred.add(passage);
+      if (quoted(passage.text)) cited.add(passage);
   }
   const selected = new Set<Passage>();
   const size = (p: Passage) => p.text.length + p.location.length + 3;
@@ -866,6 +872,7 @@ export function selectExcerpt(
   for (const part of fits ? summary : outcomes) preferred.add(part);
   for (const passage of passages.sort(
     (a, b) =>
+      Number(cited.has(b)) - Number(cited.has(a)) ||
       Number(preferred.has(b)) - Number(preferred.has(a)) ||
       Number(methods.has(b)) - Number(methods.has(a)) ||
       b.score - a.score ||
@@ -884,6 +891,7 @@ export function selectExcerpt(
     remaining -= cost;
     for (const part of group) selected.add(part);
   }
+  if (selected.size < passages.length) onOmission?.();
   const text = [...selected]
     .sort((a, b) => a.order - b.order)
     .map(({ location, text }) => location + '\n' + text)
@@ -891,54 +899,108 @@ export function selectExcerpt(
   return [table, text].filter(Boolean).join('\n\n');
 }
 
-type PageReader = (url: string) => Promise<{
+export type OriginalPage = {
   title: string;
   content: string;
   publishedDate?: string;
   pdf?: PdfSummary;
-}>;
+};
+
+export type PageReader = (url: string) => Promise<OriginalPage>;
+type Failure = (
+  reason: 'unavailable' | 'blocked' | 'empty' | 'timeout',
+) => void;
+
+// Only a completed scan with an accounted-for set of blank pages can tell
+// the audit which *other* native pages are eligible for per-page checks.
+function pdfExcludedPages(pdf?: PdfSummary) {
+  if (
+    !pdf ||
+    pdf.truncated ||
+    pdf.errors.length ||
+    !Number.isSafeInteger(pdf.totalPages) ||
+    pdf.totalPages < 1 ||
+    pdf.scannedPages !== pdf.totalPages ||
+    pdf.readablePages + new Set(pdf.emptyPages).size !== pdf.totalPages ||
+    !Array.isArray(pdf.damagedPages) ||
+    !Array.isArray(pdf.ocr)
+  )
+    return;
+  const pages = [
+    ...pdf.emptyPages,
+    ...pdf.damagedPages,
+    ...pdf.ocr.map((item) => item.page),
+    ...(pdf.vision ?? [])
+      .filter((item) => item.status !== 'ok' && item.status !== 'blank')
+      .map((item) => item.page),
+  ];
+  if (
+    !pages.length ||
+    pages.some((n) => !Number.isSafeInteger(n) || n < 1 || n > pdf.totalPages)
+  )
+    return;
+  return [...new Set(pages)].sort((a, b) => a - b);
+}
+
+export function excerptFromPage(
+  source: Chunk,
+  page: OriginalPage,
+  limit: number,
+  question = '',
+  failed?: Failure,
+): Chunk | undefined {
+  // A successful HTTP response can still be a challenge or consent page.
+  if (
+    /^(?:just a moment|access denied|verify (?:that )?you are human|attention required!.*cloudflare|安全验证|访问验证|请完成安全验证|验证码验证)/i.test(
+      page.title.trim(),
+    ) ||
+    /(?:enable javascript and cookies to continue|checking your browser before accessing|请拖动滑块完成验证)/i.test(
+      page.content.slice(0, 600),
+    )
+  ) {
+    failed?.('blocked');
+    return;
+  }
+  // Location headers consume budget too. Even a source shorter than
+  // the limit can lose a complete passage once those headers are attached.
+  let reduced = page.content.length > limit;
+  const content = selectExcerpt(
+    page.content,
+    question || source.metadata.query || '',
+    limit,
+    undefined,
+    () => {
+      reduced = true;
+    },
+  );
+  if (content) {
+    return {
+      content,
+      metadata: {
+        ...source.metadata,
+        title: page.title.trim().slice(0, 300) || source.metadata.title,
+        evidenceType: 'excerpt',
+        excerptReduced: reduced || undefined,
+        pdfPartial: pdfPartial(page.pdf),
+        pdfExcludedPages: pdfExcludedPages(page.pdf),
+        publishedDate:
+          publicationDate(page.publishedDate) ?? source.metadata.publishedDate,
+      },
+    };
+  }
+  failed?.('empty');
+}
 
 export async function readEvidence(
   source: Chunk,
   read: PageReader,
   limit: number,
   question = '',
-  failed?: (reason: 'unavailable' | 'blocked' | 'empty' | 'timeout') => void,
+  failed?: Failure,
 ): Promise<Chunk | undefined> {
   try {
     const page = await read(source.metadata.url);
-    // A successful HTTP response can still be a challenge or consent page.
-    if (
-      /^(?:just a moment|access denied|verify (?:that )?you are human|attention required!.*cloudflare|安全验证|访问验证|请完成安全验证|验证码验证)/i.test(
-        page.title.trim(),
-      ) ||
-      /(?:enable javascript and cookies to continue|checking your browser before accessing|请拖动滑块完成验证)/i.test(
-        page.content.slice(0, 600),
-      )
-    ) {
-      failed?.('blocked');
-      return;
-    }
-    const content = selectExcerpt(
-      page.content,
-      question || source.metadata.query || '',
-      limit,
-    );
-    if (content) {
-      return {
-        content,
-        metadata: {
-          ...source.metadata,
-          title: page.title.trim().slice(0, 300) || source.metadata.title,
-          evidenceType: 'excerpt',
-          pdfPartial: pdfPartial(page.pdf),
-          publishedDate:
-            publicationDate(page.publishedDate) ??
-            source.metadata.publishedDate,
-        },
-      };
-    }
-    failed?.('empty');
+    return excerptFromPage(source, page, limit, question, failed);
   } catch (error) {
     // Node wraps the page's AbortSignal.timeout() in a stream AbortError.
     // A caller cancellation or model failure still ends the entire operation.

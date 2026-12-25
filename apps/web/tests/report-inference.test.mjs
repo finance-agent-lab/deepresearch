@@ -69,6 +69,9 @@ test('risk selection covers causal assertions and conditional decisions without 
     'The acquisition caused margins to rise [1] (PDF p. 4).',
     '模型输出导致的错判是否有所改善？',
     '不能证明成本下降。',
+    '不能认定新增产线盈利。',
+    '不应据此下调对新项目回报的判断。',
+    '无法确认企业整体生产率有所提升。',
     '已保护的内容导致误判。',
     '```',
     'the acquisition led to record profits',
@@ -261,4 +264,24 @@ test('a local causal correction cannot replace a neighboring paragraph, heading 
     run('## 标题'),
     (e) => e.stage === 'report.editor.corrections',
   );
+});
+
+test('an asserted measured outcome is selected even without a connective while a denied outcome is not', () => {
+  const report = [
+    '不同地区的结果不同，该研究分析了企业整体生产率[1]。',
+    '该研究未分析企业整体生产率[1]。',
+    '该研究拟于下阶段分析企业整体生产率[1]。',
+    '不能确认该研究分析了企业整体生产率[1]。',
+    '是否分析了公司整体生产率[1]？',
+    '如果该研究分析了企业整体生产率，需核查方法[1]。',
+  ].join('\n');
+  const selected = inferenceScope(
+    [src('The study did not analyse company-wide productivity.')],
+    [],
+  ).select(report);
+  assert.deepEqual(
+    selected.map((t) => t.line),
+    [1],
+  );
+  assert.deepEqual(selected[0].evidence, ['1.1']);
 });

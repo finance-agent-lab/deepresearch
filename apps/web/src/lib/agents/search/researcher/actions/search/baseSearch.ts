@@ -5,6 +5,7 @@ import type SessionManager from '@/lib/session';
 import type { Chunk, ResearchBlock, ResearchBlockSubStep } from '@/lib/types';
 import type { SearchAgentConfig } from '../../../types';
 import Scraper from '@/lib/scraper';
+import { readingStatus, readReportEvidence } from './originals.ts';
 import {
   createDispatchFilter,
   statisticalReadingQuery,
@@ -112,7 +113,32 @@ export async function executeSearch(input: SearchInput): Promise<Chunk[]> {
       if (isWebUrl(item.metadata.url)) known.add(sourceKey(item.metadata.url));
     }
   }
-  const found = mixSources(groups, readLimit * 2, known, report);
+  const retain = report && mode === 'quality';
+  const cached = new Set<string>();
+  const eligible = retain
+    ? groups.map((group) =>
+        group.filter((item) => {
+          const status = readingStatus(input.session, item);
+          if (status === 'skip') return false;
+          const key = sourceKey(item.metadata.url);
+          if (status === 'cached') cached.add(key);
+          if (status !== 'new') known.delete(key);
+          return true;
+        }),
+      )
+    : groups;
+  // A cached reread costs no download and may yield no new passages. Do not
+  // let it crowd out the original number of fallback URL candidates.
+  let fresh = 0;
+  const found = mixSources(
+    eligible,
+    readLimit * 2 + cached.size,
+    known,
+    report,
+  ).filter(
+    (item) =>
+      cached.has(sourceKey(item.metadata.url)) || ++fresh <= readLimit * 2,
+  );
   record({ id: crypto.randomUUID(), type: 'search_results', reading: found });
   traceEvent('search.selected', {
     batchId,
@@ -124,11 +150,13 @@ export async function executeSearch(input: SearchInput): Promise<Chunk[]> {
   const excerpts: Chunk[] = [];
   const duplicate = createDispatchFilter();
   let cursor = 0;
-  // Read at most two waves. Handle page-level failures without inventing a
-  // replacement for the failed document or returning a search summary.
+  // Keep refilling empty report slots within the same bounded candidate pool.
+  // A failure in the second wave does not exhaust the remaining candidates.
   for (
     let wave = 1;
-    wave <= 2 && cursor < found.length && excerpts.length < readLimit;
+    (retain || wave <= 2) &&
+    cursor < found.length &&
+    excerpts.length < readLimit;
     wave++
   ) {
     const targets = found.slice(cursor, cursor + readLimit - excerpts.length);
@@ -141,15 +169,21 @@ export async function executeSearch(input: SearchInput): Promise<Chunk[]> {
         const readingQuery = prior.length
           ? statisticalReadingQuery(item.metadata, prior)
           : item.metadata.query;
-        const result = await readEvidence(
-          item,
-          (url) => Scraper.scrape(url, input.session),
-          budget,
-          readingQuery,
-          (failure) => {
-            reason = failure;
-          },
-        );
+        const read = (url: string) =>
+          Scraper.scrape(url, input.session, retain);
+        const failed = (failure: string) => {
+          reason = failure;
+        };
+        const result = retain
+          ? await readReportEvidence(
+              input.session,
+              item,
+              read,
+              budget,
+              readingQuery,
+              failed,
+            )
+          : await readEvidence(item, read, budget, readingQuery, failed);
         return {
           item,
           result,
@@ -164,7 +198,7 @@ export async function executeSearch(input: SearchInput): Promise<Chunk[]> {
     for (const { item, result, reason, readingQuery, durationMs } of reads) {
       const skip =
         report && result
-          ? (unusablePage(result) ??
+          ? ((retain ? undefined : unusablePage(result)) ??
             (duplicate(result) ? 'duplicate' : undefined))
           : reason;
       traceEvent('search.evidence', {
@@ -176,7 +210,9 @@ export async function executeSearch(input: SearchInput): Promise<Chunk[]> {
         // query. Record the exact local input so replays select the same rows.
         ...(readingQuery !== item.metadata.query && { readingQuery }),
         durationMs,
+        cached: cached.has(sourceKey(item.metadata.url)),
         maxChars: budget,
+        excerptCharacters: result?.content.length,
         reason: skip,
         result: skip ? undefined : result,
       });
@@ -186,6 +222,7 @@ export async function executeSearch(input: SearchInput): Promise<Chunk[]> {
   traceEvent('search.batch.end', {
     batchId,
     attempted: cursor,
+    remainingCandidates: found.length - cursor,
     readable: excerpts.length,
     durationMs: Date.now() - started,
   });

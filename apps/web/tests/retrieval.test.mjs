@@ -5,6 +5,10 @@ import { addAbortSignal, PassThrough } from 'node:stream';
 import { timeouts } from '../src/lib/config/timeouts.ts';
 import SessionManager from '../src/lib/session.ts';
 import {
+  clearOriginals,
+  rereadEvidence,
+} from '../src/lib/agents/search/researcher/actions/search/originals.ts';
+import {
   mixSources,
   rankSnippets,
   readEvidence,
@@ -14,14 +18,18 @@ import {
 
 // Resolve the same application modules as Next.js, but stub the configured
 // search endpoint so this test never reads the user's configuration.
+const traceStub =
+  'export const captured = []; export const traceEvent = (name,data) => captured.push({name,data});';
 const hooks = registerHooks({
   resolve(specifier, context, next) {
     if (context.parentURL?.endsWith('/scraper.ts?deadline')) {
       const stub = {
-        './pdfSource':
-          'export const downloadSource = async url => ({url, pdf:true, bytes:Buffer.alloc(1)})',
-        '@vane/pdf':
-          'export const pdfErrorReason = () => "stub", extractPdfText = async (_, options) => options',
+        '@/lib/trace': traceStub,
+        './pdfSource': `export const downloadSource = async url => url.pathname.endsWith('.csv')
+            ? {url, pdf:false, contentType:'text/csv', bytes:Buffer.from('monthly,123\\n'.repeat(34000)+'private-tail,987')}
+            : {url, pdf:true, bytes:Buffer.alloc(1)};`,
+        '@vane/pdf': `export const pdfErrorReason = () => "stub", extractPdfText = async (_, options) =>
+            ({...options,title:'private-title',content:'private-text',pdf:{truncated:'pages',scannedPages:500,totalPages:580}});`,
       }[specifier];
       if (stub)
         return next(
@@ -54,6 +62,9 @@ const { default: Scraper, extractHtmlSource } =
   await import('../src/lib/scraper.ts');
 const { default: deadlineScraper } =
   await import('../src/lib/scraper.ts?deadline');
+const { captured } = await import(
+  'data:text/javascript,' + encodeURIComponent(traceStub)
+);
 const { searchSearxng } = await import('../src/lib/searxng.ts');
 const { executeSearch } =
   await import('../src/lib/agents/search/researcher/actions/search/baseSearch.ts');
@@ -68,6 +79,27 @@ test('web downloads, PDF parsing and PDF vision receive their own configured dea
   assert.equal(timeout.mock.calls[0].arguments[0], limits.page);
   assert.equal(options.timeoutMs, limits.webPdf);
   assert.equal(options.visionTimeoutMs, limits.vision);
+  assert.equal(options.maxChars, undefined);
+  const long = await deadlineScraper.scrape(
+    'https://test.invalid/long.pdf',
+    {},
+    true,
+  );
+  assert.equal(long.maxChars, 2_500_000);
+  assert.equal(long.profile, undefined);
+  assert.equal(long.timeoutMs, limits.webPdf);
+  const csv = await deadlineScraper.scrape('https://test.invalid/table.csv');
+  assert.ok(csv.content.indexOf('private-tail') > 360000);
+  const documents = captured
+    .filter((e) => e.name === 'scrape.document')
+    .map((e) => e.data);
+  assert.deepEqual(documents[1].unscannedPages, { from: 501, to: 580 });
+  assert.equal(documents[1].pdf.truncated, 'pages');
+  assert.equal(documents[2].characters, csv.content.length);
+  assert.doesNotMatch(
+    JSON.stringify(captured),
+    /private-title|private-tail|private-text|monthly/,
+  );
 });
 
 test('a longer SearXNG window is isolated per query and preserves caller cancellation', async (t) => {
@@ -775,4 +807,285 @@ test('references with more repeated query terms cannot displace an intact study 
   assert.ok(selected.includes('Outcomes were compared'));
   assert.ok(selected.includes('difference for the controls'));
   assert.ok(selected.length <= 1700);
+});
+
+test('long articles retain the tail and quality searches reopen a different paragraph without downloading it twice', async (t) => {
+  const url = 'https://example.org/paper';
+  const blocks = Array.from(
+    { length: 800 },
+    (_, i) =>
+      '<p>Enrollment methods ' +
+      i +
+      '. ' +
+      'Participants received questionnaires. '.repeat(13) +
+      '</p>',
+  );
+  const paper = extractHtmlSource(
+    '<main>' +
+      blocks.join('') +
+      '<p>Late attrition measured at 84.2 percent.</p></main>',
+    url,
+  );
+  assert.ok(paper.content.indexOf('Late attrition') > 360000);
+  t.mock.method(globalThis, 'fetch', async () =>
+    Response.json({ results: [hit(url)] }),
+  );
+  const read = t.mock.method(Scraper, 'scrape', async () => paper);
+  const task = { ...input(), mode: 'quality' };
+  const search = (q) => executeSearch({ ...task, queries: [q] });
+  const [first] = await search('Enrollment');
+  assert.equal(first.metadata.excerptReduced, true);
+  assert.doesNotMatch(first.content, /Late attrition/);
+  assert.equal(read.mock.calls[0].arguments[2], true);
+  const [second] = await search('Late attrition');
+  assert.match(second.content, /Late attrition measured at 84\.2/);
+  assert.equal(second.metadata.query, 'Late attrition');
+  assert.deepEqual(await search('Late attrition'), []);
+  assert.equal(read.mock.callCount(), 1);
+  assert.doesNotMatch(
+    JSON.stringify(task.session.getAllBlocks()),
+    /Late attrition measured at 84\.2/,
+  );
+  assert.equal(
+    rereadEvidence(input().session, first, 'Late attrition'),
+    undefined,
+  );
+  const local = rereadEvidence(task.session, first, 'Late attrition');
+  assert.match(local.content, /Late attrition measured at 84\.2/);
+  assert.ok(local.content.length <= 4000);
+  assert.equal(read.mock.callCount(), 1);
+  task.session.emit('end', {});
+  assert.equal(
+    rereadEvidence(task.session, first, 'Late attrition'),
+    undefined,
+  );
+});
+
+test('explicit links and search share the same task-local original even while the first read is pending', async (t) => {
+  const url = 'https://example.org/paper.pdf';
+  const content = [
+    ...Array.from(
+      { length: 20 },
+      (_, i) =>
+        '[PDF 第 ' +
+        (i + 1) +
+        ' 页]\nEnrollment methods ' +
+        i +
+        '. ' +
+        'Participants received questionnaires. '.repeat(13),
+    ),
+    '[PDF 第 21 页]\nLate attrition measured at 84.2 percent.',
+    '[PDF 第 22 页]\n[OCR 待核]\nUnclear transcript 2397',
+  ].join('\n\n');
+  t.mock.method(globalThis, 'fetch', async () =>
+    Response.json({ results: [hit(url)] }),
+  );
+  let finish;
+  const read = t.mock.method(
+    Scraper,
+    'scrape',
+    () =>
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+  );
+  const task = { ...input(), mode: 'quality', question: 'Enrollment' };
+  const explicit = scrapeURL.execute({ urls: [url] }, task);
+  const search = executeSearch({ ...task, queries: ['Late attrition'] });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(read.mock.callCount(), 1);
+  finish({ title: 'Study', content });
+  const first = (await explicit).results[0];
+  const second = (await search)[0];
+  assert.doesNotMatch(first.content, /84\.2/);
+  assert.match(
+    second.content,
+    /\[PDF 第 21 页\]\nLate attrition measured at 84\.2/,
+  );
+  const source = { ...first, metadata: { ...first.metadata, page: 1 } };
+  const target = rereadEvidence(task.session, source, 'Late attrition', 800);
+  assert.match(target.content, /\[PDF 第 21 页\]\nLate attrition/);
+  assert.equal(target.metadata.page, undefined);
+  assert.equal(source.metadata.page, 1);
+  assert.doesNotMatch(target.content, /2397/);
+  assert.equal(
+    rereadEvidence(
+      task.session,
+      { ...source, metadata: { ...source.metadata, method: 'ocr' } },
+      'Late attrition',
+    ),
+    undefined,
+  );
+  assert.equal(rereadEvidence(task.session, source, '', 800), undefined);
+  assert.equal(read.mock.callCount(), 1);
+  clearOriginals(task.session);
+  assert.equal(
+    rereadEvidence(task.session, source, 'Late attrition'),
+    undefined,
+  );
+});
+
+test('a quality report exhausts fallback candidates after a second failure and retries only inaccessible pages once', async (t) => {
+  const url = (n) => 'https://example.org/read/' + n;
+  t.mock.method(globalThis, 'fetch', async (req) =>
+    Response.json({
+      results:
+        req.searchParams.get('q') === 'measured'
+          ? Array.from({ length: 15 }, (_, i) => hit(url(i), 'Report ' + i))
+          : [hit(url(5)), hit(url(6))],
+    }),
+  );
+  const counts = new Map();
+  const read = t.mock.method(Scraper, 'scrape', async (target) => {
+    const times = (counts.get(target) ?? 0) + 1;
+    counts.set(target, times);
+    if (target === url(5) && times === 1)
+      throw new DOMException('late', 'TimeoutError');
+    if (target === url(6)) return { title: '', content: '' };
+    return {
+      title: 'Original',
+      content:
+        'The measured amount was ' +
+        (50 + Number(target.split('/').at(-1))) +
+        ' percent.',
+    };
+  });
+  const task = { ...input(), mode: 'quality' };
+  const search = (q) => executeSearch({ ...task, queries: [q] });
+  const records = await search('measured');
+  assert.equal(records.length, 6);
+  assert.equal(read.mock.callCount(), 8);
+  assert.equal(records.at(-1).metadata.url, url(7));
+  assert.equal((await search('amount'))[0].metadata.url, url(5));
+  assert.deepEqual(await search('percent'), []);
+  assert.equal(counts.get(url(5)), 2);
+  assert.equal(counts.get(url(6)), 2);
+  assert.equal(read.mock.callCount(), 10);
+  task.session.emit('error', {});
+  assert.equal(
+    rereadEvidence(task.session, records[0], 'observations'),
+    undefined,
+  );
+});
+
+test('unreadable pages do not grow the quality download budget and non-report reads retain no original', async (t) => {
+  t.mock.method(globalThis, 'fetch', async () =>
+    Response.json({
+      results: Array.from({ length: 30 }, (_, i) =>
+        hit('https://example.org/' + i),
+      ),
+    }),
+  );
+  const read = t.mock.method(Scraper, 'scrape', async () => ({
+    title: 'Just a moment...',
+    content: 'challenge',
+  }));
+  assert.deepEqual(await executeSearch({ ...input(), mode: 'quality' }), []);
+  assert.equal(read.mock.callCount(), 12);
+  read.mock.mockImplementation(async () => ({
+    title: 'Record',
+    content: 'Measured quantity 112.',
+  }));
+  const task = { ...input(), mode: 'quality', report: false };
+  const [record] = await executeSearch(task);
+  assert.equal(rereadEvidence(task.session, record, 'quantity'), undefined);
+});
+
+test('a complete web PDF scan scopes known omissions without declaring a truncated document complete', async () => {
+  const source = snippets('results', [
+    hit('https://example.org/results.pdf'),
+  ])[0];
+  const base = {
+    totalPages: 6,
+    scannedPages: 6,
+    readablePages: 5,
+    errors: [],
+    emptyPages: [1],
+    damagedPages: [3],
+    ocr: [{ page: 3, status: 'ok' }],
+    vision: [{ page: 4, status: 'limit' }],
+  };
+  const read = (pdf) =>
+    readEvidence(
+      source,
+      async () => ({
+        title: 'Results',
+        content: '[PDF 第 5 页]\nResults for 2025',
+        pdf,
+      }),
+      4000,
+    );
+  const article = await read(base);
+  assert.equal(article.metadata.pdfPartial, true);
+  assert.deepEqual(article.metadata.pdfExcludedPages, [1, 3, 4]);
+  for (const patch of [
+    { truncated: 'characters' },
+    { scannedPages: 5 },
+    { errors: [{ page: 2, reason: 'timeout' }] },
+    { readablePages: 4 },
+    { emptyPages: [0] },
+  ]) {
+    const item = await read({ ...base, ...patch });
+    assert.equal(item.metadata.pdfPartial, true);
+    assert.equal(item.metadata.pdfExcludedPages, undefined);
+  }
+});
+
+test('a previously unrelated page can answer a new question without another download', async (t) => {
+  const url = 'https://example.org/record';
+  t.mock.method(globalThis, 'fetch', async () =>
+    Response.json({ results: [hit(url)] }),
+  );
+  const read = t.mock.method(Scraper, 'scrape', async () => ({
+    title: 'Original',
+    content: 'The measured amount was 50 percent.',
+  }));
+  const task = { ...input(), mode: 'quality' };
+  const search = (q) => executeSearch({ ...task, queries: [q] });
+  assert.deepEqual(await search('geothermal'), []);
+  const recovered = await search('amount');
+  assert.equal(recovered[0].metadata.url, url);
+  assert.deepEqual(await search('measured'), []);
+  assert.equal(read.mock.callCount(), 1);
+});
+
+test('quality extraction preserves a visible qualification inside an article when readability excludes its CSS class', () => {
+  const note = '退出试验的街区并未纳入对照，缺失比例为27%。';
+  const html =
+    '<main><article><h1>降温实验</h1><p>' +
+    '每个监测站对照温度，每天记录相应温度，监测显示部分样本温度较低。'.repeat(
+      80,
+    ) +
+    '</p><section class="sidebar"><p>' +
+    note +
+    '</p></section>' +
+    '<script>fake1</script><p style="display: none;">fake2</p>' +
+    '<div style="visibility:hidden">fake3</div><nav>fake4</nav></article></main>';
+  const { content } = extractHtmlSource(
+    html,
+    'https://example.org/paper',
+    true,
+  );
+  assert.equal(content.split(note).length, 2);
+  assert.doesNotMatch(content, /fake/);
+});
+
+test('physical location labels count toward the selection budget and omissions are visible even for short originals', async () => {
+  const item = {
+    metadata: { title: '热暴露', url: 'https://example.org/heat' },
+    content: '',
+  };
+  const content = '路面观测。'.repeat(110) + '\n' + '风速限制。'.repeat(30);
+  const read = async () => ({ title: '热暴露', content });
+  const short = await readEvidence(item, read, content.length + 1, '路面观测');
+  assert.ok(!short.content.includes('风速限制'));
+  assert.equal(short.metadata.excerptReduced, true);
+  const full = await readEvidence(
+    short,
+    read,
+    content.length + 100,
+    '风速限制',
+  );
+  assert.ok(full.content.includes('风速限制'));
+  assert.ok(!full.metadata.excerptReduced);
 });
