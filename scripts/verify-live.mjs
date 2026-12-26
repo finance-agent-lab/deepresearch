@@ -202,7 +202,7 @@ async function web(deepResearch) {
 }
 
 async function bridge() {
-  // The question, filenames, first pages and first-round search omit the answer.
+  // The lookup depends on joining an identifier across two intact documents.
   const records = Array.from(
     { length: 950 },
     (_, i) => 'BX' + String(1200 + i) + ' | Z' + String(3400 + i),
@@ -273,11 +273,13 @@ async function bridge() {
   }
   const parent = supportingFile('LUMEN-7342', files[0]);
   const joined = supportingFile('ORCHID-5179', files[1]);
-  assert.ok(joined.metadata.retrievalHop >= 2 && parent.metadata.key);
-  assert.equal(joined.metadata.retrievalParent, parent.metadata.key);
+  for (const s of [parent, joined])
+    assert.equal(s.metadata.retrievalMethod, 'original');
+  assert.notEqual(parent.metadata.fileId, joined.metadata.fileId);
+  assert.equal(joined.content.trim(), records.join('\n'));
   await pass('Cross-file evidence', {
     trace: res.headers.get('x-vane-trace-id'),
-    hop: joined.metadata.retrievalHop,
+    originals: 2,
   });
 }
 
@@ -333,10 +335,13 @@ async function audit() {
     const event = (name) =>
       events.filter((e) => e.name === name).map((e) => e.data);
     const finish = event('report.research.end').at(-1);
-    if (run.route === 'chat')
-      assert.ok(
-        event('upload.retrieval.hop').some((h) => h.accepted.length > 0),
-      );
+    if (run.route === 'chat') {
+      assert.equal(event('research.intent').length, 1);
+      assert.equal(event('research.intent')[0].policy, 'local');
+      assert.equal(event('search.candidates').length, 0);
+      assert.ok(event('research.stop').at(-1)?.readable >= 2);
+      assert.deepEqual(event('answer.audit').at(-1)?.issues, []);
+    }
     const isReport = !!event('report.research.start').length;
     if (isReport) {
       assert.ok(finish && event('report.gaps').length);

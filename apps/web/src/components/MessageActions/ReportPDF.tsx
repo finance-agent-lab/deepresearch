@@ -1,4 +1,5 @@
 import type { Section } from '@/lib/hooks/useChat';
+import { isReportSection } from './ReportMarkdown';
 import { useState } from 'react';
 import { FileDown, LoaderCircle } from 'lucide-react';
 import { toast } from 'sonner';
@@ -12,13 +13,11 @@ export default function ReportPDF({
   menu?: boolean;
 }) {
   const [busy, setBusy] = useState(false);
-  if (
-    !section ||
-    section.message.status !== 'completed' ||
-    !section.parsedTextBlocks.length
-  )
-    return null;
+  if (!section || !isReportSection(section)) return null;
   const { messageId, chatId } = section.message;
+  const digest = section.message.responseBlocks.find(
+    (b) => b.type === 'reportReview',
+  )?.digest;
   const title = reportTitle(section.parsedTextBlocks.join('\n'));
   async function download() {
     setBusy(true);
@@ -26,8 +25,25 @@ export default function ReportPDF({
       const res = await fetch('/api/report', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ chatId, messageId }),
+        body: JSON.stringify({ chatId, messageId, digest }),
       });
+      if (res.status === 422) {
+        const reason = res.headers
+          .get('content-type')
+          ?.includes('application/json')
+          ? (await res.json()).code
+          : undefined;
+        toast.error(
+          reason === 'INVALID_CHART'
+            ? '报告中的图表未通过核验，无法导出完整 PDF。'
+            : '报告正文或来源与终审版本不符，无法导出。',
+        );
+        return;
+      }
+      if (res.status === 413) {
+        toast.error('报告超出 PDF 排版上限，请导出完整 Markdown。');
+        return;
+      }
       if (
         !res.ok ||
         !res.headers.get('content-type')?.includes('application/pdf')

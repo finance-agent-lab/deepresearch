@@ -1,18 +1,19 @@
 import { z } from 'zod';
-import { sourcePolicy } from '@/lib/prompts/search/report';
+import { checkedLinks } from '../errors.ts';
+import { reportBudget } from '../reportBudget.ts';
+import {
+  originalReader,
+  originalRecords,
+  originalVersion,
+} from '../sourceWindows.ts';
 import { getResearcherPrompt } from '@/lib/prompts/search/researcher';
 import { traceEvent } from '@/lib/trace';
 import type SessionManager from '@/lib/session';
 import type { Message, Chunk } from '@/lib/types';
 import type { ToolCall } from '@/lib/models/types';
 import type { ActionOutput, ResearcherInput, ResearcherOutput } from '../types';
-import {
-  checkedSearchOutput,
-  evidenceContext,
-  recentHistory,
-  selectEvidence,
-} from '../evidence';
-import { asksForWeb, cleanQueries, userLinks } from '../reportResearch';
+import { checkedSearchOutput, evidenceContext } from '../evidence';
+import { cleanQueries, queryFeedback } from '../reportQueries.ts';
 import { ActionRegistry } from './actions';
 
 function validCalls(
@@ -59,7 +60,12 @@ function validCalls(
       accepted.push({ ...call, arguments: { urls: unique } });
     } else {
       const supplied = parsed.data.queries;
-      if (!Array.isArray(supplied) || supplied.length > 3) return;
+      if (
+        !Array.isArray(supplied) ||
+        supplied.length > 3 ||
+        queryFeedback(supplied)
+      )
+        return;
       const queries = cleanQueries(supplied, seen);
       if (!queries.length) return;
       accepted.push({ ...call, arguments: { queries } });
@@ -77,10 +83,12 @@ export default class Researcher {
     const { config, followUp, classification } = input;
     const { mode, llm } = config;
     const limit = { speed: 2, balanced: 4, quality: 6 }[mode];
-    const policy = input.policy ?? sourcePolicy(followUp);
+    const policy = input.policy;
     const sources = policy === 'local' ? [] : config.sources;
     const fileIds = policy === 'links' ? [] : config.fileIds;
-    const urls = new Set(sources.includes('web') ? userLinks(followUp) : []);
+    const urls = new Set(
+      checkedLinks(input.approvedLinks, sources.includes('web'), 3),
+    );
     const tools = ActionRegistry.getAvailableActionTools({
       classification,
       fileIds,
@@ -110,13 +118,21 @@ export default class Researcher {
     const request: Message = {
       role: 'user',
       content: JSON.stringify({
-        history: recentHistory(input.chatHistory, 4000),
+        history: input.chatHistory,
         question: followUp,
-        standalone: classification.standaloneFollowUp,
+        standalone:
+          classification.standaloneFollowUp === followUp
+            ? undefined
+            : classification.standaloneFollowUp,
         files: fileIds.length,
         urls: [...urls],
       }),
     };
+    const budget = reportBudget(llm.modelId, {
+      request,
+      preferences: config.systemInstructions,
+    });
+    const reader = originalReader(llm, budget, request.content);
     const history: Message[][] = [];
     const searched = new Map<string, Set<string>>();
     const findings: ActionOutput[] = [];
@@ -138,7 +154,7 @@ export default class Researcher {
         !publicSearch);
     const publicRequired =
       (publicSearch && !fileRequired && !urls.size) ||
-      (policy === 'open' && asksForWeb(followUp));
+      (policy === 'open' && input.requirePublic);
     if (publicRequired && !publicSearch)
       throw new Error('No enabled research source');
     const pendingUrls = () =>
@@ -169,11 +185,16 @@ export default class Researcher {
     };
     while (round < limit) {
       const needed = missing();
+      // The attachment action loads all selected originals once. Retrying
+      // with a different keyword cannot reveal any more pages.
       const available = tools.filter((tool) =>
-        tool.name === 'scrape_url'
-          ? pendingUrls().length > 0
-          : tool.name !== 'done' || !needed,
+        tool.name === 'uploads_search'
+          ? !searched.has(tool.name)
+          : tool.name === 'scrape_url'
+            ? pendingUrls().length > 0
+            : tool.name !== 'done' || !needed,
       );
+      if (!available.length) break;
       const context = {
         required: needed,
         correction: feedback,
@@ -189,7 +210,7 @@ export default class Researcher {
           content: getResearcherPrompt(mode, round + 1, limit),
         },
         request,
-        ...history.slice(-3).flat(),
+        ...history.flat(),
         { role: 'user', content: JSON.stringify(context) },
       ];
       let calls: ToolCall[] | undefined;
@@ -223,7 +244,7 @@ export default class Researcher {
               : 'Invalid research action',
           );
         feedback =
-          'The last tool batch was invalid, premature, empty, or repeated. Use an available function once, with new safe queries. Call done alone only if available.';
+          'The last tool batch was invalid, premature, empty, or repeated. Use an available function once, with up to three complete new single-line public queries of at most 120 characters each. Exclude private data and URLs from keywords. Call done alone only if available.';
         continue;
       }
       if (calls[0].name === 'done') {
@@ -251,12 +272,12 @@ export default class Researcher {
         ]);
         findings.push(result);
         batches.push(result.results);
-        const excerpts = selectEvidence([result.results], mode);
+        const excerpts = originalRecords([result.results]);
         // File passages belong to the writing stage, never to query planning.
         const preview =
           calls[i].name === 'uploads_search'
             ? JSON.stringify({ uploadedPassages: excerpts.length })
-            : evidenceContext(excerpts.slice(0, 8), 700);
+            : JSON.stringify({ records: excerpts.length });
         turn.push({
           role: 'tool',
           id: calls[i].id,
@@ -265,9 +286,36 @@ export default class Researcher {
         });
       }
       history.push(turn);
-      const previous = new Set(searchFindings.map((source) => source.content));
-      searchFindings = selectEvidence(batches, mode);
-      stalled = searchFindings.some((s) => !previous.has(s.content))
+      const previous = new Set(searchFindings.map(originalVersion));
+      const records = originalRecords(batches);
+      const published = await reader.select(
+        [records.filter((s) => !s.metadata.fileId)],
+        [],
+        [...urls],
+      );
+      searchFindings = [
+        ...published,
+        ...records.filter((s) => s.metadata.fileId),
+      ];
+      // Preserve the complete call/output pairs. Put every public record in
+      // one tool result only, even when later searches return it again.
+      const sent = new Set<Chunk>();
+      const versions = new Map(published.map((s) => [s, originalVersion(s)]));
+      let batch = 0;
+      for (const turn of history)
+        for (const item of turn) {
+          if (item.role !== 'tool') continue;
+          const rows = batches[batch++];
+          if (item.name === 'uploads_search') continue;
+          const returned = new Set(rows.map(originalVersion));
+          const selected = published.filter(
+            (s) => !sent.has(s) && returned.has(versions.get(s)!),
+          );
+          for (const source of selected) sent.add(source);
+          item.content =
+            evidenceContext(selected) || 'No additional original records.';
+        }
+      stalled = searchFindings.some((s) => !previous.has(originalVersion(s)))
         ? 0
         : stalled + 1;
       traceEvent('research.round.end', {
@@ -276,10 +324,7 @@ export default class Researcher {
         stalled,
         required: missing(),
       });
-      if (
-        !missing() &&
-        (mode === 'speed' || stalled >= 2 || (!publicSearch && !fileIds.length))
-      ) {
+      if (!missing() && (mode === 'speed' || stalled >= 2 || !publicSearch)) {
         reason = stalled >= 2 ? 'no_new_evidence' : 'sources_read';
         break;
       }
@@ -299,6 +344,14 @@ export default class Researcher {
       reason,
       readable: searchFindings.length,
     });
+    if (fileIds.length) {
+      searchFindings = await reader.select(
+        batches,
+        [],
+        [...fileIds.map((id) => 'file_id://' + id), ...urls],
+      );
+      if (missing()) throw new Error('No readable research evidence');
+    }
     return { findings, searchFindings };
   }
 }

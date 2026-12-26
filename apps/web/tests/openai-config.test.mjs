@@ -88,18 +88,27 @@ test('old connections and keys are quarantined without changing the source recor
     embeddingModels: [{ key: 'vane:keywords', name: 'C' }],
   };
   const before = structuredClone(legacy);
-  const current = activeStoredProvider(legacy);
-  assert.deepEqual(current.chatModels, [{ key: 'gpt-4o', name: 'A' }]);
-  assert.deepEqual(current.config, { apiKey, baseURL, chatModel: 'gpt-4o' });
-  assert.equal('embeddingModels' in current, false);
+  assert.equal(activeStoredProvider(legacy), undefined);
+  const record = {
+    type: 'openai',
+    name: '新连接',
+    id: 'current',
+    config: { apiKey, baseURL, chatModel: 'gpt-4o' },
+    chatModels: [{ key: 'gpt-4.1', name: 'A' }],
+    hash: '',
+  };
+  assert.deepEqual(activeStoredProvider(record), record);
   for (const change of [
     { type: 'lmstudio' },
     { id: 'env-openai' },
     { config: { apiKey } },
-    { config: { apiKey, baseURL: 'https://old.invalid/v1' } },
+    { config: { ...record.config, baseURL: 'https://old.invalid/v1' } },
     { config: { apiKey, baseURL, chatModel: 'vane:keywords' } },
+    { config: legacy.config },
+    { embeddingModels: [] },
+    { chatModels: [{ key: 'gpt-4o', name: 'Duplicate' }] },
   ])
-    assert.equal(activeStoredProvider({ ...legacy, ...change }), undefined);
+    assert.equal(activeStoredProvider({ ...record, ...change }), undefined);
   assert.deepEqual(legacy, before);
 });
 

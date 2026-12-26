@@ -2,12 +2,24 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { registerHooks } from 'node:module';
 import SessionManager from '../src/lib/session.ts';
+import { chatStreamHeaders } from '../src/lib/chatProtocol.ts';
+import { reportDigest } from '../src/lib/utils/reportIntegrity.ts';
+import {
+  prepareAnswerMarkdown,
+  publicAnswerText,
+} from '../src/lib/utils/answerMarkdown.ts';
+import {
+  researchQuestion,
+  researchRequest,
+} from '../src/lib/agents/requests.ts';
 import {
   answerDuration,
   answerText,
   completedHistory,
   completedTurnHistory,
   readChatStream,
+  requestHistory,
+  retryPlan,
 } from '../src/lib/hooks/chatStream.ts';
 
 async function* tokens(...values) {
@@ -195,6 +207,143 @@ test('reconnect snapshots contain one current block each and a single terminal e
   assert.equal(snapshot[2].block.data, chunks.join(''));
 });
 
+test('opted-in streams send each approved block once, alongside compatible legacy and reconnect snapshots', async () => {
+  const session = new SessionManager();
+  const { signal } = new AbortController();
+  const headers = new Headers(chatStreamHeaders);
+  const live = session.chatResponse(signal, headers);
+  const legacy = session.chatResponse(signal);
+  const controller = new AbortController();
+  const interrupted = session.chatResponse(controller.signal, headers);
+  const sources = [
+    { content: '观测', metadata: { url: 'https://example.org/' } },
+  ];
+  session.emitBlock({
+    id: 's',
+    type: 'source',
+    data: sources,
+    requiresReview: true,
+  });
+  const pieces = Array.from(
+    { length: 48 },
+    (_, i) =>
+      '## 站点 ' + i + '\r\n\r\n' + '𠮷：观测。'.repeat(180) + '[1]。\r\n\r\n',
+  );
+  const text = pieces.join('');
+  const review = '逐段复核';
+  const digest = reportDigest(text, sources, review);
+  let reconnect;
+  async function* write() {
+    for (const [i, contentChunk] of pieces.entries()) {
+      if (i === 12) {
+        controller.abort();
+        reconnect = session.chatResponse(signal, headers);
+      }
+      yield {
+        contentChunk,
+        additionalInfo: {
+          reportBlock: i + 1,
+          ...(i === pieces.length - 1 && {
+            reportReview: review,
+            reportDigest: digest,
+          }),
+        },
+      };
+    }
+  }
+  await session.streamText(write());
+  session.emit('end', {});
+  const snapshots = session.getAllBlocks();
+  const frames = (wire) =>
+    wire
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line));
+  const deltaWire = await live.text();
+  const legacyWire = await legacy.text();
+  const partialWire = await interrupted.text();
+  const currentWire = await reconnect.text();
+  const afterWire = await session.chatResponse(signal, headers).text();
+  const deltas = frames(deltaWire).filter(
+    (event) => event.type === 'appendText',
+  );
+  assert.deepEqual(
+    deltas.map((event) => event.data),
+    pieces.slice(1),
+  );
+  assert.equal(deltas[0].offset, pieces[0].length);
+  assert.ok(Buffer.byteLength(deltaWire) < Buffer.byteLength(text) * 1.2);
+  assert.ok(Buffer.byteLength(legacyWire) > Buffer.byteLength(deltaWire) * 10);
+  assert.equal(legacyWire.includes('appendText'), false);
+  assert.deepEqual(frames(legacyWire).at(-1), { type: 'messageEnd' });
+  const prefix = pieces.slice(0, 12).join('');
+  assert.equal(frames(currentWire)[1].block.data, prefix);
+  assert.equal(frames(currentWire)[2].offset, prefix.length);
+  assert.equal(afterWire.includes('appendText'), false);
+  assert.equal(frames(afterWire)[1].block.data, text);
+  const parse = (wire, initial = []) =>
+    readChatStream(new Response(wire), initial, () => {}, () => {});
+  assert.equal(frames(partialWire).at(-1).data, pieces[11]);
+  await assert.rejects(parse(partialWire), /回答传输中断/);
+  for (const wire of [deltaWire, legacyWire, currentWire, afterWire])
+    assert.deepEqual(await parse(wire), snapshots);
+  const first = frames(deltaWire)
+    .slice(0, 2)
+    .map((event) => event.block);
+  const restored = await parse(currentWire, first);
+  assert.deepEqual(restored, snapshots);
+  assert.equal(answerText(first), pieces[0]);
+  assert.deepEqual(
+    requestHistory([
+      { status: 'completed', query: '各站点', responseBlocks: restored },
+    ]),
+    [
+      ['user', '各站点'],
+      ['assistant', text],
+    ],
+  );
+});
+
+test('offsets and terminal lengths reject missing, repeated and out-of-order ordinary text, including a lost final delta', async () => {
+  const session = new SessionManager();
+  const live = session.chatResponse(
+    new AbortController().signal,
+    new Headers(chatStreamHeaders),
+  );
+  const pieces = ['开头𠮷', '对照'.repeat(3000), '末尾。'];
+  await session.streamText(tokens(...pieces));
+  session.emit('end', {});
+  const events = (await live.text())
+    .trim()
+    .split('\n')
+    .map((line) => JSON.parse(line));
+  const [start, middle, tail, duration, end] = events;
+  assert.equal(middle.type, 'appendText');
+  assert.equal(tail.type, 'appendText');
+  const read = (frames) =>
+    readChatStream(
+      new Response(frames.map((event) => JSON.stringify(event)).join('\n')),
+      [],
+      () => {},
+      () => {},
+    );
+  assert.equal(answerText(await read(events)), pieces.join(''));
+  for (const broken of [
+    [middle, tail],
+    [start, tail],
+    [start, middle, middle, tail],
+    [start, middle, { ...tail, blockId: 'unknown' }],
+    [start, middle, { ...tail, data: null }],
+    [start, middle],
+    [start],
+  ])
+    await assert.rejects(read([...broken, duration, end]), /回答片段|正文长度/);
+  await assert.rejects(
+    read([start, middle, tail, duration, { type: 'messageEnd' }]),
+    /正文长度/,
+  );
+});
+
 test('failed streams retain the unsent tail and replay one error without an active subscriber', async () => {
   const session = new SessionManager();
   async function* broken() {
@@ -258,10 +407,62 @@ test('split UTF-8 and mixed complete/partial NDJSON frames are consumed once, in
       ['answering', 'error', 'completed'].map((status) => ({ ...msg, status })),
     ),
     [
-      ['human', '请求'],
+      ['user', '请求'],
       ['assistant', '中文完整\n\n尾段'],
     ],
   );
+});
+
+test('restored text blocks keep a long middle, literal tags and final references without sending private spans', () => {
+  const query = '比较三个站点';
+  const intro = '# 观测\r\n\r\n~~~text';
+  const example = '<think> 是此处的代码示例 [8]';
+  const middle = '~~~\r\n\r\n## 对照\r\n\r\n' + '跨季观测𠮷。'.repeat(5000);
+  const tail = '## 限制\r\n\r\n最后一次记录不宜外推[1]。';
+  const visible = [intro, example, middle, tail].join('\n\n');
+  const sources = [
+    { metadata: { url: 'https://example.org/' }, content: '观测' },
+  ];
+  const blocks = [
+    { id: 's', type: 'source', data: sources },
+    { id: 'a', type: 'text', data: intro },
+    { id: 'b', type: 'text', data: example },
+    { id: 'c', type: 'text', data: middle },
+    { id: 'd', type: 'text', data: '<think>未公开的分析' },
+    { id: 'e', type: 'text', data: '只供内部使用</think>' + tail },
+  ];
+  const stored = JSON.stringify(blocks);
+  const raw = answerText(blocks);
+  assert.equal(publicAnswerText(raw), visible);
+  const normalized = visible.replaceAll('\r\n', '\n');
+  for (const mode of ['chat', 'report', 'pdf']) {
+    const { markdown, speech } = prepareAnswerMarkdown(
+      raw,
+      sources,
+      false,
+      mode,
+    );
+    assert.equal(
+      markdown,
+      normalized.replace('[1]', '<citation sourceid="1">1</citation>'),
+    );
+    assert.equal(speech, normalized.replace('[1]', ''));
+  }
+  const message = {
+    status: 'completed',
+    query,
+    responseBlocks: JSON.parse(stored),
+  };
+  for (const history of [completedHistory, requestHistory])
+    assert.deepEqual(history([message]), [
+      ['user', query],
+      ['assistant', visible],
+    ]);
+  assert.equal(JSON.stringify(blocks), stored);
+  for (const data of ['<think>未闭合', '<think>没有正文</think>'])
+    assert.deepEqual(completedTurnHistory(query, [{ type: 'text', data }]), [
+      ['user', query],
+    ]);
 });
 
 test('live follow-ups, restored chats and retries keep the question but exclude answers based on uploads', async () => {
@@ -301,7 +502,7 @@ test('live follow-ups, restored chats and retries keep the question but exclude 
       () => {},
     );
     const turn = completedTurnHistory(question, blocks);
-    assert.deepEqual(turn, [['human', question]]);
+    assert.deepEqual(turn, [['user', question]]);
     assert.equal(answerText(blocks), answer);
     const messages = [
       previous,
@@ -309,17 +510,89 @@ test('live follow-ups, restored chats and retries keep the question but exclude 
       later,
     ];
     const prefix = [
-      ['human', previous.query],
+      ['user', previous.query],
       ['assistant', '公开回答[1]。'],
       ...turn,
     ];
     assert.deepEqual(completedHistory(messages.slice(0, 2)), prefix);
     assert.deepEqual(completedHistory(messages), [
       ...prefix,
-      ['human', later.query],
+      ['user', later.query],
       ['assistant', '公开回答[1]。'],
     ]);
   }
+});
+
+test('a failed accepted question survives follow-up, reload and retry without any failed or uploaded answer', () => {
+  const previous = {
+    backendId: 'saved',
+    status: 'completed',
+    query: '先比较两地用水',
+    responseBlocks: [{ type: 'text', data: '公开回答' }],
+  };
+  const restricted = {
+    backendId: 'first',
+    status: 'error',
+    query: '    只依据附件，不得联网。\r\n',
+    responseBlocks: [
+      { type: 'text', data: '未通过审核的草稿' },
+      { type: 'source', data: [{ metadata: { fileId: 'private' } }] },
+    ],
+    errorMessage: '生成失败',
+  };
+  const correction = {
+    ...restricted,
+    backendId: 'second',
+    query: '两地要分别列出，补上差值。',
+  };
+  const uploaded = {
+    ...restricted,
+    backendId: 'third',
+    query: '继续',
+    status: 'completed',
+  };
+  const messages = [
+    previous,
+    restricted,
+    { ...restricted, backendId: 'local-unaccepted', query: '未受理' },
+    correction,
+    uploaded,
+  ];
+  const expected = [
+    ['user', previous.query],
+    ['assistant', '公开回答'],
+    ['user', restricted.query],
+    ['user', correction.query],
+    ['user', uploaded.query],
+  ];
+  assert.deepEqual(requestHistory(messages), expected);
+  const stored = JSON.parse(JSON.stringify([previous, restricted, correction]));
+  assert.deepEqual(
+    requestHistory([...stored, { ...uploaded, status: 'answering' }]),
+    expected.slice(0, -1),
+  );
+  assert.deepEqual(requestHistory([...stored, uploaded]), expected);
+  assert.deepEqual(requestHistory([{ ...uploaded, responseBlocks: [] }]), [
+    ['user', uploaded.query],
+  ]);
+  const retry = retryPlan(messages, 3);
+  assert.deepEqual(requestHistory(retry.prefix), expected.slice(0, 3));
+  assert.deepEqual(requestHistory(retry.rollback), expected);
+  assert.deepEqual(completedHistory(messages), [
+    ...expected.slice(0, 2),
+    ['user', uploaded.query],
+  ]);
+  assert.equal(researchQuestion.parse(restricted.query), restricted.query);
+  assert.equal(researchQuestion.safeParse('  \n\t').success, false);
+  const { history } = researchRequest.parse({
+    history: requestHistory(messages),
+    chatModel: { providerId: 'env-openai', key: 'model' },
+    sources: [],
+  });
+  assert.deepEqual(
+    history,
+    expected.map(([role, content]) => ({ role, content })),
+  );
 });
 
 test('HTTP errors, absent/invalid frames and empty answers cannot silently succeed', async () => {
@@ -359,8 +632,8 @@ test('a browser disconnect reattaches to the same report once without repeating 
   session.emit('data', { type: 'researchComplete' });
   session.reportProgress({ stage: 'review', total: 4 });
   const body = '## 总结\n' + '中文证据与分析。'.repeat(8000) + '\n尾段。';
-  const replay = () =>
-    POST(new Request('http://localhost/'), {
+  const replay = (headers) =>
+    POST(new Request('http://localhost/', { headers }), {
       params: Promise.resolve({ id: session.id }),
     });
   const initial = await replay();
@@ -368,9 +641,13 @@ test('a browser disconnect reattaches to the same report once without repeating 
   const controller = new AbortController();
   const requests = t.mock.method(globalThis, 'fetch', async (path, init) => {
     assert.equal(path, '/api/reconnect/' + session.id);
-    assert.deepEqual(init, { method: 'POST', signal: controller.signal });
-    const response = await replay();
-    await session.streamText(tokens(body));
+    assert.deepEqual(init, {
+      method: 'POST',
+      headers: chatStreamHeaders,
+      signal: controller.signal,
+    });
+    const response = await replay(init.headers);
+    await session.streamText(tokens(body.slice(0, 30), body.slice(30)));
     session.emit('end', {});
     return response;
   });
@@ -435,4 +712,45 @@ test('browser recovery is bounded and never resubmits failed or cancelled resear
   assert.equal(requests.mock.callCount(), 1);
   await assert.rejects(read(''), /回答传输中断/);
   assert.equal(requests.mock.callCount(), 2);
+});
+
+test('a rejected batch cannot leave a partial change in the reconnect snapshot', () => {
+  const session = new SessionManager();
+  session.emitBlock({ id: 'a', type: 'text', data: 'original' });
+  assert.throws(
+    () =>
+      session.updateBlock('a', [
+        { op: 'replace', path: '/data', value: 'partial' },
+        { op: 'replace', path: '/missing', value: 'never' },
+      ]),
+    /Invalid response block patch/,
+  );
+  assert.equal(session.getBlock('a').data, 'original');
+});
+
+test('explicit and implicit reports cannot complete as ordinary answers after losing all review metadata', async () => {
+  const session = new SessionManager();
+  const refs = { id: 'a', type: 'source', requiresReview: true, data: [] };
+  session.emitBlock(refs);
+  await assert.rejects(
+    session.streamText(tokens('draft')),
+    /verification failed/,
+  );
+  for (const [mode, sources] of [
+    ['speed', [refs]],
+    ['deepResearch', []],
+  ]) {
+    await assert.rejects(
+      readChatStream(
+        new Response(JSON.stringify({ type: 'messageEnd' })),
+        [...sources, { id: 'b', type: 'text', data: 'draft' }],
+        () => {},
+        () => {},
+        undefined,
+        undefined,
+        mode,
+      ),
+      /终审/,
+    );
+  }
 });

@@ -87,11 +87,16 @@ export default function Citation({
           <div className="line-clamp-2 font-medium">
             [{id}] {ref.title}
           </div>
-          <div className="mt-1 line-clamp-2 text-xs text-neutral-500 dark:text-neutral-400">
+          <div className="mt-1 text-xs text-neutral-500 dark:text-neutral-400">
             {detail}
           </div>
           {ref.excerpt && (
             <p className="mt-2 text-[13px] leading-relaxed">{ref.excerpt}</p>
+          )}
+          {ref.previewOnly && (
+            <p className="mt-2 text-xs text-neutral-500 dark:text-neutral-400">
+              此处仅预览，可在来源列表中展开本条摘录。
+            </p>
           )}
           {ref.href && (
             <div className="mt-2 text-xs text-blue-600 dark:text-blue-400">

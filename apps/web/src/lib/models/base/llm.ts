@@ -8,6 +8,7 @@ import type {
 
 abstract class BaseLLM<CONFIG> {
   protected config: CONFIG;
+  abstract get modelId(): string;
   constructor(config: CONFIG) {
     this.config = config;
   }

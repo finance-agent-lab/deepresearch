@@ -5,7 +5,7 @@ import SessionManager from '../src/lib/session.ts';
 
 const mocks = {
   '@/lib/uploads/store':
-    'export default class { constructor(config){this.config=config} async query(){ throw Error("Unexpected upload query") } }',
+    'export default class { constructor(config){this.config=config} async originals(){ throw Error("Unexpected upload query") } }',
   '@/lib/scraper': 'export default {}',
   '@/lib/searxng':
     'export function searchSearxng(){throw Error("Unexpected network call")}',
@@ -36,7 +36,11 @@ const hooks = registerHooks({
     return next(specifier, context);
   },
 });
-const { gatherEvidence } = await import('../src/lib/agents/search/research.ts');
+import { fixtureInput } from './research-fixtures.mjs';
+const gatherEvidence = (session, input) =>
+  gather(session, fixtureInput(input, { report: false }));
+const { gatherEvidence: gather } =
+  await import('../src/lib/agents/search/research.ts');
 const { ActionRegistry } =
   await import('../src/lib/agents/search/researcher/actions/index.ts');
 const { default: UploadStore } = await import('@/lib/uploads/store');
@@ -113,6 +117,7 @@ test('attachment search uses the selected model and never exposes stored passage
     },
     { fileIds: ['f'] },
   );
+  input.decision = { policy: 'local', requireFiles: true };
   input.followUp = '仅基于附件，检查季节样本';
   input.chatHistory = [{ role: 'assistant', content: privateText }];
   const classify = input.config.llm.generateObject;
@@ -122,16 +127,9 @@ test('attachment search uses the selected model and never exposes stored passage
   };
   const lookup = t.mock.method(
     UploadStore.prototype,
-    'query',
-    async function (queries, limit) {
-      assert.deepEqual(this.config, {
-        llm: input.config.llm,
-        fileIds: ['f'],
-        question: input.followUp,
-        mode: 'quality',
-      });
-      assert.deepEqual(queries, ['季节样本']);
-      assert.equal(limit, 10);
+    'originals',
+    async function () {
+      assert.deepEqual(this.config, ['f']);
       return ['support', 'conflict'].map((role, index) => ({
         content: privateText + index,
         metadata: {
@@ -139,7 +137,8 @@ test('attachment search uses the selected model and never exposes stored passage
           fileId: 'f',
           page: index + 1,
           evidenceRole: role,
-          retrievalHop: index + 1,
+          evidenceType: 'excerpt',
+          retrievalMethod: 'original',
         },
       }));
     },
@@ -254,14 +253,17 @@ test('a failed tool in a parallel batch propagates even with a valid sibling', a
 
 test('local-only file requests need an attachment, offline rewriting does not', async (t) => {
   const input = request(async () => assert.fail());
+  input.decision = { policy: 'local', requireFiles: true };
   input.followUp = '仅基于附件，列出季节变化。';
   await assert.rejects(
     gatherEvidence(session, input),
     /No enabled research source/,
   );
+  input.decision = { policy: 'local' };
   input.followUp = '不要联网，改写我下面的段落。春天来了。';
   assert.equal((await gatherEvidence(session, input)).searchResults, null);
   input.config.fileIds = ['f'];
+  input.decision = { policy: 'local', requireFiles: true };
   input.followUp = '仅基于附件，列出季节变化。';
   patch(t, 'uploads_search', async () =>
     excerpt('file_id://f', sample, { fileId: 'f' }),
@@ -288,6 +290,10 @@ test('a link-only request cannot be silently redirected to another URL', async (
       call('a', 'scrape_url', { urls: ['https://another.example.org'] }),
     );
   });
+  input.decision = {
+    policy: 'links',
+    approvedLinks: ['https://example.org/a'],
+  };
   input.followUp = '仅参考以下链接 https://example.org/a';
   await assert.rejects(
     gatherEvidence(session, input),
@@ -372,6 +378,7 @@ test('link-only requests attempt every supplied link before stopping', async (t)
     );
     return turn(call(String(step), 'scrape_url', { urls: [urls[step++]] }));
   });
+  input.decision = { policy: 'links', approvedLinks: urls };
   input.followUp = '仅参考以下链接 ' + urls.join(' ');
   const { searchResults } = await gatherEvidence(session, input);
   assert.equal(action.mock.callCount(), 2);
@@ -475,6 +482,7 @@ test('a mixed agent cannot satisfy the explicit web requirement with attachments
     },
     { mode: 'speed', fileIds: ['f'] },
   );
+  input.decision = { requirePublic: true, requireFiles: true };
   input.followUp = '核对附件并联网查找独立证据';
   await assert.rejects(
     gatherEvidence(session, input),
@@ -499,6 +507,7 @@ test('wrong tool provenance or an unselected file never enters research', async 
     async () => turn(call('a', 'uploads_search', { queries: ['样本'] })),
     { fileIds: ['f'] },
   );
+  local.decision = { policy: 'local', requireFiles: true };
   local.followUp = '仅基于附件，研究样本';
   await assert.rejects(
     gatherEvidence(session, local),
@@ -557,9 +566,59 @@ test('local report plans cannot use prior file quotes and the terminal audit can
     },
   };
   const input = request(undefined, { deepResearch: true, llm, fileIds: ['f'] });
+  input.decision = { policy: 'local', requireFiles: true };
   input.followUp = '只看附件，分析季节变化。';
   input.chatHistory = [{ role: 'assistant', content: privateText }];
   const { searchResults } = await gatherEvidence(session, input);
   assert.equal(lookup.mock.callCount(), 1);
   assert.equal(searchResults.searchFindings[0].content, privateText);
+});
+
+test('excluded files and a quoted URL stay out of available tools in an open search', async (t) => {
+  const urls = [];
+  patch(t, 'web_search', async () => {
+    const url = 'https://example.org/' + (urls.length + 1);
+    urls.push(url);
+    return excerpt(url, '年度观测数据' + urls.length);
+  });
+  const input = request(
+    async ({ tools }) => {
+      const names = tools.map((t) => t.name);
+      assert.ok(
+        !names.includes('uploads_search') && !names.includes('scrape_url'),
+      );
+      return names.includes('done')
+        ? turn(call('stop', 'done'))
+        : turn(
+            web(
+              'a' + urls.length,
+              urls.length ? '独立评估 观察记录' : '年度 样本数据',
+            ),
+          );
+    },
+    { fileIds: ['unrelated'] },
+  );
+  input.followUp =
+    '请公开检索，不要参考附件，也不要打开 https://example.org/skip';
+  input.decision = {
+    excludeFiles: true,
+    requirePublic: true,
+    approvedLinks: [],
+  };
+  const output = await gatherEvidence(session, input);
+  assert.ok(output.searchResults.searchFindings.length >= 2);
+  assert.deepEqual(input.config.fileIds, ['unrelated']);
+});
+
+test('an approved literal link cannot become an unrelated academic search when web access is disabled', async () => {
+  const url = 'https://example.org/report';
+  const input = request(() => assert.fail('no tools'), {
+    sources: ['academic'],
+  });
+  input.followUp = '阅读这份材料 ' + url;
+  input.decision = { policy: 'open', approvedLinks: [url] };
+  await assert.rejects(
+    gatherEvidence(session, input),
+    /No enabled research source/,
+  );
 });

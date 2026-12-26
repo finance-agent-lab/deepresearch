@@ -1,17 +1,19 @@
 import { requestError } from '@/lib/agents/search/errors';
 import generateSuggestions from '@/lib/agents/suggestions';
 import ModelRegistry from '@/lib/models/registry';
-import { ModelWithProvider } from '@/lib/models/types';
-
-interface SuggestionsGenerationBody {
-  chatHistory: any[];
-  chatModel: ModelWithProvider;
-}
+import { suggestionRequest } from '@/lib/agents/requests';
 
 export const POST = async (req: Request) => {
   try {
-    const body: SuggestionsGenerationBody = await req.json();
-
+    const parsed = suggestionRequest.safeParse(
+      await req.json().catch(() => null),
+    );
+    if (!parsed.success)
+      return Response.json(
+        { message: 'Invalid request body' },
+        { status: 400 },
+      );
+    const body = parsed.data;
     const registry = new ModelRegistry();
 
     const llm = await registry.loadChatModel(
@@ -21,10 +23,7 @@ export const POST = async (req: Request) => {
 
     const suggestions = await generateSuggestions(
       {
-        chatHistory: body.chatHistory.map(([role, content]) => ({
-          role: role === 'human' ? 'user' : 'assistant',
-          content,
-        })),
+        chatHistory: body.chatHistory,
       },
       llm,
     );

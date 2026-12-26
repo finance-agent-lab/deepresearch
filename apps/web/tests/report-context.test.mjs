@@ -1,15 +1,36 @@
+import {
+  approvedAgenda,
+  fixtureInput,
+  fixtureBrief,
+  decline,
+  intent,
+  checked,
+  unresolved,
+} from './research-fixtures.mjs';
+const researchReport = (session, input, ...args) =>
+  runresearchReport(session, fixtureInput(input), ...args);
+const writeReport = (input, sources, brief) =>
+  runwriteReport(
+    fixtureInput(input),
+    sources,
+    brief.intent
+      ? brief
+      : fixtureBrief(sources, brief, {
+          forecastRequested: brief.forecastRequested ?? false,
+          ...input.decision,
+        }),
+  );
 import assert from 'node:assert/strict';
+import { zodResponseFormat } from 'openai/helpers/zod';
 import { after, test } from 'node:test';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { recentHistory } from '../src/lib/agents/search/evidence.ts';
-import { financialResearch } from '../src/lib/agents/search/financialResearch.ts';
 import {
   reportContext,
-  reportFormat,
   reportQuestion,
+  resolveReportContext,
 } from '../src/lib/agents/search/reportContext.ts';
 
 const oldDataDir = process.env.DATA_DIR;
@@ -37,9 +58,9 @@ const hooks = registerHooks({
     return next(s, c);
   },
 });
-const { researchReport } =
+const { researchReport: runresearchReport } =
   await import('../src/lib/agents/search/reportResearch.ts');
-const { writeReport } =
+const { writeReport: runwriteReport } =
   await import('../src/lib/agents/search/reportWriter.ts');
 hooks.deregister();
 
@@ -76,68 +97,49 @@ test('retain the original task and chapter map through long reports within the r
   for (let i = 0; i < 12; ++i)
     chain.push(assistant(reply), user('继续补充' + i));
   chain.push(assistant(reply));
-  const { history } = reportContext(request(undefined, chain));
+  const { history } = reportContext(
+    request(undefined, chain),
+    intent({ firstRelevantTurn: 2, allowPriorAnswers: true }),
+  );
   assert.equal(history[0].content, brief);
   assert.equal(history.at(-2).content, '继续补充11');
-  assert.match(history.at(-1).content, /## 验收分期/);
-  assert.doesNotMatch(
-    JSON.stringify(history),
-    /旧文|旅游|842|42|PDF 第|sourceIndices|invalid.example/,
+  assert.equal(history[1].content, reply);
+  assert.equal(history.filter((m) => m.content === reply).length, 1);
+  assert.equal(
+    history.at(-1).content,
+    '[Identical to previous assistant turn 2]',
   );
-  assert.ok(history.reduce((s, m) => s + m.content.length, 0) <= 5000);
-  for (const budget of [0, 1, 2, 3, 4, 5, 6, 17, 4000]) {
-    const result = recentHistory(
-      [user('🌱数据🌱'.repeat(1000)), assistant('a')],
-      budget,
-    );
-    assert.ok(result.reduce((s, m) => s + m.content.length, 0) <= budget);
-    assert.ok(result.every((m) => m.content.isWellFormed()));
-  }
+  assert.doesNotMatch(JSON.stringify(history), /旅游/);
 });
 
 test('user scope reaches verification without promoting an assistant answer or changing the original request', () => {
   const input = request();
-  const { history, previous } = reportContext(input);
+  const { history } = reportContext(
+    input,
+    intent({ firstRelevantTurn: 1, allowPriorAnswers: true }),
+  );
   const question = reportQuestion({ ...input, chatHistory: history });
   assert.ok(question.includes(brief));
   assert.ok(question.endsWith(input.followUp));
-  assert.doesNotMatch(question, /验收分期|842/);
+  assert.match(question, /Earlier turns \(unverified\)/);
+  assert.match(question, /验收分期/);
   assert.equal(input.chatHistory[1].content, reply);
-  assert.match(reportFormat(input, previous), /纯文字/);
-  assert.deepEqual(reportContext(request('新话题，研究城市热岛')).history, []);
+  assert.deepEqual(
+    reportContext(request('新话题，研究城市热岛'), intent()).history,
+    [],
+  );
   for (const fileIds of [['f'], []]) {
     const local = request('继续，改用公开来源', [
       user('仅使用附件调研'),
       assistant('内部原文'),
     ]);
     local.config.fileIds = fileIds;
-    assert.deepEqual(reportContext(local).history, [user('仅使用附件调研')]);
+    assert.deepEqual(
+      reportContext(local, intent({ firstRelevantTurn: 1 })).history,
+      [user('仅使用附件调研')],
+    );
   }
 });
-
-test('latest scope controls the information cutoff, output format and length independently', () => {
-  const old = ['估值报告。' + brief + '最多500字。'];
-  const today = '2026-10-11';
-  const finance = (q, p = old) =>
-    financialResearch(q, { method: 'industry' }, today, p);
-  assert.equal(finance('继续').cutoff, '2024-06-30');
-  assert.equal(finance('继续').kind, 'valuation');
-  assert.equal(finance('继续，改做信用分析').kind, 'credit');
-  assert.equal(finance('继续，截止日改为2025年3月2日').cutoff, '2025-03-02');
-  assert.equal(finance('更新到今天').cutoff, today);
-  assert.equal(finance('继续', ['2024年年报']).cutoff, today);
-  assert.equal(finance('继续', ['2024年年报']).current, false);
-  assert.match(reportFormat(request(), old), /纯文字\n不超过500字/);
-  assert.equal(
-    reportFormat(request('改成800字，增加图表'), old),
-    '改成800字，增加图表',
-  );
-  assert.doesNotMatch(reportFormat(request('继续，取消字数限制'), old), /500/);
-  const custom = request('城市热岛');
-  custom.config.systemInstructions = '默认纯文字';
-  assert.match(reportFormat(custom, []), /纯文字/);
-});
-
 const source = {
   metadata: {
     url: 'file_id://f',
@@ -158,12 +160,238 @@ const plan = {
 };
 const session = { emitBlock() {} };
 
+test('effective cross-language intent cannot grant access to a restricted earlier answer', async () => {
+  for (const [policy, fileIds, allowed] of [
+    ['local', [], false],
+    ['links', [], false],
+    ['open', ['f'], false],
+    ['open', [], true],
+  ]) {
+    const input = request('Continue in French with the other region.', [
+      user('研究两地的订单'),
+      assistant('上轮回答'),
+    ]);
+    input.config.fileIds = fileIds;
+    input.config.llm = {
+      modelId: 'gpt-4o',
+      generateObject: async () =>
+        intent({
+          policy,
+          firstRelevantTurn: 1,
+          allowPriorAnswers: true,
+          chinese: false,
+        }),
+    };
+    const result = await resolveReportContext(input);
+    assert.equal(result.intent.allowPriorAnswers, allowed);
+    assert.equal(result.intent.chinese, false);
+    assert.equal(result.policy, policy);
+    assert.deepEqual(
+      result.history,
+      input.chatHistory.slice(0, allowed ? 2 : 1),
+    );
+  }
+});
+
+for (const deepResearch of [true, false])
+test('explicit report tasks retain their investigation and evidence, deepResearch=' + deepResearch, async () => {
+  const headings = ['封面', '二、验收与结算'];
+  const followUp = '只查附件。付款什么时候开始？\n## ' + headings.join('\n## ');
+  const input = request(followUp, []);
+  input.config.deepResearch = deepResearch;
+  input.config.fileIds = ['f'];
+  const chapter = {
+    question: '验收对付款起点有何约束？',
+    comparison: '签约日期',
+    alternative: '预付款',
+    evidence: '合同中的验收条件和付款条款',
+    query: '合同 验收 条款',
+  };
+  const blank = Object.fromEntries(Object.keys(chapter).map((k) => [k, '']));
+  const design = {
+    question: '付款什么时候开始？',
+    scope: '合同条款',
+    method: 'explanatory',
+  };
+  let plans = 0,
+    agendaReviews = 0,
+    audits = 0;
+  input.config.llm = {
+    modelId: 'gpt-4o',
+    async generateObject({ schema, messages }) {
+      const { properties } = zodResponseFormat(schema, 'report').json_schema
+        .schema;
+      if (properties.firstRelevantTurn)
+        return intent({
+          policy: 'local',
+          requireFiles: true,
+          customOutline: true,
+          requestScope: {
+            title: null,
+            sectionCount: 2,
+            headings: [
+              { text: headings[0], role: 'format', children: [] },
+              { text: headings[1], role: 'body', children: [] },
+            ],
+            tasks: [{ wording: '付款什么时候开始？', question: '付款义务从何时开始？' }],
+            challenges: [],
+          },
+        });
+      if (properties.agendaChecks) {
+        agendaReviews++;
+        const proposal = JSON.parse(messages[1].content);
+        assert.equal(proposal.currentRequest, followUp);
+        assert.deepEqual(proposal.sections, headings);
+        assert.deepEqual(proposal.challenges, []);
+        return approvedAgenda(messages);
+      }
+      if (properties.sections) {
+        assert.equal(messages[1].content, followUp);
+        assert.deepEqual(properties.sections.items.required, [
+          'heading',
+          'chapter',
+        ]);
+        assert.ok(!properties.design.properties.chapters);
+        return {
+          ...plan,
+          design,
+          sections: [
+            { heading: headings[0], chapter: blank },
+            { heading: ++plans === 1 ? '改名' : headings[1], chapter },
+          ],
+        };
+      }
+      assert.ok(properties.coverage);
+      const payload = JSON.parse(messages[1].content.split('\n')[0]);
+      assert.equal(payload.question, followUp);
+      assert.deepEqual(payload.requestedTasks, [{
+        wording: '付款什么时候开始？',
+        question: '付款义务从何时开始？',
+        taskIndex: 1,
+        sectionIndex: 2,
+      }]);
+      assert.deepEqual(payload.sections, headings);
+      assert.deepEqual(payload.design, {
+        ...design,
+        chapters: [blank, chapter],
+      });
+      const check = unresolved(2);
+      if (++audits === 1) {
+        // Deliberately malformed first response. A nested counter flag
+        // contradicts the test itself and cannot be used as a challenge.
+        check.rival = 'uncertain';
+        check.contrast = {
+          sourceIndex: 1,
+          quote: source.content,
+          counter: true,
+        };
+      }
+      return {
+        coverage: [
+          { sectionIndex: 1, sourceIndex: 0, quote: '', gap: '' },
+          {
+            sectionIndex: 2,
+            sourceIndex: deepResearch ? 1 : 0,
+            quote: deepResearch ? source.content : '',
+            gap: '未见实际付款时间',
+          },
+        ],
+        tests: [check],
+        taskEvidence: [{
+          taskIndex: 1, sourceIndex: 1, page: 0, quote: source.content, gap: '未见实际付款时间',
+        }],
+        analysis: decline(),
+      };
+    },
+  };
+  const { report } = await runresearchReport(session, input, async () => ({
+    type: 'search_results',
+    results: [source],
+  }));
+  assert.equal(plans, 2);
+  assert.equal(agendaReviews, 1);
+  assert.deepEqual(report.taskSections, [2]);
+  assert.equal(report.taskEvidence[0].quote, source.content);
+  assert.equal(report.sectionEvidence[1].supporting[0].quote, source.content);
+  assert.equal(report.sectionEvidence[1].gap, '未见实际付款时间');
+  if (!deepResearch) assert.equal(report.questions[0].status, 'missing');
+  assert.equal(audits, 2);
+  assert.deepEqual(report.sections, headings);
+  assert.deepEqual(report.design, { ...design, chapters: [blank, chapter] });
+  assert.deepEqual(
+    report.questions.map((q) => q.question),
+    [chapter.question],
+  );
+  assert.equal(report.questions[0].rival, 'untested');
+});
+
+test('a model can recover implicit follow-ups across languages without disclosing earlier private answers or changing permissions', async () => {
+  const input = request('Is the decline mostly due to timing?', [
+    user('另一个无关话题'),
+    user('新话题，仅看附件。' + brief),
+    assistant('上轮私有原文'),
+    user('收款比预计少了将近一半'),
+    assistant('内部复核记录'),
+  ]);
+  input.config.fileIds = ['f'];
+  let resolutions = 0;
+  input.config.llm = {
+    modelId: 'gpt-4o',
+    async generateObject({ schema, messages }) {
+      const transcript = JSON.stringify(messages);
+      assert.match(transcript, /长三角/);
+      if (schema.shape.firstRelevantTurn) {
+        resolutions++;
+        return resolutions === 1
+          ? intent({
+              firstRelevantTurn: 2,
+              policy: 'local',
+              requireFiles: true,
+            })
+          : intent();
+      }
+      assert.doesNotMatch(transcript, /无关话题|上轮私有原文|内部复核记录/);
+      if (schema.shape.agendaChecks) return approvedAgenda(messages);
+      if (schema.shape.sections) return plan;
+      return {
+        analysis: { reason: '仅核对', inputs: [], steps: [] },
+        coverage: [
+          { sectionIndex: 1, sourceIndex: 1, quote: source.content, gap: '' },
+        ],
+      };
+    },
+  };
+  const result = await runresearchReport(session, input, async (_, tool) => {
+    assert.equal(tool, 'uploads_search');
+    return { type: 'search_results', results: [source] };
+  });
+  assert.equal(resolutions, 1);
+  assert.equal(result.report.intent.firstRelevantTurn, 2);
+  const replay = reportContext(input, result.report.intent);
+  assert.equal(replay.policy, 'local');
+  assert.deepEqual(replay.history, [
+    input.chatHistory[1],
+    input.chatHistory[3],
+  ]);
+  const reset = await resolveReportContext({
+    ...input,
+    followUp: '新话题，研究新能源',
+  });
+  assert.deepEqual(reset.history, []);
+  assert.equal(resolutions, 2);
+});
+
 test('a restricted follow-up reaches only upload search, even if the planner asks for a forecast', async () => {
   const input = request('再深入一点', [
     user('只看附件，' + brief),
     assistant('上轮私有原文'),
   ]);
   input.config.fileIds = ['f'];
+  input.decision = {
+    policy: 'local',
+    requireFiles: true,
+    firstRelevantTurn: 1,
+  };
   const tools = [];
   input.config.llm = {
     async generateObject({ messages, schema }) {
@@ -173,7 +401,6 @@ test('a restricted follow-up reaches only upload search, even if the planner ask
         return plan;
       }
       assert.ok(!schema.shape.queries);
-      assert.match(messages[1].content, /"forecastRequested":false/);
       return {
         coverage: [
           { sectionIndex: 1, sourceIndex: 1, quote: source.content, gap: '' },
@@ -186,12 +413,17 @@ test('a restricted follow-up reaches only upload search, even if the planner ask
     return { type: 'search_results', results: [source] };
   });
   assert.deepEqual(tools, ['uploads_search']);
-  assert.equal(result.report.forecastRequested, false);
+  assert.equal(result.report.intent.forecastRequested, false);
   for (const restriction of ['只用附件', '只查链接 https://example.org/old']) {
     const unavailable = request('继续分析', [
       user(restriction),
       assistant('https://example.org/other'),
     ]);
+    unavailable.decision = {
+      policy: restriction === '只用附件' ? 'local' : 'links',
+      requireFiles: restriction === '只用附件',
+      firstRelevantTurn: 1,
+    };
     await assert.rejects(
       researchReport(session, unavailable, assert.fail),
       /No enabled research source/,
@@ -201,13 +433,19 @@ test('a restricted follow-up reaches only upload search, even if the planner ask
 
 test('the evidence review, both draft groups and independent editor all receive the same user scope', async () => {
   const input = request();
+  input.decision = {
+    firstRelevantTurn: 1,
+    allowPriorAnswers: true,
+    textOnly: true,
+  };
   input.config.deepResearch = true;
   const stages = [];
   const scoped = (messages) => {
     const text = JSON.stringify(messages);
     assert.match(text, /长三角/);
     assert.match(text, /继续展开第二章/);
-    assert.doesNotMatch(text, /842亿元|sourceIndices|无关正文/);
+    assert.match(text, /842亿元/);
+    assert.match(text, /unverified/);
   };
   input.config.llm = {
     async generateObject({ messages, schema }) {
@@ -218,14 +456,14 @@ test('the evidence review, both draft groups and independent editor all receive 
       }
       const { question, manuscript } = JSON.parse(messages[1].content);
       assert.ok(manuscript.length);
-      assert.doesNotMatch(question, /验收分期/);
+      assert.match(question, /验收分期/);
       stages.push('editor');
       return { edits: [], notes: ['按季度结算。'], blockers: [] };
     },
     async *streamText({ messages }) {
       scoped(messages);
       assert.match(messages.at(-2).content, /验收分期/);
-      assert.match(messages.at(-1).content, /纯文字/);
+      assert.match(JSON.stringify(messages), /纯文字/);
       const first = stages.length === 1;
       stages.push('draft');
       yield {
@@ -262,10 +500,13 @@ test('a middle scope clause and a later correction survive intervening continue 
     user('改为只看晚高峰。'),
     ...Array(9).fill(user('继续')),
   ];
-  const { history } = reportContext(request('再深入一点', earlier));
+  const { history } = reportContext(
+    request('再深入一点', earlier),
+    intent({ firstRelevantTurn: 1 }),
+  );
   assert.match(history[0].content, /只看工作日，排除节假日。/);
   assert.match(history[1].content, /只看晚高峰/);
-  assert.ok(history.reduce((s, m) => s + m.content.length, 0) <= 4000);
+  assert.deepEqual(history, earlier);
 });
 
 test('provenance for fact selection retains dates and caveats without including URL parameters or file IDs', async () => {
@@ -291,7 +532,7 @@ test('provenance for fact selection retains dates and caveats without including 
   );
 });
 
-test('a generic chapter title retains a qualitative lead for a challenge, but no old citations or numeric claims', () => {
+test('a generic chapter title retains a qualitative lead for a challenge, including untrusted old citations and numeric claims', () => {
   const earlier = [
     user('研究晶圆代工回款'),
     assistant(
@@ -299,11 +540,14 @@ test('a generic chapter title retains a qualitative lead for a challenge, but no
     ),
   ];
   const input = request('继续，怎么验证上面的结论？', earlier);
-  const { history } = reportContext(input);
+  const { history } = reportContext(
+    input,
+    intent({ firstRelevantTurn: 1, allowPriorAnswers: true }),
+  );
   assert.match(history.at(-1).content, /老订单集中结算/);
-  assert.doesNotMatch(history.at(-1).content, /\[9\]|25%|\[7\]/);
-  assert.doesNotMatch(
+  assert.deepEqual(history, earlier);
+  assert.match(
     reportQuestion({ ...input, chatHistory: history }),
-    /老订单集中结算/,
+    /never a source/,
   );
 });

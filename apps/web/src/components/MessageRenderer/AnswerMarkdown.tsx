@@ -5,7 +5,6 @@ import { TooltipProvider } from '@radix-ui/react-tooltip';
 import { cn } from '@/lib/utils';
 import type { Chunk } from '@/lib/types';
 import ReportMath from './ReportMath';
-import ThinkBox from '../ThinkBox';
 import Citation from './Citation';
 import CodeBlock from './CodeBlock';
 import EChart, { ChartPending } from './EChart';
@@ -13,12 +12,10 @@ import EChart, { ChartPending } from './EChart';
 export default function AnswerMarkdown({
   children,
   sources,
-  thinkingEnded = true,
   canExport = true,
 }: {
   children: string;
   sources: Chunk[];
-  thinkingEnded?: boolean;
   canExport?: boolean;
 }) {
   const markdownOverrides: MarkdownToJSX.Options = {
@@ -31,7 +28,7 @@ export default function AnswerMarkdown({
       if (node.type === RuleType.codeBlock) {
         if (node.lang === 'echart-pending')
           return <ChartPending key={state.key} />;
-        if (/^echarts?$/i.test(node.lang || '')) {
+        if (node.lang === 'echart') {
           return (
             <EChart
               key={state.key}
@@ -53,11 +50,9 @@ export default function AnswerMarkdown({
     },
     overrides: {
       reportmath: { component: ReportMath },
-      think: {
-        component: ({ children }: { children: string }) => (
-          <ThinkBox content={children} thinkingEnded={thinkingEnded} />
-        ),
-      },
+      // Escaped code samples are handled by the code rules. A raw tag that
+      // reaches the HTML parser must never expose private model content.
+      think: { component: () => null },
       citation: {
         component: ({ sourceid, page, multipage }) => (
           <Citation

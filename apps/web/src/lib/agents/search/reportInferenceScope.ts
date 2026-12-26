@@ -1,80 +1,27 @@
 import { z } from 'zod';
+import type { VerifiedAnalysis } from './semanticCalculations.ts';
 import type { Chunk } from '../../types';
 import { maskNonProse, scanCitations } from '../../utils/citations.ts';
-import { evidencePassages } from '../../utils/pdfEvidence.ts';
+import { citedIds, reviewPassages } from './reportPassageContext.ts';
+import { containsPassageQuote } from '../../utils/pdfEvidence.ts';
 import { sentences } from './reportProse.ts';
-import { webScope, webParagraphParts } from './reportWebParagraphs.ts';
 
-export function measuredProductivity(claim: string) {
-  // Limit negation to the measurement claim. Words such as “不同”
-  // elsewhere in the sentence do not negate the study's reported scope.
-  const measurement =
-    /(?:研究|试验|实验|论文)(?:也|还|同时|直接|明确|已经?|实际|确实|进一步)*(?:测量|分析|测算|实测|验证|证实|测得)了?(?:企业|公司)(?:整体|总体)生产率/.exec(
-      claim,
-    );
-  return !!(
-    measurement &&
-    !/若|如果|假设|假如|即使|可能|能否|是否|据称|(?:报道|原文|作者)(?:称|指出|认为)|未(?:能|曾|见|经|证实|确认|证明)|不(?:能|足|是|代表|应)|并非|没有|无法|难以|缺乏|否认/.test(
-      claim.slice(0, measurement.index),
-    ) &&
-    !/[?“”「」"]|待核|待验证|的说法|的假[设说]|尚未|未经证实|的证据不足/.test(
-      claim,
-    )
-  );
-}
-
-// Selection is deliberately more inclusive than the deterministic checks.
-// A connective only nominates a sentence. It cannot establish an error.
-const signal =
-  /导致|造成|促成|引发|归因|归功|得益于|受益于|源于|决定了|驱动|推动|带动|拉动|使得|主因|主要(?:原因|来自|取决于|由)|之所以|摊薄|贡献更大|解释力更强|排除(?:了)?其他|证明了?|足以断定|由此可见|(?:因此|因而|据此|所以|由此|表明|说明|意味着).{0,52}(?:提高|降低|减少|产生|实现|已经|来自|改善|下降|盈利|亏损|回本|回报|增长|摊薄|得出)|(?:扩产|产线|项目)(?:的)?(?:已经?|一定|必然|整体|全部)?(?:回报|盈利|亏损|回本)|\b(?:caus(?:e[sd]?|ing|al)|result(?:s|ed)? in|attribut(?:ed|able) to|led to|driven by|because of|due to|prov(?:e[sd]?|ing)|responsible for|the reason|explains? (?:the|why))\b/i;
-const limited =
-  /^(?:如果|即使|即便|假设|例如假定|要检验|若|只有|if |even if |suppose )|(?:不足以|不能|不应|不得|不宜|没有|无法|未能|并未|尚未|尚不足以|难以|不代表|不等于|不意味着|是否|能否|cannot |unable to |does not |did not )[^。；，,]{0,18}$/i;
-function selected(sentence: string) {
-  if (/[?？]$/.test(sentence)) return false;
-  const plain = sentence.replace(/\*+/g, '');
-  // The review must see claims about which outcome a study measured even
-  // when the writer never uses an explicit causal connective.
-  if (measuredProductivity(plain.normalize('NFKC').replace(/\s+/g, '')))
-    return true;
-  // A decision rule may be conditional and still use the wrong outcome.
-  const decisions =
-    /(?:下调|上调|推翻|转而支持|认定|确认)(?=.{0,28}(?:回报|盈利|亏损|回本|盈亏|因果|主因|生产率|收益率|归因|持续性))|(?:足以|即可)(?=.{0,12}(?:归因|证明|断定))|(?:would|should) (?:upgrade|downgrade|prove|establish)/gi;
-  for (const m of plain.matchAll(decisions)) {
-    const before = plain.slice(0, m.index);
-    if (
-      !/(?:不|不能|不应|不宜|不可|不得|不足以|无法|未能|未|没有|尚难|难以)(?:据此|直接|轻易|简单|就|贸然){0,3}$/.test(
-        before,
-      )
-    )
-      return true;
-  }
-  for (const m of plain.matchAll(new RegExp(signal, 'gi'))) {
-    const before = plain
-      .slice(0, m.index)
-      .split(/[；;]|但是|然而|事实上|实际上|\bbut\b/i)
-      .at(-1)!
-      .trim();
-    if (!before.endsWith('不') && !limited.test(before)) return true;
-  }
-  return false;
-}
-
+const assessmentSchema = z.strictObject({
+  id: z.number(),
+  verdict: z.enum([
+    'noncausal',
+    'identified_effect',
+    'attributed_explanation',
+    'bounded',
+    'unsupported',
+  ]),
+  evidence: z.array(z.string()),
+  basis: z.string(),
+  alternative: z.string(),
+  test: z.string(),
+});
 export const resultSchema = z.strictObject({
-  reviews: z.array(
-    z.strictObject({
-      id: z.number(),
-      verdict: z.enum([
-        'identified_effect',
-        'attributed_explanation',
-        'bounded',
-        'unsupported',
-      ]),
-      evidence: z.array(z.string()),
-      basis: z.string(),
-      alternative: z.string(),
-      test: z.string(),
-    }),
-  ),
+  reviews: z.array(assessmentSchema),
 });
 export type Review = z.infer<typeof resultSchema>['reviews'][number];
 export type Target = {
@@ -84,71 +31,40 @@ export type Target = {
   paragraph: string;
   evidence: string[];
 };
-type Records = ReturnType<typeof citedRecords>;
-
-function citedRecords(sources: Chunk[]) {
-  return sources.map((s, i) =>
-    evidencePassages(s).flatMap((p, j) => {
-      if (
-        s.metadata.evidenceType !== 'excerpt' ||
-        s.metadata.unverified ||
-        s.metadata.needsReview ||
-        ['ocr', 'vision'].includes(s.metadata.method) ||
-        p.needsReview
-      )
-        return [];
-      const page = p.page ?? s.metadata.page ?? 0;
-      const parts = !page ? webParagraphParts(p.content) : [];
-      return (parts.length ? parts : [{ paragraph: 0, text: p.text }]).map(
-        ({ paragraph, text }, k) => ({
-          id: i + 1 + '.' + (j + 1) + (k ? '.' + (k + 1) : ''),
-          page,
-          paragraph,
-          text,
-        }),
-      );
-    }),
-  );
-}
-
-function citedIds(line: string, records: Records) {
-  const ids = new Set<string>();
-  const refs = scanCitations(line);
-  for (const ref of refs) {
-    for (const i of ref.ids) {
-      const paragraphs = webScope(
-        line,
-        refs.filter((c) => c.ids.includes(i)),
-      );
-      const available = records[i - 1] ?? [];
-      if (
-        paragraphs &&
-        paragraphs.some((n) => !available.some((r) => r.paragraph === n))
-      )
-        continue;
-      for (const part of available)
-        if (
-          (ref.pages.length ? ref.pages.includes(part.page) : !part.page) &&
-          (!paragraphs || paragraphs.includes(part.paragraph))
-        )
-          ids.add(part.id);
-    }
-  }
-  return [...ids];
-}
-
 export function inferenceScope(sources: Chunk[], protectedText: string[]) {
-  const records = citedRecords(sources);
-  const index = new Map(records.flat().map((r) => [r.id, r]));
+  const { records, index, payload } = reviewPassages(sources);
   const excluded = new Set(protectedText.flatMap((t) => t.split('\n')));
-  function select(report: string) {
+  function select(report: string, clauses = false) {
     const targets: Target[] = [];
     const raw = report.split('\n');
     for (const [i, paragraph] of maskNonProse(report).split('\n').entries()) {
-      if (!paragraph.trim() || excluded.has(raw[i])) continue;
-      const parts = sentences(paragraph);
+      // Review all prose, including negations and claims with no connective.
+      if (
+        !paragraph.trim() ||
+        excluded.has(raw[i]) ||
+        /^\s*[|:\s-]+$/.test(paragraph) ||
+        (!clauses && /^\s*#{1,6}\s/.test(paragraph))
+      )
+        continue;
+      // Keep the normal sentence intact for citation/causal review. An
+      // additional literal reading covers each branch and substantive title.
+      // Semicolons within a physical page locator must stay inside the locator.
+      const parts = sentences(paragraph).flatMap((sentence) => {
+        if (!clauses) return [sentence];
+        const spans = scanCitations(sentence);
+        const parts: string[] = [];
+        let start = 0;
+        for (const match of sentence.matchAll(/[;；]/gu)) {
+          const i = match.index;
+          if (spans.some((s) => s.index <= i && i < s.end)) continue;
+          parts.push(sentence.slice(start, i + 1).trim());
+          start = i + 1;
+        }
+        if (start < sentence.length) parts.push(sentence.slice(start).trim());
+        return parts;
+      });
       for (const claim of parts) {
-        if (!selected(claim)) continue;
+        if (!claim.trim()) continue;
         // Never borrow a different page for a direct citation. An uncited
         // inference can only be tested against the premises in its paragraph.
         const refs =
@@ -167,7 +83,103 @@ export function inferenceScope(sources: Chunk[], protectedText: string[]) {
     }
     return targets;
   }
-  return { select, index };
+  return { select, index, payload };
+}
+
+// Keep authenticated measurements and operations distinct from planning
+// rationale, writing instructions, chapter labels and earlier decisions.
+function arithmetic(book?: VerifiedAnalysis) {
+  if (!book?.results.length) return { results: [] };
+  return {
+    inputs: book.plan.inputs.map(
+      ({
+        id,
+        sourceIndex,
+        page,
+        metric,
+        unit,
+        period,
+        subject,
+        scope,
+        decimal,
+      }) => ({
+        id,
+        sourceIndex,
+        page,
+        metric,
+        unit,
+        period,
+        subject,
+        scope,
+        decimal,
+      }),
+    ),
+    steps: book.plan.steps.map(({ id, operation, left, right, precision }) => ({
+      id,
+      operation,
+      left,
+      right,
+      precision,
+    })),
+    results: book.results.map(({ id, metric, unit, value, display }) => ({
+      id,
+      metric,
+      unit,
+      value,
+      display,
+    })),
+  };
+}
+
+export function auditMeasurements(
+  index: ReturnType<typeof inferenceScope>['index'],
+  book?: VerifiedAnalysis,
+) {
+  const approved = arithmetic(book);
+  // Scope a calculation to the clause that actually cites its inputs. Two
+  // observations on the same page may be used for quite different claims.
+  // Preserve dependency order so an omitted input removes its descendants.
+  const measures = new Map<string, string[]>();
+  function measurements(target: Pick<Target, 'evidence'>) {
+    if (!book || !approved.results.length) return [];
+    const key = JSON.stringify(target.evidence);
+    const cached = measures.get(key);
+    if (cached) return cached;
+    const available = new Set<string>();
+    for (const input of book.plan.inputs) {
+      if (
+        target.evidence.some((id) => {
+          const passage = index.get(id);
+          return (
+            passage &&
+            id.startsWith(input.sourceIndex + '.') &&
+            passage.page === input.page &&
+            containsPassageQuote(passage.text, input.quote)
+          );
+        })
+      )
+        available.add(input.id);
+    }
+    for (const step of book.plan.steps) {
+      if (available.has(step.left) && available.has(step.right))
+        available.add(step.id);
+    }
+    const ids = [...available];
+    measures.set(key, ids);
+    return ids;
+  }
+  // Filter AFTER computing each target's dependency closure. Combining
+  // passages first could authorize a result no single target can verify.
+  function scopedArithmetic(batch: { measurementIds: string[] }[]) {
+    const allowed = new Set(batch.flatMap((row) => row.measurementIds));
+    if (!allowed.size) return { results: [] };
+    return {
+      inputs: approved.inputs?.filter((r) => allowed.has(r.id)),
+      steps: approved.steps?.filter((r) => allowed.has(r.id)),
+      results: approved.results.filter((r) => allowed.has(r.id)),
+    };
+  }
+  return { measurements, scopedArithmetic };
 }
 
 export function invalidAssessment(batch: Target[], reviews: Review[]) {
@@ -176,24 +188,44 @@ export function invalidAssessment(batch: Target[], reviews: Review[]) {
     reviews.some((r, i) => r.id !== batch[i].id)
   )
     return 'Check every supplied target exactly once in order, using the original id.';
+  const missingBasis: number[] = [];
+  const incomplete: number[] = [];
+  const invalidEvidence: number[] = [];
   for (const [i, r] of reviews.entries()) {
-    if (![r.basis, r.test, r.alternative].every((s) => s.trim().length >= 4))
-      return (
-        'For id ' +
-        r.id +
-        ' state the observation, a specific alternative and a distinguishing test.'
-      );
+    if (r.verdict === 'noncausal') {
+      if (!r.basis.trim()) missingBasis.push(r.id);
+    } else if (
+      ![r.basis, r.test, r.alternative].every((s) => s.trim().length >= 4)
+    ) {
+      incomplete.push(r.id);
+    }
     if (
       r.evidence.some((id) => !batch[i].evidence.includes(id)) ||
       (!r.evidence.length &&
         ['identified_effect', 'attributed_explanation'].includes(r.verdict))
     )
-      return (
-        'For id ' +
-        r.id +
-        ' cite only its actual evidence IDs. An effect or attribution needs at least one. Without support use unsupported.'
-      );
+      invalidEvidence.push(r.id);
   }
+  const issues = [];
+  if (missingBasis.length)
+    issues.push(
+      'Ids ' +
+        missingBasis.join(', ') +
+        ': basis must be nonempty even for noncausal. State what each sentence reports and why there is no causal assertion. Only alternative and test may be empty for noncausal.',
+    );
+  if (incomplete.length)
+    issues.push(
+      'Ids ' +
+        incomplete.join(', ') +
+        ': state the observation in basis, a specific alternative and a distinguishing test. Each must contain at least four characters.',
+    );
+  if (invalidEvidence.length)
+    issues.push(
+      'Ids ' +
+        invalidEvidence.join(', ') +
+        ': cite only the evidence IDs listed for each claim. An effect or attribution needs at least one. Without support use unsupported.',
+    );
+  return issues.join(' ') || undefined;
 }
 
 const rebuttal = z.strictObject({
@@ -230,7 +262,7 @@ export function rebuttalProof(
 }
 
 const savedReviews = z.array(
-  resultSchema.shape.reviews.element.extend({
+  assessmentSchema.extend({
     line: z.number(),
     claim: z.string(),
   }),
@@ -253,7 +285,7 @@ export function verifyInferences(
   const { select, index } = inferenceScope(sources, protectedText);
   const targets = select(report);
   const reviews = savedReviews.safeParse(saved);
-  const proof = savedProof.safeParse(proofs ?? []);
+  const proof = savedProof.safeParse(proofs);
   if (
     !reviews.success ||
     !proof.success ||

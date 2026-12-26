@@ -5,7 +5,7 @@ import { markdownFences } from '@/lib/utils/citations';
 import { options } from '../MessageRenderer/EChart/engine';
 import {
   chartDisclosure,
-  comparison,
+  isTwoPeriodChart,
   parseChart,
   type ChartData,
 } from '../MessageRenderer/EChart/parse';
@@ -16,7 +16,7 @@ function renderPNG(data: ChartData) {
   const chart = init(document.createElement('div'), undefined, {
     renderer: 'canvas',
     width: 780,
-    height: comparison(data) ? 134 : 340,
+    height: isTwoPeriodChart(data) ? 134 : 340,
     devicePixelRatio: 1,
   });
   try {
@@ -38,7 +38,7 @@ export function illustratedReport(text: string, sources: Chunk[]) {
   const definitions: string[] = [];
   function figure(block: string, code: string) {
     try {
-      const { data, scenario } = parseChart(code, sources);
+      const { data, scenario, pages } = parseChart(code.trim(), sources);
       if (!data) return block;
       const png = renderPNG(data);
       if (!png.startsWith('data:image/png;base64,iVBOR')) return block;
@@ -49,7 +49,7 @@ export function illustratedReport(text: string, sources: Chunk[]) {
       );
       const note = escapeLabel(chartDisclosure(data, scenario));
       const refs = [...new Set(data.sourceIndices)]
-        .map((id) => linkedCitation(id, sources[id - 1]))
+        .map((id) => linkedCitation(id, sources[id - 1], pages?.get(id)))
         .join('');
       definitions.push('[' + id + ']: ' + png);
       return [

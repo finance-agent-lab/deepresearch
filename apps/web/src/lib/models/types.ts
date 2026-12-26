@@ -71,6 +71,8 @@ type StreamTextOutput = {
 
 type GenerateObjectInput = {
   schema: z.ZodTypeAny;
+  // Private validation only. A malformed object must never be returned as a result.
+  onInvalidObject?: (value: unknown) => void;
   messages: Message[];
   options?: GenerateOptions;
   signal?: AbortSignal;

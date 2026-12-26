@@ -1,6 +1,7 @@
 import type OpenAI from 'openai';
 import { z } from 'zod';
 import { traceModel } from '../../../trace.ts';
+import { assertModelContext, researchEffort } from '../../context.ts';
 import type { GenerateTextInput, GenerateTextOutput, Tool } from '../../types';
 import type { Message } from '../../../types';
 
@@ -44,8 +45,10 @@ export async function researchTools(
   model: string,
   { messages, tools = [], options, signal }: GenerateTextInput,
 ): Promise<GenerateTextOutput> {
-  const request: OpenAI.Responses.ResponseCreateParamsNonStreaming = {
+  const effort = researchEffort(model);
+  const request = {
     model,
+    ...(effort && { reasoning: { effort } }),
     store: false,
     tool_choice: 'required',
     input: history(messages),
@@ -55,7 +58,8 @@ export async function researchTools(
       strict: true,
     })),
     max_output_tokens: options?.maxTokens,
-  };
+  } satisfies OpenAI.Responses.ResponseCreateParamsNonStreaming;
+  assertModelContext(request);
   const record = traceModel('research_tools', request);
   let usage;
   let result: OpenAI.Responses.Response | undefined;
@@ -67,7 +71,9 @@ export async function researchTools(
         completion_tokens: result.usage.output_tokens,
       };
     if (result.status !== 'completed')
-      throw new Error('Incomplete research tool response');
+      throw Object.assign(new Error('Incomplete research tool response'), {
+        finishReason: result.incomplete_details?.reason ?? null,
+      });
     const ids = new Set<string>();
     const toolCalls = result.output.flatMap((item) => {
       if (

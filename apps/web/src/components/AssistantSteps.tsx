@@ -232,7 +232,10 @@ export default function AssistantSteps({
               {' '}
               ·{' '}
               {progress.group
-                ? `第 ${progress.group} 组，共 ${progress.total} 组`
+                ? `第 ${progress.group} 组，共 ${progress.total} 组` +
+                  (progress.block
+                    ? ' · 第 ' + progress.block + '/' + progress.blocks + ' 块'
+                    : '')
                 : `共 ${progress.total} 组`}
             </span>
           )}
@@ -265,20 +268,25 @@ export default function AssistantSteps({
                 }
               />
             ))}
-            {reports.map(({ stage, group, total, elapsedMs }, index) => (
-              <TraceLine
-                key={index}
-                icon={reportSteps[stage].icon}
-                title={reportSteps[stage].label}
-                description={
-                  group ? `第 ${group} 组，共 ${total} 组` : undefined
-                }
-                elapsed={timestamp(message.createdAt, elapsedMs)}
-                status={
-                  live && index === reports.length - 1 ? 'running' : undefined
-                }
-              />
-            ))}
+            {reports.map(
+              ({ stage, group, total, block, blocks, elapsedMs }, index) => (
+                <TraceLine
+                  key={index}
+                  icon={reportSteps[stage].icon}
+                  title={reportSteps[stage].label}
+                  description={
+                    group
+                      ? `第 ${group} 组，共 ${total} 组` +
+                        (block ? ' · 第 ' + block + '/' + blocks + ' 块' : '')
+                      : undefined
+                  }
+                  elapsed={timestamp(message.createdAt, elapsedMs)}
+                  status={
+                    live && index === reports.length - 1 ? 'running' : undefined
+                  }
+                />
+              ),
+            )}
             {live && !progress && (writing || !count) && (
               <TraceLine
                 icon={PencilLine}

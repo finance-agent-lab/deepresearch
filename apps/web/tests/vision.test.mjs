@@ -354,25 +354,20 @@ test('upload index isolates page, method and warning through retrieval, includin
   assert.equal(failures[0].fileName, 'bad.png');
   assert.deepEqual(files[0].visual, { recognized: 1, skipped: 1 });
   assert.deepEqual(files[0].pdf.emptyPages, [2]);
-  const indexed = Manager.getFileChunks(files[0].fileId);
+  const { readUploads } = await import('../src/lib/uploads/archive.ts');
+  const indexed = readUploads(Manager.uploadsDir, [files[0].fileId])[0]
+    .originals;
   assert.ok(
     indexed.some((c) => c.page === 3 && !c.method && /38.66/.test(c.content)),
   );
   const chunks = indexed.filter((c) => c.method === 'vision');
   assert.ok(
-    chunks.length > 1 &&
-      chunks.every(
-        (c) => c.page === 1 && c.content.startsWith('[视觉识别 待核]'),
-      ),
+    chunks.length === 1 &&
+      chunks[0].page === 1 &&
+      chunks[0].content.includes('North'),
   );
-  const { openPassages } = await import('../src/lib/retrieval/passages.ts');
-  const index = openPassages(files.map((f) => f.fileId));
-  t.after(() => index.close());
-  const hits = index.search(
-    ['North 325.18 TWh', 'Native appendix'],
-    10,
-    new Set(),
-  );
+  const { default: Store } = await import('../src/lib/uploads/store.ts');
+  const hits = await new Store(files.map((f) => f.fileId)).originals();
   assert.ok(
     hits.some(
       (c) =>

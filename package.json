@@ -17,6 +17,7 @@
     "trace:report": "node scripts/run-report.mjs",
     "monitor:prose": "node scripts/monitor-prose.mjs",
     "trace:review": "node scripts/inspect-report.mjs",
+    "eval:depth": "node scripts/evaluate-depth.mjs",
     "test:report": "pnpm --filter @vane/web test:report",
     "test:vision": "pnpm --filter @vane/web test:vision",
     "test:search": "pnpm --filter @vane/web test:search",

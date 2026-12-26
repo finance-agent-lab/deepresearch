@@ -1,3 +1,5 @@
+import { fixtureBrief, finalReview, intent } from './research-fixtures.mjs';
+import { inferenceScope } from '../src/lib/agents/search/reportInferenceScope.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -31,16 +33,31 @@ async function inspect(
   t,
   {
     prompt = '对照实验，一段话',
-    text = answer,
+    text = analysis.text,
     treatment = 'analysis',
     interpretationLine = 3,
-    argument,
-    integration,
-    grounding,
+    argument = analysis.argument,
+    integration = null,
+    grounding = {
+      evidenceChecks: [
+        {
+          id: 1,
+          line: 2,
+          claim: '同期空白样本也发生变化',
+          quote: '同期空白样本也发生变化。',
+        },
+      ],
+      contrast: null,
+    },
+    financial = false,
+    problems = [],
     old = false,
+    falseResolution = false,
     finance,
+    taskAnswers,
     final = true,
     flags = [],
+    pipelineEvents = [],
   } = {},
 ) {
   const dir = await mkdtemp(join(tmpdir(), 'vane-inspect-'));
@@ -59,7 +76,67 @@ async function inspect(
       },
     ],
   };
-  const report = { sections: [section], ...(!old && { design }) };
+  const mandate = financial
+    ? { kind: 'sector', cutoff: '2026-01-01', current: false }
+    : null;
+  const report = old
+    ? { sections: [section] }
+    : fixtureBrief(
+        [source],
+        {
+          sections: [section],
+          design,
+          finance: mandate,
+          questions: [
+            {
+              sectionIndex: 1,
+              question: design.chapters[0].question,
+              alternative: design.chapters[0].alternative,
+              scope: design.scope,
+              status: falseResolution ? 'verified' : 'partial',
+              missing: falseResolution ? '' : '缺少相同环境下干预组的观测',
+              impact: '不能排除环境变化',
+              primary: true,
+              rival: 'untested',
+              next: 'none',
+              priority: 'secondary',
+              support: {
+                sourceIndex: 1,
+                quote: '同期空白样本也发生变化。',
+                page: 7,
+              },
+              counter: [],
+            },
+          ],
+        },
+        { finance: mandate, writing: { concise: true } },
+      );
+  if (taskAnswers) {
+    report.intent.requestScope.tasks = [
+      { wording: '变化能否归因于干预', question: '能否归因于干预？' },
+      { wording: '可替代的解释', question: '有哪些替代解释？' },
+    ];
+    report.taskSections = [1, 1];
+    report.taskEvidence = [1, 2].map((taskIndex) => ({
+      taskIndex,
+      sourceIndex: 1,
+      page: 7,
+      quote: '同期空白样本也发生变化。',
+      gap: '',
+    }));
+  }
+  const reviews = inferenceScope([source], [])
+    .select(text)
+    .map(({ id, line, claim, evidence }) => ({
+      id,
+      line,
+      claim,
+      evidence,
+      verdict: 'bounded',
+      basis: '实测样本共同变化',
+      alternative: '环境存在差异',
+      test: '同一环境下复核',
+    }));
   const synthesis = {
     answer: '归因待核',
     tension: '环境变化',
@@ -81,7 +158,12 @@ async function inspect(
       { round: 1, name: 'web_search', results: [source.metadata] },
     ],
     ['research.end', { report }],
-    ...(grounding ? [['writer.start', { citationReview: true }]] : []),
+    [
+      'writer.start',
+      { brief: report, citationReview: true, inferenceReview: true },
+    ],
+    ['computations', { analysis: report.analysis }],
+    ['inference', { pass: 1, reviews }],
     ['groups', { groups: [[section]] }],
     [
       'review',
@@ -91,6 +173,7 @@ async function inspect(
             sectionIndex: 1,
             sourceIndex: 1,
             role: 'counter',
+            counterTo: '这批样本的变化全部由干预引起。',
             quote: '同期空白样本也发生变化。',
             page: 7,
           },
@@ -106,11 +189,26 @@ async function inspect(
             {
               pass: 1,
               integration,
+              ...(taskAnswers && { taskAnswers }),
               ...grounding,
+              rebuttalEvidence: [],
               chapterChecks: [
                 {
                   line: 2,
                   argument,
+                  counterChecks: argument
+                    ? [
+                        {
+                          counterIndex: 1,
+                          disposition: 'weakened',
+                          line: 2,
+                          quote: '同期空白样本也发生变化',
+                          observation: '同期空白样本也发生变化',
+                          reason: '环境波动也能改变测量结果',
+                          effect: '无法把全部变化归因于干预',
+                        },
+                      ]
+                    : [],
                   finance,
                   finding: '存在共同变化',
                   limitation: '因果未明',
@@ -127,8 +225,8 @@ async function inspect(
       : []),
     ...(final
       ? [
-          ['final_review', { issues: [] }],
-          ['writer.end', { groupCount: 1, unresolved: [] }],
+          ['final_review', finalReview(text, [source], problems)],
+          ['writer.end', { groupCount: 1, unresolved: [], comparisonCount: 0 }],
         ]
       : []),
   ];
@@ -142,7 +240,11 @@ async function inspect(
       characters: text.length,
     }),
     'events.jsonl': events
-      .map(([name, data]) => JSON.stringify({ name: 'report.' + name, data }))
+      .flatMap(([name, data]) => [
+        ...(name === 'group.end' ? pipelineEvents : []),
+        ['report.' + name, data],
+      ])
+      .map(([name, data]) => JSON.stringify({ name, data }))
       .join('\n'),
     'report.md': reportMarkdown(text, [source]),
   }))
@@ -164,10 +266,10 @@ test('a short topic is checked against its own plan, source pages and final edit
   assert.equal(status, 0);
   assert.equal(review.profile, 'general');
   assert.deepEqual(review.outline[0].counterIds, [1]);
-  assert.match(review.outline[0].interpretationText, /共同环境/);
+  assert.match(review.outline[0].interpretationText, /环境波动/);
   assert.match(md, /同期对照/);
   assert.doesNotMatch(md, /2026–2030|公司章节|悲观|目标价|附录 D/);
-  assert.equal((await inspect(t, { old: true })).status, 0);
+  assert.equal((await inspect(t, { old: true })).status, 1);
 });
 
 test('misplaced evidence, a missing chapter, descriptive prose or missing review fail closed', async (t) => {
@@ -177,6 +279,7 @@ test('misplaced evidence, a missing chapter, descriptive prose or missing review
     [{ treatment: 'descriptive_only' }, /分析/],
     [{ interpretationLine: 1 }, /分析/],
     [{ final: false }, /终审/],
+    [{ falseResolution: true }, /原件和独立对照/],
     [{ text: answer.replace('[1]', '[99]') }, /越界/],
   ]) {
     const { status, review } = await inspect(t, fixture);
@@ -201,6 +304,21 @@ const analysis = {
   integration: null,
 };
 
+test('trace replay rejects overlapping answer spans in the last editor decision', async (t) => {
+  const taskAnswers = ['无法把全部变化归因于干预', '全部变化归因于干预'].map(
+    (quote, i) => ({
+      taskIndex: i + 1,
+      outcome: 'answered',
+      answer: { line: 3, quote },
+      basis: { line: 2, quote: '同期空白样本也发生变化' },
+    }),
+  );
+  const { status, review } = await inspect(t, { ...analysis, taskAnswers });
+  assert.equal(status, 1);
+  assert.equal(review.trace.requested.status, 'failed');
+  assert.match(review.issues.join(' '), /逐项定位用户要求的答案/);
+});
+
 test('grounding replay checks the cited sentence against its own source and rejects a missing verification record', async (t) => {
   const checks = [
     {
@@ -219,6 +337,7 @@ test('grounding replay checks the cited sentence against its own source and reje
   assert.equal(good.review.trace.grounding.status, 'verified');
   const extra = await inspect(t, {
     ...analysis,
+    problems: ['9123万元'],
     text: analysis.text + '\n企业营业收入为9123万元 [1]（PDF 第 7 页）。',
     grounding: { evidenceChecks: checks, contrast: null },
   });
@@ -281,11 +400,11 @@ test('an editor note or a fabricated counterexample cannot replace an excerpt fr
   }
 });
 
-test('the exact power outline or explicit profile retains the specialist checks', async (t) => {
+test('only an explicit profile enables specialist checks', async (t) => {
   const original =
     '双向赋能：人工智能与中国电力市场深度研究报告\n# 强制完整目录\n## 执行摘要\n1.3 三情景预测\n# 写作强制规则';
   for (const fixture of [
-    { prompt: original },
+    { prompt: original, flags: ['--profile=ai-power'] },
     { flags: ['--profile=ai-power'] },
   ]) {
     const { review, status, md } = await inspect(t, fixture);
@@ -295,7 +414,7 @@ test('the exact power outline or explicit profile retains the specialist checks'
     assert.match(md, /2026–2030/);
   }
   assert.equal(
-    (await inspect(t, { prompt: 'AI 与电力' })).review.profile,
+    (await inspect(t, { prompt: original })).review.profile,
     'general',
   );
 });
@@ -310,7 +429,7 @@ test('financial replay checks the final line against its native evidence even af
     basis: '同一批样本',
     reversal: '改用独立对照组',
   };
-  const ok = await inspect(t, { prompt, finance });
+  const ok = await inspect(t, { prompt, financial: true, finance });
   assert.equal(ok.status, 0);
   assert.match(ok.md, /金融研究复核/);
   for (const invalid of [
@@ -319,7 +438,7 @@ test('financial replay checks the final line against its native evidence even af
     { ...finance, page: 4 },
     { ...finance, verdict: 'correct' },
   ]) {
-    const bad = await inspect(t, { prompt, finance: invalid });
+    const bad = await inspect(t, { prompt, financial: true, finance: invalid });
     assert.equal(bad.status, 1);
     assert.match(bad.review.issues.join(' '), /金融/);
   }
@@ -330,6 +449,19 @@ test('incomplete runs expose the last stage, final compression and continuation 
   t.after(() => rm(dir, { recursive: true, force: true }));
   await writeFile(join(dir, 'run.json'), JSON.stringify({ status: 'failed' }));
   const events = [
+    [
+      'research.intent',
+      intent({
+        customOutline: true,
+        requestScope: {
+          title: null,
+          sectionCount: 3,
+          headings: [{ text: '封面', role: 'format', children: [] }],
+          tasks: [],
+          challenges: [],
+        },
+      }),
+    ],
     ['report.research.start', {}],
     [
       'report.plan',
@@ -392,4 +524,152 @@ test('incomplete runs expose the last stage, final compression and continuation 
     compressed: 1,
     partialDocuments: 1,
   });
+});
+
+test('a recovered draft stop is visible in review and monitor without failing publication', async (t) => {
+  const pipelineEvents = [
+    ['report.context.budget', { windowTokens: 512, maxOutput: 40 }],
+    ['report.evidence.budget', { omittedWindows: 10 }],
+    ['report.evidence.budget', { omittedWindows: 2 }],
+    ['report.draft.start', { attempt: 1 }],
+    ['model.request', { callId: 1, kind: 'stream' }],
+    [
+      'model.response',
+      {
+        callId: 1,
+        kind: 'stream',
+        response: { finishReason: 'length', content: 'private draft' },
+        usage: { prompt_tokens: 90, completion_tokens: 40 },
+      },
+    ],
+    ['report.draft.end', { attempt: 1, truncated: true }],
+    ['report.draft.start', { attempt: 2 }],
+    ['model.request', { callId: 2, kind: 'stream' }],
+    [
+      'model.response',
+      {
+        callId: 2,
+        kind: 'stream',
+        response: { finishReason: 'stop' },
+        usage: { prompt_tokens: 110, completion_tokens: 5, total_tokens: 115 },
+      },
+    ],
+    ['report.draft.end', { attempt: 2, truncated: false, overlap: 0 }],
+    ['report.citations.positioned', { attempt: 2 }],
+  ];
+  const { review, status, md, dir } = await inspect(t, { pipelineEvents });
+  assert.equal(status, 0);
+  const p = review.trace.pipeline;
+  assert.equal(p.model.length, 1);
+  assert.equal(p.model.stop, 1);
+  assert.equal(p.model.unanswered, 0);
+  assert.equal(p.model.maxPromptTokens, 110);
+  assert.equal(p.model.maxCompletionTokens, 40);
+  assert.equal(p.model.maxTotalTokens, 130);
+  assert.equal(p.lengthStops, 1);
+  assert.equal(p.continuations, 1);
+  assert.equal(p.continuationOverlaps, 0);
+  assert.equal(p.citationsPositioned, 1);
+  assert.equal(p.omittedWindows, 2);
+  assert.match(md, /预估输出上限 40，预留输出 未记录/);
+  assert.doesNotMatch(md, /undefined/);
+  const out = spawnSync(process.execPath, [monitor, dir], { encoding: 'utf8' });
+  assert.equal(out.status, 0, out.stderr);
+  for (const text of [md, out.stdout]) {
+    assert.match(text, /正常停止 1 次.*触及输出上限 1 次/);
+    assert.match(text, /省略 2 个窗口/);
+    assert.match(text, /续写响应 1.*引文位置调整 1 次/);
+    assert.doesNotMatch(text, /private/i);
+  }
+});
+
+test('missing finish, pending requests, output limits and rejected checks stay separate and private', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'vane-stops-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const rejected = {
+    stage: 'report.review',
+    attempt: 1,
+    feedback: 'private excerpt',
+  };
+  const events = [
+    ['model.request', { callId: 1, kind: 'completion' }],
+    ['model.response', { kind: 'vision', response: { status: 'ok' } }],
+    [
+      'model.response',
+      {
+        kind: 'research_tools',
+        response: { additionalInfo: { finishReason: 'tool_calls' } },
+      },
+    ],
+    [
+      'model.error',
+      {
+        kind: 'stream',
+        response: { finishReason: '' },
+        error: 'private failure',
+      },
+    ],
+    ['report.draft.error', { error: 'private failure' }],
+    [
+      'model.error',
+      {
+        kind: 'research_tools',
+        response: { finishReason: 'max_output_tokens' },
+      },
+    ],
+    [
+      'model.error',
+      { kind: 'completion', response: { finishReason: 'length' } },
+    ],
+    ['research.output_limit', rejected],
+    ['research.invalid_output', rejected],
+    [
+      'research.invalid_output',
+      { stage: 'private stage', feedback: 'private' },
+    ],
+    [
+      'model.response',
+      {
+        response: { finishReason: 'private reason' },
+        usage: { prompt_tokens: 'private' },
+      },
+    ],
+    ['model.response', { response: { finishReason: 'stop' } }],
+    [
+      'research.invalid_output',
+      { stage: 'report.quantities', feedback: 'private' },
+    ],
+    ['run.failed', { error: 'private error' }],
+  ];
+  await writeFile(join(dir, 'run.json'), JSON.stringify({ status: 'failed' }));
+  await writeFile(
+    join(dir, 'events.jsonl'),
+    events.map(([name, data]) => JSON.stringify({ name, data })).join('\n'),
+  );
+  const check = (...args) => {
+    const out = spawnSync(process.execPath, [monitor, dir, ...args], {
+      encoding: 'utf8',
+    });
+    assert.equal(out.status, 1, out.stderr);
+    assert.doesNotMatch(out.stdout + out.stderr, /private/i);
+    return out.stdout;
+  };
+  const p = JSON.parse(check('--json')).runs[0].pipeline;
+  assert.equal(p.stage, '数量核验');
+  assert.equal(p.draftFailures, 1);
+  assert.deepEqual(p.model, {
+    stop: 1,
+    toolCalls: 1,
+    length: 2,
+    missing: 1,
+    other: 1,
+    errors: 3,
+    unanswered: 1,
+  });
+  assert.deepEqual(p.outputLimits, { 'report.review': 1 });
+  assert.deepEqual(p.invalidOutputs, { other: 1, 'report.quantities': 1 });
+  const text = check();
+  assert.match(text, /缺少终止原因 1 次.*尚无结果 1 次/);
+  assert.match(text, /结构化输出达到上限.*写前分析 1 次/);
+  assert.match(text, /结构化核验未通过.*数量核验 1 次/);
 });

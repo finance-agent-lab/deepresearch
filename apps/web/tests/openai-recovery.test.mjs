@@ -4,6 +4,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import OpenAI from 'openai';
 import { z } from 'zod';
 import OpenAILLM from '../src/lib/models/providers/openai/openaiLLM.ts';
+import { searchError } from '../src/lib/agents/search/errors.ts';
 import { ModelRecovery } from '../src/lib/models/providers/openai/recovery.ts';
 import {
   rememberInterrupted,
@@ -194,9 +195,9 @@ test('retry only model tool selection, returning one validated action list', asy
   assert.deepEqual(requests[0], requests[1]);
 });
 
-test('HTTP, TLS, redirects, cancellation, model refusal and invalid streams never retry', async (t) => {
+test('HTTP failures on drafts, TLS errors, redirects, cancellation, refusals and invalid streams never retry', async (t) => {
   const queue = [
-    ...[401, 429, 503].map(
+    ...[401, 429, 503, 524].map(
       (status) => () =>
         Response.json(
           { error: { code: 'ECONNRESET', message: 'terminated' } },
@@ -302,4 +303,62 @@ test('a late private draft cannot escape when the deadline timer is delayed', as
     OpenAI.APIConnectionTimeoutError,
   );
   assert.equal(attempts, 1);
+});
+
+test('a private structured gateway timeout retries the exact high-effort request once within the shared budget', async (t) => {
+  const sent = [];
+  const client = model();
+  const check = () =>
+    client.generateObject({ ...input, schema: z.object({ ok: z.boolean() }) });
+  t.mock.method(globalThis, 'fetch', async (_, { body }) => {
+    sent.push(body);
+    if (sent.length === 2)
+      return Response.json({
+        choices: [
+          { message: { content: '{"ok":true}' }, finish_reason: 'stop' },
+        ],
+      });
+    return new Response('<html>timeout</html>', { status: 524 });
+  });
+  assert.deepEqual(await check(), { ok: true });
+  assert.equal(sent.length, 2);
+  assert.equal(sent[0], sent[1]);
+  assert.equal(JSON.parse(sent[1]).reasoning_effort, 'high');
+  const session = { id: 'web-report', getAllBlocks: () => [] };
+  const research = {
+    report: { sections: ['背景', '检验'] },
+    searchFindings: [],
+  };
+  const saved = { groups: ['已核验的背景'] };
+  await assert.rejects(check(), (e) => {
+    rememberInterrupted(session, 'same', research, saved, e);
+    return e.status === 524 && searchError(e).includes('网关');
+  });
+  assert.deepEqual(takeInterrupted(session, 'same').draft, saved);
+  assert.equal(takeInterrupted(session, 'same'), undefined);
+  assert.equal(sent.length, 4);
+  await assert.rejects(check(), (e) => e.status === 524);
+  assert.equal(sent.length, 5);
+});
+
+test('structured gateway recovery respects explicit refusal to retry and other HTTP statuses', async (t) => {
+  const statuses = [524, 503, 429, 401];
+  const client = model();
+  const fetch = t.mock.method(globalThis, 'fetch', async () => {
+    const status = statuses.shift();
+    return new Response('failure', {
+      status,
+      headers: status === 524 ? { 'x-should-retry': 'false' } : {},
+    });
+  });
+  for (const status of [...statuses]) {
+    await assert.rejects(
+      client.generateObject({
+        ...input,
+        schema: z.object({ ok: z.boolean() }),
+      }),
+      (e) => e.status === status,
+    );
+  }
+  assert.equal(fetch.mock.callCount(), 4);
 });

@@ -1,3 +1,5 @@
+import type { Chunk } from '../../types';
+
 // A missing locator means the whole source can be checked. A malformed
 // explicit locator must never silently fall back to that broader scope.
 export function citedWebParagraphs(text: string, ref: { end: number }) {
@@ -29,7 +31,15 @@ export function webScope(text: string, refs: { end: number }[]) {
 // A continued table carries its header in the same evidence passage, but
 // an explicit citation to the header alone cannot borrow a later data row.
 const marker = /^(?:同表 )?\[网页 第 (\d+) 段\][ \t]*$/gm;
-export function webParagraphParts(content: string) {
+export function webParagraphParts(content: string, source?: Chunk) {
+  return webParagraphEntries(content, source).map(({ paragraph, text }) => ({ paragraph, text }));
+}
+
+export function webParagraphEntries(content: string, source?: Chunk) {
+  // Only the paragraph reader assigns these addresses. A literal body
+  // can itself discuss or reproduce a tag without changing its address.
+  if (source?.metadata.plainBody || source?.metadata.retrievalMethod === 'original')
+    return [];
   const markers = [...content.matchAll(marker)];
   return markers.flatMap((m, i) => {
     const paragraph = Number(m[1]);
@@ -38,7 +48,7 @@ export function webParagraphParts(content: string) {
       .trim()
       .replace(/^\[(?:OCR|文字层损坏|视觉识别) 待核\]\s*/, '');
     return text && paragraph > 0 && Number.isSafeInteger(paragraph)
-      ? [{ paragraph, text }]
+      ? [{ paragraph, text, continuation: m[0].startsWith('同表 ') }]
       : [];
   });
 }
@@ -52,9 +62,10 @@ export function webParagraphs(content: string) {
 export function locatedTexts(
   passages: { content: string; text: string }[],
   paragraphs?: number[],
+  source?: Chunk,
 ) {
   if (!paragraphs) return passages.map((p) => p.text);
-  const parts = passages.flatMap((p) => webParagraphParts(p.content));
+  const parts = passages.flatMap((p) => webParagraphParts(p.content, source));
   if (paragraphs.some((n) => !parts.some((p) => p.paragraph === n))) return [];
   return parts
     .filter((p) => paragraphs.includes(p.paragraph))

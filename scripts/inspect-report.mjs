@@ -2,7 +2,13 @@
 // node scripts/inspect-report.mjs <run-directory> [--profile=ai-power]
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { inspectResearch, readOptional } from './inspect-research.mjs';
+import {
+  inspectResearch,
+  pipelineSummary,
+  readOptional,
+} from './inspect-research.mjs';
+import { counterSummary, logicSummary } from './research-depth.mjs';
+import { publicAnswerText } from '../apps/web/src/lib/utils/answerMarkdown.ts';
 import {
   maskNonProse,
   markdownFences,
@@ -17,10 +23,7 @@ if (!dir || (profile && profile !== '--profile=ai-power') || extra.length)
   );
 const read = (file) => readFile(join(dir, file), 'utf8');
 const prompt = await read('prompt.md');
-const power =
-  profile === '--profile=ai-power' ||
-  (prompt.includes('强制完整目录') &&
-    /双向赋能[：:]\s*人工智能与中国电力市场深度研究报告/.test(prompt));
+const power = profile === '--profile=ai-power';
 // A stopped research task may never reach publication. Still write actionable
 // diagnostics, marking the missing outputs as failures rather than scoring a draft.
 const answer = (await readOptional(dir, 'answer.md')) ?? '';
@@ -50,9 +53,7 @@ const years = [2026, 2027, 2028, 2029, 2030];
 const scenarios = ['悲观', '基准', '乐观'];
 const charts = [];
 let fence;
-const hidden = answer.replace(/<think>[\s\S]*?(?:<\/think>|$)/gi, (m) =>
-  m.replace(/[^\n]/g, ''),
-);
+const hidden = publicAnswerText(answer);
 const lines = maskNonProse(hidden).split(/\r?\n/);
 for (const block of markdownFences(hidden)) {
   const line = hidden.slice(0, block.index).split('\n').length;
@@ -332,15 +333,83 @@ const cell = (value) =>
     .replace(/[`\r\n]/g, ' ')
     .replaceAll('|', '\\|') +
   '`';
+const stopped = trace.status !== 'completed' && trace.pipeline;
 const md = [
   '# 研报运行检查',
   '',
   '本检查只记录可定位的文本和数据特征，不能判定事实真实或研究质量。行号从 1 开始。',
   '',
+  ...(stopped
+    ? [
+        '本次研究未完成，最后记录的阶段为' +
+          stopped.stage +
+          '。后续缺少的审核和发布记录可能由同一次中止引起。',
+        '',
+        ...pipelineSummary(stopped),
+        '',
+      ]
+    : []),
   issues.length
     ? '发现 ' + issues.length + ' 项异常或缺失的核验记录。'
     : '未发现结构或记录异常，内容仍需核对。',
   ...issues.map((s) => '- ' + cell(s)),
+  '',
+  '## 研究深度分项复核',
+  '',
+  '原件身份来自逐题审查。同页引用只表明出处吻合，能否支持具体断言另行核对。复算分母为底稿中要求呈现的结果。缺少分母的项目不计分。',
+  '',
+  ...(trace.comparisonReview?.count || trace.comparisonReview?.status === 'failed' ? [
+    trace.comparisonReview.status === 'verified'
+      ? `正文中 ${trace.comparisonReview.count} 处推导数值的独立复核记录与终稿及底稿吻合。`
+      : trace.comparisonReview.status === 'failed'
+        ? '正文推导数值的独立复核记录未通过核验。'
+        : '历史记录缺少对推导数值所属对象、期间和口径的独立复核。',
+  ] : []),
+  logicSummary(trace.depth.logic),
+  counterSummary(trace.depth.counterReview),
+  ...(trace.requested ? [
+    trace.requested.status === 'located'
+      ? `用户明确要求的 ${trace.requested.total} 项结果均已定位。按审稿记录，${trace.requested.answered} 项有直接答案，${trace.requested.limited} 项交代了判断边界与证据缺口。`
+      : `用户明确要求的 ${trace.requested.total} 项结果未通过逐项复核。`,
+  ] : []),
+  '反证处置定位只检查观测、引文、理由和影响在正文中的位置。命题复核单独核对整稿中提取的关系，仍可能漏掉隐含判断。',
+  '',
+  '| 观察项 | 通过数 / 可检查数 |',
+  '| --- | --- |',
+  ...Object.entries({
+    originals: '定位到原件的研究问题',
+    completeOriginalContext: '原件引文的邻文和表头齐备',
+    citedOriginals: '本章引用相同原件及物理页',
+    comparisons: '程序可复算且已在指定章呈现',
+    resolved: '原件与竞争解释检验齐备',
+    causalTest: '成稿可定位区分两种解释的检验',
+    counter: '反证处置已定位',
+    synthesis: '跨章综合判断与前文依据已定位',
+  }).map(([key, name]) => {
+    const v = trace.depth[key];
+    return (
+      '| ' + name + ' | ' + (v ? v.passed + ' / ' + v.total : '未评分') + ' |'
+    );
+  }),
+  '',
+  ...(trace.calculationReplay === 'verified'
+    ? trace.computations.analysis.results.map(
+        (r) => '- 已复算 ' + cell(r.metric) + ' ' + cell(r.display) + cell(r.unit),
+      )
+    : trace.computations?.analysis?.results?.length
+      ? ['- 底稿结果未能从最终原件复算。']
+      : []),
+  ...(trace.questions ?? []).map(
+    (q) =>
+      '- ' +
+      cell(q.question) +
+      ' · ' +
+      cell(q.status) +
+      ' · ' +
+      cell(q.impact) +
+      ' · ' +
+      cell(q.missing),
+  ),
   '',
   '## 研究与审核记录',
   '',
@@ -358,9 +427,32 @@ const md = [
     : '未记录单独的研究设计，以下按实际提纲核对。',
   ...(trace.scope ? ['研究范围　' + cell(trace.scope)] : []),
   `${trace.resume ? '原始运行检索' : '执行检索'} ${trace.searches.length} 次，已写入 ${trace.completed.length}/${trace.groups} 组，独立审稿 ${trace.editorialPass ?? 0} 轮。终审记录${trace.finalReview ? '已保存' : '缺失'}。`,
+  ...(!stopped ? pipelineSummary(trace.pipeline) : []),
+  trace.publication.status === 'verified'
+    ? `服务端分块回放通过。共 ${trace.publication.blocks} 块，逐段与保存的正文一致，覆盖到末字符。`
+    : trace.publication.status === 'failed'
+      ? '服务端分块回放未通过。' + trace.publication.problem
+      : '服务端分块回放未核验。未记录逐块接收位置和内容摘要。',
   ...(trace.pipeline?.reads
     ? [
         `原件读取 ${trace.pipeline.reads.attempts} 次，共享或命中缓存 ${trace.pipeline.reads.cached} 次，原件有选段或缩减 ${trace.pipeline.reads.reduced} 次，因存储上限未保留 ${trace.pipeline.reads.notRetained} 次。写作阶段重读成功 ${trace.pipeline.reads.reread} 次，新增 ${trace.pipeline.reads.added} 条证据，补查网络失败 ${trace.pipeline.reads.unavailable} 次。`,
+      ]
+    : []),
+  ...(trace.pipeline?.capacity
+    ? [
+        '本地预算采用的模型窗口 ' +
+          trace.pipeline.capacity.windowTokens +
+          ' token，预估输出上限 ' +
+          (trace.pipeline.capacity.maxOutput ?? '未记录') +
+          '，预留输出 ' +
+          (trace.pipeline.capacity.outputReserve ?? '未记录') +
+          '，初选证据估计 ' +
+          (trace.pipeline.capacity.selectedTokens ?? '未知') +
+          ' / ' +
+          (trace.pipeline.capacity.evidenceTokens ?? '未记录') +
+          '。补查可使用剩余证据空间，合计最多 ' +
+          (trace.pipeline.capacity.totalEvidenceTokens ?? '未记录') +
+          ' token。',
       ]
     : []),
   ...Object.entries(trace.pipeline?.context ?? {}).map(
@@ -396,72 +488,22 @@ const md = [
           cell(trace.financial.mandate.cutoff) +
           '，已记录 ' +
           trace.financial.checked +
-          ' 章原文核对，匹配到 ' +
-          trace.financial.bases.length +
-          ' 条统计基准。',
-        '',
-        ...trace.financial.missingReversals.map(
-          (s) => '- 建议补齐单季与累计的反向对照　' + cell(s.text),
-        ),
-        ...trace.financial.bases.map(
-          (b) =>
-            '- ' +
-            cell(
-              b.year +
-                '年1—' +
-                b.end +
-                '月 ' +
-                b.segment +
-                ' ' +
-                b.value +
-                b.unit +
-                '，同比 ' +
-                b.growth +
-                '%　#' +
-                b.sourceIndex,
-            ),
-        ),
-        '',
-        ...(trace.financial.comparisons.length
-          ? [
-              '同表披露的同比增速仅用于检查期间差异，不能解释具体回款原因。',
-              '',
-              '| 来源 | 原表期间 | 营收同比 | 经营现金流净额同比 |',
-              '|---|---|---:|---:|',
-              ...trace.financial.comparisons.map(
-                (r) =>
-                  '| #' +
-                  r.sourceIndex +
-                  ' 第 ' +
-                  r.page +
-                  ' 页 | ' +
-                  cell(r.period) +
-                  ' | ' +
-                  r.revenueGrowth +
-                  '% | ' +
-                  r.cashGrowth +
-                  '% |',
-              ),
-              '',
-            ]
-          : []),
+          ' 章原文核对。',
       ]
     : []),
   ...(trace.prose
     ? [
         '## 正文论证复核',
         '',
-        trace.prose.status === 'legacy'
-          ? '历史记录缺少论证摘录，本次只做文本诊断。'
-          : '实质章节 ' +
-            trace.prose.chapters +
-            '，定位分析 ' +
-            trace.prose.analyzed +
-            ' 章，保留判断 ' +
-            trace.prose.gaps +
-            ' 章，结尾联系 ' +
-            trace.prose.linkedChapters +
-            ' 章。原句定位不能代替专业判断。',
+        '实质章节 ' +
+          trace.prose.chapters +
+          '，定位分析 ' +
+          trace.prose.analyzed +
+          ' 章，保留判断 ' +
+          trace.prose.gaps +
+          ' 章，结尾联系 ' +
+          trace.prose.linkedChapters +
+          ' 章。原句定位不能代替专业判断。',
         ...trace.prose.results
           .filter((r) => r.verified)
           .map(
@@ -479,41 +521,26 @@ const md = [
         '',
       ]
     : []),
-  ...(trace.computedComparisons?.length
-    ? [
-        '## 原表计算',
-        '',
-        ...trace.computedComparisons.map(
-          (c) => '- ' + cell(c.section) + '　' + cell(c.text),
-        ),
-        '',
-      ]
-    : []),
   ...(trace.grounding
     ? [
         '## 引文与原文对照',
         '',
-        trace.grounding.status === 'legacy'
-          ? '生成时未记录逐来源复核，本次仅检查可定位的归因和引文问题。'
-          : '共 ' +
-            new Set(
-              trace.grounding.targets.map((t) => t.sourceIndex + '/' + t.page),
-            ).size +
-            ' 个来源与物理页组合，' +
-            trace.grounding.targets.filter((t) => t.focus).length +
-            ' 项定位到具体判断，' +
-            trace.grounding.targets.filter((t) => !t.focus).length +
-            ' 项抽取代表性主张。文字匹配只确认位置，仍须逐句核对证据是否支持推论。',
+        '共 ' +
+          new Set(
+            trace.grounding.targets.map((t) => t.sourceIndex + '/' + t.page),
+          ).size +
+          ' 个来源与物理页组合，' +
+          trace.grounding.targets.filter((t) => t.focus).length +
+          ' 项定位到具体判断，' +
+          trace.grounding.targets.filter((t) => !t.focus).length +
+          ' 项抽取代表性主张。文字匹配只确认位置，仍须逐句核对证据是否支持推论。',
         trace.grounding.inference
           ? '归因复核涉及 ' +
             trace.grounding.inference.count +
             ' 句，其中有依据的复议记录 ' +
             trace.grounding.inference.rebuttals +
             ' 项。离线重查记录与原文的对应关系，未重新调用模型。'
-          : '缺少新版归因复核记录，以下仅检查可定位的证据冲突。',
-        ...trace.grounding.causal.map(
-          (f) => '- 第' + f.line + '行　' + cell(f.reason),
-        ),
+          : '缺少归因复核记录，无法完成验收。',
         ...(trace.grounding.numericIssues.length
           ? [
               '',

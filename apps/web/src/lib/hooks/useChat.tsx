@@ -2,6 +2,8 @@
 
 import { Message } from '@/components/ChatWindow';
 import { Block } from '@/lib/types';
+import { chatStreamHeaders } from '../chatProtocol';
+import { invalidReport } from '../utils/reportIntegrity';
 import {
   createContext,
   useContext,
@@ -24,29 +26,26 @@ import {
   researchRequest,
   researchSourceError,
 } from './researchMode';
-import { isResearchReport, reportThread } from '../prompts/search/report';
 import {
   answerDuration,
+  answerText,
   completedHistory,
   completedTurnHistory,
   readChatStream,
+  requestHistory,
+  retryPlan,
 } from './chatStream';
 import { Widget } from '@/components/ChatWindow';
-import { restoreChatFile, type UploadedFile } from './uploadBatch';
+import { restoreAttachments, type UploadedFile } from './uploadBatch';
 
 export type Section = {
   message: Message;
   widgets: Widget[];
   parsedTextBlocks: string[];
   speechMessage: string;
-  thinkingEnded: boolean;
   allowMedia: boolean;
   suggestions?: string[];
 };
-
-function historyQuestions(history: [string, string][]) {
-  return history.flatMap(([role, text]) => (role === 'human' ? [text] : []));
-}
 
 // Completed messages are immutable. Reuse their parsed reports while the next
 // answer streams, without retaining older revisions of active messages.
@@ -124,7 +123,6 @@ const loadMessages = async (
   chatId: string,
   setMessages: (messages: Message[]) => void,
   setIsMessagesLoaded: (loaded: boolean) => void,
-  chatHistory: React.MutableRefObject<[string, string][]>,
   setSources: (sources: string[]) => void,
   setNotFound: (notFound: boolean) => void,
   setFiles: (files: File[]) => void,
@@ -148,25 +146,66 @@ const loadMessages = async (
   const data = await res.json();
   if (signal.aborted) return;
 
-  const messages = (data.messages as Message[]).map((message) => ({
-    ...message,
-    durationMs: answerDuration(message.responseBlocks),
-  }));
-
+  const rows = data.messages as (Message & {
+    replacement?: Pick<
+      Message,
+      'query' | 'backendId' | 'createdAt' | 'optimizationMode'
+    > & { selection: import('../db/saveChat').ChatSelection };
+  })[];
+  const committed: Message[] = rows.map((message) => {
+    if (
+      message.status === 'completed' &&
+      invalidReport(message.responseBlocks, message.optimizationMode)
+    )
+      return {
+        ...message,
+        status: 'error',
+        responseBlocks: [],
+        errorMessage: '报告正文、来源或审稿意见与终审版本不符。',
+      };
+    return { ...message, durationMs: answerDuration(message.responseBlocks) };
+  });
+  const pending = rows.findIndex((m) => m.replacement);
+  const replacement = rows[pending]?.replacement;
+  const messages: Message[] = !replacement
+    ? committed
+    : [
+        ...committed.slice(0, pending),
+        {
+          ...committed[pending],
+          query: replacement.query,
+          backendId: replacement.backendId,
+          createdAt: replacement.createdAt,
+          optimizationMode: replacement.optimizationMode,
+          status: 'answering',
+          responseBlocks: [],
+          durationMs: undefined,
+          errorMessage: null,
+        },
+      ];
   setMessages(messages);
-
-  console.debug(new Date(), 'app:messages_loaded');
-
   if (messages.length > 0) {
     document.title = messages[0].query;
   }
 
-  setFiles((data.chat.files ?? []).map(restoreChatFile));
+  const restored = restoreAttachments(data.chat.files ?? []);
+  setFiles(restored.files);
+  if (restored.rejected) toast.error('部分附件记录无效，请重新上传后再研究。');
 
-  chatHistory.current = completedHistory(messages);
   setSources(data.chat.sources ?? []);
   setIsMessagesLoaded(true);
-  return { last: messages.at(-1), sources: data.chat.sources ?? [] };
+  return {
+    last: messages.at(-1),
+    prefix: messages.slice(0, -1),
+    sources: replacement?.selection.sources ?? data.chat.sources ?? [],
+    retry: replacement
+      ? {
+          rollback: committed,
+          preserveOnFailure: true,
+          selection: replacement.selection,
+        }
+      : undefined,
+  };
 };
 
 export const chatContext = createContext<ChatContext>({
@@ -233,7 +272,6 @@ function ChatSession({
 
   const [researchEnded, setResearchEnded] = useState(false);
 
-  const chatHistory = useRef<[string, string][]>([]);
   const [messages, setMessages] = useState<Message[]>([]);
 
   const [files, setFiles] = useState<File[]>([]);
@@ -267,70 +305,52 @@ function ChatSession({
   );
 
   const sections = useMemo<Section[]>(() => {
-    return messages.map((msg, index) => {
+    return messages.map((msg) => {
       const cached = completedSections.get(msg);
       if (cached) return cached;
       const textBlocks: string[] = [];
       let speechMessage = '';
-      let thinkingEnded = false;
-      let suggestions: string[] = [];
 
       const sourceBlocks = msg.responseBlocks.filter(
         (block): block is Block & { type: 'source' } => block.type === 'source',
       );
       const sources = sourceBlocks.flatMap((block) => block.data);
+      const report =
+        msg.optimizationMode === 'deepResearch' ||
+        sourceBlocks.some((block) => block.requiresReview) ||
+        msg.responseBlocks.some((block) => block.type === 'reportReview');
 
       const widgetBlocks = msg.responseBlocks
         .filter((b) => b.type === 'widget')
         .map((b) => b.data) as Widget[];
 
-      msg.responseBlocks.forEach((block) => {
-        if (block.type === 'text') {
-          // A reviewed report arrives as a single long message. Parse it once
-          // after messageEnd confirms the server saved this version.
-          if (msg.reportProgress && msg.status === 'answering') return;
-          const { markdown, speech } = prepareAnswerMarkdown(
-            block.data,
-            sources,
-            msg.status === 'answering',
-            msg.query,
-          );
-          let processedText = markdown;
-          speechMessage += speech;
-
-          if (processedText.includes('<think>')) {
-            const openThinkTag = processedText.match(/<think>/g)?.length || 0;
-            const closeThinkTag =
-              processedText.match(/<\/think>/g)?.length || 0;
-
-            if (openThinkTag && !closeThinkTag) {
-              processedText += '</think> <a> </a>';
-            }
-          }
-
-          if (block.data.includes('</think>')) {
-            thinkingEnded = true;
-          }
-
-          textBlocks.push(processedText);
-        } else if (block.type === 'suggestion') {
-          suggestions = block.data;
-        }
-      });
+      const suggestions = msg.responseBlocks.findLast(
+        (block) => block.type === 'suggestion',
+      )?.data;
+      // Parse one document so fences, private spans and reference definitions
+      // work across saved blocks. A report is visible only after messageEnd.
+      const streaming = msg.status === 'answering';
+      if (
+        msg.status === 'completed' ||
+        (streaming && !report && !msg.reportProgress)
+      ) {
+        const { markdown, speech } = prepareAnswerMarkdown(
+          answerText(msg.responseBlocks),
+          sources,
+          streaming,
+          report ? 'report' : 'chat',
+        );
+        speechMessage = speech;
+        if (markdown.trim()) textBlocks.push(markdown);
+      }
 
       const section = {
         message: msg,
         parsedTextBlocks: textBlocks,
         speechMessage,
-        thinkingEnded,
         allowMedia:
           msg.status === 'completed' &&
-          reportThread(
-            msg.query,
-            messages
-              .slice(0, index)
-              .flatMap((m) => (m.status === 'completed' ? [m.query] : [])),
-          ).policy === 'open',
+          sourceBlocks.some((b) => b.allowMedia === true),
         suggestions,
         widgets: widgetBlocks,
       };
@@ -342,17 +362,26 @@ function ChatSession({
   const receive = async (
     message: Message,
     request: (signal: AbortSignal) => Promise<Response>,
+    prefix: Message[],
     allowedSources: string[] = sources,
+    retry?: {
+      rollback?: Message[];
+      preserveOnFailure: boolean;
+      selection?: import('../db/saveChat').ChatSelection;
+    },
   ) => {
     const controller = new AbortController();
     activeRequest.current = controller;
     setLoading(true);
     setResearchEnded(false);
     const { messageId, backendId, query } = message;
+    let persisted = backendId;
+    let accepted = false;
     const update = (changes: Partial<Message>) => {
       setMessages((prev) =>
         prev.map((m) =>
-          m.backendId === backendId && m.messageId === messageId
+          (m.backendId === backendId || m.backendId === persisted) &&
+          m.messageId === messageId
             ? { ...m, ...changes }
             : m,
         ),
@@ -360,6 +389,9 @@ function ChatSession({
     };
     try {
       const response = await request(controller.signal);
+      accepted = response.ok;
+      if (accepted)
+        persisted = response.headers.get('x-vane-session-id') ?? backendId;
       const blocks = await readChatStream(
         response,
         message.responseBlocks,
@@ -375,14 +407,20 @@ function ChatSession({
           update({ reportProgress, reportHistory });
         },
         controller.signal,
+        message.optimizationMode,
       );
       if (controller.signal.aborted) return;
+      if (retry?.selection) {
+        const restored = restoreAttachments(retry.selection.files);
+        setFiles(restored.files);
+        setSources(retry.selection.sources);
+        if (restored.rejected)
+          toast.error('部分附件记录无效，请重新上传后再研究。');
+      }
       const turn = completedTurnHistory(query, blocks);
-      const earlier = chatHistory.current;
-      const history = [...earlier, ...turn];
-      chatHistory.current = history;
       update({
         status: 'completed',
+        backendId: persisted,
         responseBlocks: blocks,
         durationMs: answerDuration(blocks),
         reportProgress: undefined,
@@ -392,9 +430,8 @@ function ChatSession({
       if (
         turn.at(-1)?.[0] !== 'assistant' ||
         !allowedSources.includes('web') ||
-        reportThread(query, historyQuestions(earlier)).policy !== 'open' ||
-        message.optimizationMode === 'deepResearch' ||
-        isResearchReport(query) ||
+        !blocks.some((b) => b.type === 'source' && b.allowMedia === true) ||
+        blocks.some((b) => b.type === 'reportReview') ||
         !blocks.some(
           (b) =>
             b.type === 'source' &&
@@ -412,7 +449,7 @@ function ChatSession({
         }, 200);
       }
       if (!blocks.some((b) => b.type === 'suggestion')) {
-        void getSuggestions(history)
+        void getSuggestions([...completedHistory(prefix), ...turn])
           .then((suggestions) => {
             if (!suggestions?.length) return;
             update({
@@ -435,7 +472,13 @@ function ChatSession({
         !(error instanceof SyntaxError || error instanceof TypeError)
           ? error.message
           : '回答传输失败，请检查连接或刷新后重试。';
+      if (retry?.rollback && (!accepted || retry.preserveOnFailure)) {
+        setMessages(retry.rollback);
+        toast.error(errorMessage + ' 已保留原对话。');
+        return;
+      }
       update({
+        backendId: persisted,
         status: 'error',
         errorMessage,
         durationMs: Math.max(
@@ -487,7 +530,6 @@ function ChatSession({
         chatId,
         setMessages,
         setIsMessagesLoaded,
-        chatHistory,
         setSources,
         setNotFound,
         setFiles,
@@ -506,9 +548,12 @@ function ChatSession({
             (signal) =>
               fetch(`/api/reconnect/${last.backendId}`, {
                 method: 'POST',
+                headers: chatStreamHeaders,
                 signal,
               }),
+            stored.prefix,
             stored.sources,
+            stored.retry,
           );
         })
         .catch(() => {
@@ -539,29 +584,22 @@ function ChatSession({
       : -1;
     if (rewriting && index === -1) return false;
     const mode = defaultResearchMode;
-    const history = rewriting
-      ? completedHistory(messages.slice(0, index))
-      : chatHistory.current;
-    const sourceError = researchSourceError(
-      mode,
-      message,
-      sources,
-      files.length,
-      historyQuestions(history),
-    );
+    const retry = rewriting ? retryPlan(messages, index) : undefined;
+    const prefix = retry?.prefix ?? messages;
+    const sourceError = researchSourceError(mode, sources, files.length);
     if (sourceError) {
       toast.error(sourceError);
       return false;
     }
-    // Check the user's current source restrictions before replacing history.
-    if (rewriting) chatHistory.current = history;
     if (messages.length <= 1) {
       window.history.replaceState(null, '', `/c/${chatId}`);
     }
 
     messageId = messageId ?? crypto.randomBytes(7).toString('hex');
-    const backendId = crypto.randomBytes(20).toString('hex');
-
+    // An HTTP rejection has no server-side turn. A retry of that local
+    // error is a new submission, never permission to replace a stored turn.
+    const backendId = 'local-' + crypto.randomBytes(20).toString('hex');
+    const replace = retry?.replace;
     const newMessage: Message = {
       messageId,
       chatId,
@@ -574,28 +612,33 @@ function ChatSession({
     };
 
     setMessages((prevMessages) => [
-      ...(rewriting ? prevMessages.slice(0, index) : prevMessages),
+      ...(retry?.prefix ?? prevMessages),
       newMessage,
     ]);
 
-    void receive(newMessage, (signal) =>
-      fetch('/api/chat', {
-        method: 'POST',
-        signal,
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          message: { messageId, chatId, content: message },
-          files: files.map((file) => file.fileId),
-          sources,
-          ...researchRequest(mode),
-          history,
-          chatModel: {
-            key: chatModelProvider.key,
-            providerId: chatModelProvider.providerId,
-          },
-          systemInstructions: localStorage.getItem('systemInstructions'),
+    void receive(
+      newMessage,
+      (signal) =>
+        fetch('/api/chat', {
+          method: 'POST',
+          signal,
+          headers: { 'Content-Type': 'application/json', ...chatStreamHeaders },
+          body: JSON.stringify({
+            message: { messageId, chatId, content: message, replace },
+            files: files.map((file) => file.fileId),
+            sources,
+            ...researchRequest(mode),
+            history: requestHistory(prefix),
+            chatModel: {
+              key: chatModelProvider.key,
+              providerId: chatModelProvider.providerId,
+            },
+            systemInstructions: localStorage.getItem('systemInstructions'),
+          }),
         }),
-      }),
+      prefix,
+      sources,
+      retry,
     );
     return true;
   };

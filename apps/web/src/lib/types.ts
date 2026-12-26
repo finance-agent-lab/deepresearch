@@ -45,12 +45,15 @@ export type TextBlock = {
 export type ReportReviewBlock = {
   id: string;
   type: 'reportReview';
+  digest: string;
   data: string;
 };
 
 export type SourceBlock = {
   id: string;
   type: 'source';
+  allowMedia?: boolean;
+  requiresReview?: true;
   data: Chunk[];
 };
 

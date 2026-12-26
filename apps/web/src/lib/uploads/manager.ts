@@ -1,19 +1,9 @@
 import { timeouts } from '../config/timeouts.ts';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import fs from 'node:fs';
-import {
-  indexPassages,
-  readPassages,
-  type Passage as StoredChunk,
-} from '../retrieval/indexFile.ts';
-import { splitText } from '../utils/splitText.ts';
-import {
-  hasPdfHeader,
-  pdfErrorReason,
-  parsePdf,
-  pdfMethodLabel,
-} from '@vane/pdf';
+import { saveUpload, uploadedFiles, type Passage } from './archive.ts';
+import { hasPdfHeader, pdfErrorReason, parsePdf } from '@vane/pdf';
+import { pdfPassages } from './pdf.ts';
 import officeParser from 'officeparser';
 
 import { InvalidImageError, normalizeImage } from '../vision/image.ts';
@@ -21,15 +11,8 @@ import { failedPdfSummary, pdfVisionFailure } from '../vision/pdf.ts';
 import type { VisionReader } from '../vision/reader';
 import type { UploadedFile } from '../hooks/uploadBatch';
 
-type RecordedFile = Pick<UploadedFile, 'pdf' | 'visual'> & {
-  id: string;
-  name: string;
-  filePath: string;
-  contentPath: string;
-  uploadedAt: string;
-};
 type Extracted = Pick<UploadedFile, 'pdf' | 'visual'> & {
-  chunks: StoredChunk[];
+  originals: Passage[];
 };
 
 class UnreadableUploadError extends Error {}
@@ -72,6 +55,8 @@ function uploadError(error: unknown, requested: boolean) {
   if (error instanceof Error && error.name === 'TimeoutError')
     return 'PDF 解析超时，请检查文件或延长 VANE_UPLOAD_PDF_TIMEOUT_MS。';
   const detail = pdfErrorReason(error);
+  if (detail === 'PdfResourceLimit')
+    return 'PDF 解码超出安全内存预算，请分卷上传。';
   if (detail === 'PasswordException')
     return '文件受密码保护，请上传解锁后的 PDF。';
   if (detail.includes('OCR required')) {
@@ -85,16 +70,6 @@ function uploadError(error: unknown, requested: boolean) {
   return '未提取到可用内容，请检查文件格式和文件是否损坏。';
 }
 
-function split(content: string, page?: number, label = ''): StoredChunk[] {
-  return splitText(content, 512, 128)
-    .filter((t) => t.trim())
-    .map((text) => ({
-      content: label ? label + '\n' + text : text,
-      page,
-      method: label === '[视觉识别 待核]' ? 'vision' : undefined,
-    }));
-}
-
 async function extract(
   buffer: Buffer,
   file: File,
@@ -102,31 +77,33 @@ async function extract(
   vision?: VisionReader,
 ): Promise<Extracted> {
   const extension = path.extname(file.name).toLowerCase();
+  // Vision consent applies to the images and PDFs shown in the picker.
+  // A differently labelled file cannot inherit it from another upload.
   if (
-    extension === '.pdf' ||
-    file.type === 'application/pdf' ||
-    hasPdfHeader(buffer)
-  ) {
+    extension !== '.pdf' &&
+    (file.type === 'application/pdf' || hasPdfHeader(buffer))
+  )
+    throw new UnreadableUploadError(
+      '检测到 PDF 内容，请用正确的 .pdf 扩展名上传。',
+    );
+  if (extension === '.pdf') {
     const limits = timeouts();
     const { pages, summary } = await parsePdf(buffer, {
       timeoutMs: limits.uploadPdf,
       visionTimeoutMs: limits.vision,
       profile: 'upload',
+      nativeOnly: true,
+      resumeNativeTimeout: true,
       signal,
       vision,
       ocr: false,
     });
     const failed = pdfVisionFailure(summary);
     if (failed) throw new UnreadableUploadError(visionError(failed));
-    const chunks = pages.flatMap(({ number, text, rows, method, visual }) => [
-      ...split(text, number, pdfMethodLabel(method)),
-      ...(rows.length ? split(rows.join('\n'), number) : []),
-      ...(visual ? split(visual, number, '[视觉识别 待核]') : []),
-    ]);
     const entries = summary.vision?.filter((v) => v.status !== 'blank') ?? [];
     const recognized = entries.filter((v) => v.status === 'ok').length;
     return {
-      chunks,
+      originals: pdfPassages(pages),
       pdf: summary,
       visual: entries.length
         ? { recognized, skipped: entries.length - recognized }
@@ -151,14 +128,26 @@ async function extract(
     if (result.status !== 'ok' || !result.text)
       throw new UnreadableUploadError(visionError(result.status));
     return {
-      chunks: split(result.text, undefined, '[视觉识别 待核]'),
+      originals: [{ content: result.text, method: 'vision' }],
       visual: { recognized: 1, skipped: 0 },
     };
   }
-  if (extension === '.txt' && !buffer.includes(0))
-    return { chunks: split(buffer.toString('utf8')) };
-  if (extension === '.docx' && buffer.toString('ascii', 0, 2) === 'PK')
-    return { chunks: split((await officeParser.parseOffice(buffer)).toText()) };
+  if (extension === '.txt' && !buffer.includes(0)) {
+    let content: string;
+    try {
+      content = new TextDecoder('utf-8', {
+        fatal: true,
+        ignoreBOM: true,
+      }).decode(buffer);
+    } catch {
+      throw new UnreadableUploadError('文本编码无效，请转换为 UTF-8 后上传。');
+    }
+    return { originals: [{ content }] };
+  }
+  if (extension === '.docx' && buffer.toString('ascii', 0, 2) === 'PK') {
+    const content = (await officeParser.parseOffice(buffer)).toText();
+    return { originals: [{ content }] };
+  }
   throw new UnreadableUploadError('文件格式不支持或不匹配。');
 }
 
@@ -168,48 +157,8 @@ class UploadManager {
     'data',
     'uploads',
   );
-  static uploadedFilesRecordPath = path.join(
-    this.uploadsDir,
-    'uploaded_files.json',
-  );
-
-  constructor() {
-    fs.mkdirSync(UploadManager.uploadsDir, { recursive: true });
-  }
-
-  private static getRecordedFiles(): RecordedFile[] {
-    if (!fs.existsSync(this.uploadedFilesRecordPath)) return [];
-    const data = fs.readFileSync(this.uploadedFilesRecordPath, 'utf8');
-    return JSON.parse(data).files;
-  }
-
-  private static addNewRecordedFile(record: RecordedFile) {
-    const files = this.getRecordedFiles();
-    files.push(record);
-    fs.writeFileSync(
-      this.uploadedFilesRecordPath,
-      JSON.stringify({ files }, null, 2),
-      { mode: 0o600 },
-    );
-  }
-
-  static getFile(fileId: string): RecordedFile | null {
-    return this.getRecordedFiles().find((file) => file?.id === fileId) ?? null;
-  }
-
-  static getFileChunks(
-    fileId: string,
-    file = this.getFile(fileId),
-  ): StoredChunk[] {
-    if (!file) return [];
-    try {
-      if (!file.contentPath.endsWith('.json'))
-        return readPassages(file.contentPath);
-      const data = JSON.parse(fs.readFileSync(file.contentPath, 'utf8'));
-      return Array.isArray(data?.chunks) ? data.chunks : [];
-    } catch {
-      return [];
-    }
+  static getFiles(fileIds: string[]) {
+    return uploadedFiles(this.uploadsDir, fileIds);
   }
 
   async processFiles(
@@ -219,6 +168,7 @@ class UploadManager {
   ) {
     const processed: UploadedFile[] = [];
     const failures: { fileName: string; message: string }[] = [];
+    let storageFailed = false;
     for (const file of files) {
       signal.throwIfAborted();
       const fileId = crypto.randomBytes(16).toString('hex');
@@ -227,56 +177,56 @@ class UploadManager {
         .slice(1)
         .replace(/[^a-z0-9]/gi, '')
         .slice(0, 12);
-      const stem = path.join(
-        UploadManager.uploadsDir,
-        crypto.randomBytes(16).toString('hex'),
-      );
-      const filePath = stem + '.' + extension;
-      const contentPath = stem + '.fts5.sqlite';
+      let writing = false;
       try {
         const buffer = Buffer.from(await file.arrayBuffer());
-        const { chunks, pdf, visual } = await extract(
+        const { originals, pdf, visual } = await extract(
           buffer,
           file,
           signal,
           vision,
         );
         signal.throwIfAborted();
-        indexPassages(contentPath, chunks);
-        signal.throwIfAborted();
-        fs.writeFileSync(filePath, buffer, { flag: 'wx', mode: 0o600 });
-        UploadManager.addNewRecordedFile({
-          id: fileId,
-          name: file.name,
-          filePath,
-          contentPath,
-          uploadedAt: new Date().toISOString(),
-          pdf,
-          visual,
-        });
+        if (!originals.length || originals.some((row) => !row.content.trim()))
+          throw new UnreadableUploadError('文件中没有可读取的文字。');
+        writing = true;
+        const contentId = saveUpload(
+          UploadManager.uploadsDir,
+          {
+            id: fileId,
+            name: file.name,
+            uploadedAt: new Date().toISOString(),
+            pdf,
+            visual,
+          },
+          buffer,
+          originals,
+        );
         processed.push({
           fileId,
+          contentId,
           fileName: file.name,
           fileExtension: extension,
           pdf,
           visual,
         });
       } catch (error) {
-        fs.rmSync(contentPath, { force: true });
-        fs.rmSync(filePath, { force: true });
         signal.throwIfAborted();
+        if (writing) storageFailed = true;
         failures.push({
           fileName: file.name,
-          message: uploadError(error, !!vision),
+          message: writing
+            ? '服务器未能保存附件，请检查存储空间、权限和附件库。'
+            : uploadError(error, !!vision),
         });
         console.warn(
-          'Skipped unreadable upload',
+          writing ? 'Failed to save upload' : 'Skipped unreadable upload',
           fileId,
           pdfErrorReason(error),
         );
       }
     }
-    return { files: processed, failures };
+    return { files: processed, failures, storageFailed };
   }
 }
 

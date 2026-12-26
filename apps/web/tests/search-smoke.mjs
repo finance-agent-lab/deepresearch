@@ -40,7 +40,7 @@ if (process.argv.includes('--with-model')) {
     chatModel: { providerId: chat.id, key: model },
   });
   assert.ok(result.sources?.length, 'No supporting sources in the answer');
-  const chart = /```echarts?\s*([\s\S]*?)```/i.exec(result.message);
+  const chart = /```echart\s*([\s\S]*?)```/i.exec(result.message);
   assert.ok(
     chart,
     'The answer did not contain a chart. Check model support and source coverage.',

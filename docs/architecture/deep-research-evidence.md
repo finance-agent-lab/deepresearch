@@ -1,12 +1,14 @@
 # Deep Research 原文、分析与审稿排查
 
+> 本文保留早期版本的实验结果、字符数和条数。下表中的页数、字数及取证预算均为历史记录。现行规则见[原件分块和验收](deep-research-depth.md)与 [PDF 解析预算](../../packages/pdf/README.md)。
+
 代码对照基线为 `5a7bd52`。排查对象包括实际下载的两份财报、既有检索和写作日志、固定输入的对照回放、模拟模型的全流程测试。不同统计有样本重叠，不能合并成成功率。这一轮没有用付费模型重新生成报告。
 
 **程序确实会在模型读到证据前丢掉内容。** 旧版对网页正文、纯文本和 CSV 在第 360,000 个 UTF-16 单元直接切断。即使取消这一步，正文提取器、选段和全局预算仍会改变写作模型能看到的材料。最严重的后果是把“摘录里没有”写成“原报告没有披露”，并基于剩下的数字解释原因。
 
 ## 从网络到写作输入
 
-| 环节 | 排查发现 | 当前处理和边界 |
+| 环节 | 排查发现 | 当时的处理和边界 |
 | --- | --- | --- |
 | 搜索与下载 | 搜索摘要只能定位，网页可能是验证页或无关转载。旧版第二轮候选失败后会提前结束。 | 质量报告每批最多读出 6 条，最多尝试 12 个新网址。仍有候选时继续补位。同一网址的成功下载可按新问题重读，失败可再试一次。 |
 | HTML、纯文本、CSV | 网页解析器可能把带样本限制的侧栏当成无关内容，长文还会丢尾部。 | 去掉 36 万字符切片。质量报告在有明确 main 或单篇 article 时保留清理后的正文和表格。脚本、导航、隐藏内容、独立 aside 等仍会过滤。无明确正文容器时依赖正文提取器。网页和渲染结果仍受 4 MiB 限制，超限会报读取失败。 |
@@ -54,6 +56,6 @@
 - `pnpm verify` 执行类型检查、静态检查、离线测试、生产构建和模拟服务的报告验收。
 - `node scripts/check-research-originals.mjs` 访问上述两份公共 PDF，不使用模型。上游原件、访问权限或 PDF 解析器变化时需查看失败页。
 - `node scripts/inspect-report.mjs <运行目录>` 离线检查一次运行并更新其检查报告。新日志的 `search.original`、`search.reread`、`report.evidence.budget`、`report.coverage.progress`、`report.followup` 和 `report.context` 可分别追查摘录、重读、选材、研究进展、补查和重复输入。旧日志没有的指标不能按零处理。
-- [补查及成稿测试](../../apps/web/tests/report-followup.test.mjs)、[取证测试](../../apps/web/tests/retrieval.test.mjs)、[定量复算测试](../../apps/web/tests/report-unit-results.test.mjs)和[核验测试](../../apps/web/tests/report-grounding.test.mjs)包含可公开的小样本。完整历史运行目录留在本机，不提交请求、私有原件或模型日志。
+- [补查及成稿测试](../../apps/web/tests/report-followup.test.mjs)、[取证测试](../../apps/web/tests/retrieval.test.mjs)、定量复算测试（当时的 `report-unit-results.test.mjs`）和[核验测试](../../apps/web/tests/report-grounding.test.mjs)包含可公开的小样本。完整历史运行目录留在本机，不提交请求、私有原件或模型日志。
 
 设计参考了按生成过程中的信息缺口触发检索的研究。[Active Retrieval Augmented Generation](https://aclanthology.org/2023.emnlp-main.495/)  长上下文中的信息位置会影响利用效果。[Lost in the Middle](https://aclanthology.org/2024.tacl-1.9/)  数值计算和自然语言推理分开实现的思路也有既有研究。[Program of Thoughts](https://arxiv.org/abs/2211.12588)  上表数字均来自本项目的测试和回放，没有运行这些论文的基准。

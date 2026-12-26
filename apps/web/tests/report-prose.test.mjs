@@ -30,6 +30,7 @@ const checks = [
   {
     line: 2,
     interpretationLine: 3,
+    counterChecks: [],
     treatment: 'analysis',
     argument: {
       judgment: '销量增加不能证明终端需求回升',
@@ -40,6 +41,7 @@ const checks = [
   {
     line: 5,
     interpretationLine: 5,
+    counterChecks: [],
     treatment: 'analysis',
     argument: {
       judgment: '收现增长仍有时点因素',
@@ -57,7 +59,7 @@ const links = {
   ],
 };
 function audit(text = report, entries = checks, bridge = links) {
-  return auditProse(text, sections, '行业深度研究', entries, bridge);
+  return auditProse(text, sections, false, entries, bridge);
 }
 
 test('a conditional conclusion uses evidence from two chapters including uncited reasoning', () => {
@@ -156,8 +158,8 @@ test('paragraph length counts visible prose without PDF locators, citations, cod
 test('neither self-reference, repeated evidence nor an appendix can substitute for cross-chapter synthesis', () => {
   const text = report + '[4]\n## 附录\n另一组客户样本没有这一现象[5]。';
   const scope = narrativeScope(
-    chapterLines(text, [...sections, { section: '附录' }]),
-    '深度',
+    chapterLines(text, [...sections, { section: '附录', role: 'supplement' }]),
+    false,
   );
   assert.deepEqual(scope.premiseLines, [[2], [5]]);
   for (const fromLine of [2, 7, 9]) {
@@ -203,13 +205,13 @@ test('tables, captions, code, quotes and program-generated lines do not count as
       .replace(reason, '')
       .replace('## 现金', formatted + '\n## 现金');
     assert.equal(
-      auditProse(text, sections.slice(0, 1), '深度', checks.slice(0, 1), null)
+      auditProse(text, sections.slice(0, 1), false, checks.slice(0, 1), null)
         .status,
       'failed',
     );
   }
   assert.equal(
-    auditProse(report, sections, '深度', checks, links, [report.split('\n')[2]])
+    auditProse(report, sections, false, checks, links, [report.split('\n')[2]])
       .status,
     'failed',
   );
@@ -221,6 +223,7 @@ test('even a cited gap must explain which comparison is missing and what cannot 
   const entry = {
     line: 2,
     interpretationLine: 3,
+    counterChecks: [],
     treatment: 'evidence_gap',
     argument: {
       reason: '资料未披露分渠道销量',
@@ -229,7 +232,7 @@ test('even a cited gap must explain which comparison is missing and what cannot 
     },
   };
   const inspect = (text, check) =>
-    auditProse(text, sections.slice(0, 1), '深度', [check], null);
+    auditProse(text, sections.slice(0, 1), false, [check], null);
   const ok = inspect(gap, entry);
   assert.equal(ok.gaps, 1);
   assert.equal(ok.analyzed, 0);
@@ -265,6 +268,7 @@ test('an event digest is still a digest after adding length, numbers and a gener
   );
   const facts = {
     line: 2,
+    counterChecks: [],
     treatment: 'analysis',
     interpretationLine: 2,
     argument: {
@@ -289,6 +293,7 @@ test('briefs still require reasoning, but a single concise answer need not add a
     '## 出货\nSales are a weak demand signal because dealers can restock with flat sell-through [1].';
   const entry = {
     line: 2,
+    counterChecks: [],
     treatment: 'analysis',
     interpretationLine: 2,
     argument: {
@@ -299,14 +304,14 @@ test('briefs still require reasoning, but a single concise answer need not add a
   };
   const inspect = (request) =>
     auditProse(text, sections.slice(0, 1), request, [entry], null);
-  assert.equal(inspect('A brief answer').status, 'verified');
-  assert.equal(inspect('Write a full report').status, 'failed');
+  assert.equal(inspect(true).status, 'verified');
+  assert.equal(inspect(false).status, 'failed');
 });
 
-test('legacy reviews never earn a pass and reused sources warn without requiring citation padding', () => {
+test('missing reviews never earn a pass and reused sources warn without requiring citation padding', () => {
   const text = report + '[1][2]';
-  const result = auditProse(text, sections, '深度', undefined, undefined);
-  assert.equal(result.status, 'legacy');
+  const result = auditProse(text, sections, false, undefined, undefined);
+  assert.equal(result.status, 'failed');
   assert.match(result.warnings.join(' '), /高度重合/);
   assert.equal(audit(text).status, 'verified');
 });
@@ -319,9 +324,9 @@ test('a leading executive judgment cannot supply the conclusion for a longer man
     const chapters = chapterLines(text, [
       { ...sections[0], section: heading },
       sections[1],
-      { ...sections[0], section: '附录：来源' },
+      { ...sections[0], section: '附录：来源', role: 'supplement' },
     ]);
-    const scope = narrativeScope(chapters, '行业深度研究');
+    const scope = narrativeScope(chapters, false);
     assert.deepEqual(scope.closingLines, [5, 6, 7]);
     assert.deepEqual(scope.premiseLines, [[2], [5]]);
   }
@@ -485,6 +490,7 @@ test('an interpretation can repeat the words of a previous question when the cho
         {
           line: 2,
           interpretationLine,
+          counterChecks: [],
           treatment: 'analysis',
           argument: {
             judgment: '应当推迟采购',

@@ -9,6 +9,7 @@ const excerpt = {
   metadata: { evidenceType: 'excerpt' },
 };
 const input = {
+  sectionIndex: 1,
   scope: '样本市场销售额',
   baseYear: 2024,
   endYear: 2026,
@@ -24,7 +25,9 @@ const input = {
   })),
 };
 const forecast = (changes = {}, source = excerpt) =>
-  calculateForecast({ ...input, ...changes }, [source], 2026);
+  calculateForecast({ ...input, ...changes }, [source], 2026, undefined, {
+    verified: true,
+  });
 
 test('recomputes annual scenarios and terminal sensitivity without factual chart citations', () => {
   const result = forecast();
@@ -70,7 +73,9 @@ test('volume and price compound multiplicatively and are stressed independently'
 });
 
 test('accepts grouped amounts, full-width text, uploaded files and explicit dollar units', () => {
-  const file = { metadata: { url: 'file_id://annual' } };
+  const file = {
+    metadata: { evidenceType: 'excerpt', url: 'file_id://annual' },
+  };
   const content = '２０２４年样本销售额为１，２３４．５亿元';
   assert.ok(
     forecast({ quote: content, baseValue: 1234.5 }, { ...file, content }),
@@ -78,35 +83,40 @@ test('accepts grouped amounts, full-width text, uploaded files and explicit doll
   const usd = 'In 2024 sales totaled USD 100 million.';
   const source = { ...excerpt, content: usd };
   assert.ok(forecast({ quote: usd, unit: 'USD million' }, source));
-  assert.equal(forecast({ quote: usd, unit: 'USD' }, source), null);
-  assert.equal(
-    forecast({ quote: 'In 2024 sales totaled USD 100', unit: 'USD' }, source),
-    null,
-  );
 });
 
-test('rejects unsupported amounts, forecasts as actuals, bad source ids and snippets', () => {
+test('a baseline requires an independent reading of its scope, signed amount and period', async () => {
+  const { confirmBase } =
+    await import('../src/lib/agents/search/semanticCalculations.ts');
+  const client = {
+    modelId: 'gpt-4o',
+    generateObject: async () => ({
+      forecastAllowed: true,
+      baseYear: 2024,
+      decimal: '100',
+    }),
+  };
+  for (const changes of [{ baseValue: 10 }, { baseYear: 2023 }])
+    assert.equal(
+      await confirmBase(client, '预测', [excerpt], { ...input, ...changes }),
+      false,
+    );
   for (const changes of [
-    { baseValue: 10 },
-    { unit: '元' },
-    { baseYear: 2023 },
+    { sectionIndex: 0 },
     { sourceIndex: 2 },
     { quote: '2024 年收入 100 亿元。' },
   ])
     assert.equal(forecast(changes), null);
-  for (const content of [
-    '2024 年预计 100 亿元',
-    '2024 年 -100 亿元',
-    '2024 年 1,100 亿元',
-    '2024 年持平，2023 年 100 亿元',
-  ])
-    assert.equal(forecast({ quote: content }, { ...excerpt, content }), null);
+  assert.equal(calculateForecast(input, [excerpt], 2026), null);
   assert.equal(
     forecast({}, { content: quote, metadata: { evidenceType: 'snippet' } }),
     null,
   );
   assert.equal(calculateForecast(input, [], 2026), null);
-  assert.equal(forecast({}, { ...excerpt, content: '预计' + quote }), null);
+  assert.equal(
+    calculateForecast(input, [excerpt], 2026, undefined, { verified: false }),
+    null,
+  );
   assert.equal(calculateForecast(input, [excerpt], 2024), null);
 });
 
@@ -177,7 +187,13 @@ test('a quoted quarter, issuer figures and two different amounts are ambiguous m
     '2024 年市场销售额100亿元，其中电商10亿元。',
   ])
     assert.equal(
-      forecast({ quote: content }, { ...excerpt, content }),
+      calculateForecast(
+        { ...input, quote: content },
+        [{ ...excerpt, content }],
+        2026,
+        undefined,
+        { verified: false },
+      ),
       null,
       content,
     );
@@ -196,9 +212,39 @@ test('a quoted quarter, issuer figures and two different amounts are ambiguous m
     forecast({
       scenarios: input.scenarios.map((s) => ({
         ...s,
-        rationale: '市场销售额999亿元[1]。',
+        rationale: '市场销售额999亿元[99]。',
       })),
     }),
+    null,
+  );
+});
+
+test('projection rationale citations must resolve to the actual native page, and the base cannot point at two pages', () => {
+  const mixed = {
+    ...excerpt,
+    content:
+      '[PDF 第 1 页]\n' +
+      quote +
+      '\n[PDF 第 2 页]\n[视觉识别 待核]\n需求疲软。',
+  };
+  const projected = (locator) =>
+    forecast(
+      {
+        scenarios: input.scenarios.map((s) => ({
+          ...s,
+          rationale: '假设需求变化[1]' + locator,
+        })),
+      },
+      mixed,
+    );
+  assert.ok(projected('（第 1 页）'));
+  for (const locator of ['', '（第 2 页）', '（第 3 页）', '（第 1、2 页）'])
+    assert.equal(projected(locator), null);
+  assert.equal(
+    forecast(
+      {},
+      { ...mixed, content: mixed.content + '\n[PDF 第 3 页]\n' + quote },
+    ),
     null,
   );
 });

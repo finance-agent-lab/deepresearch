@@ -4,10 +4,16 @@ import { Calculator, Equal } from 'lucide-react';
 
 type CalculationWidgetProps = {
   expression: string;
-  result: number;
+  result: string;
 };
 
 const Calculation = ({ expression, result }: CalculationWidgetProps) => {
+  if (
+    typeof expression !== 'string' ||
+    typeof result !== 'string' ||
+    !result.trim()
+  )
+    return null;
   return (
     <div className="rounded-lg border border-light-200 dark:border-dark-200">
       <div className="p-4 space-y-4">
@@ -33,8 +39,8 @@ const Calculation = ({ expression, result }: CalculationWidgetProps) => {
             </span>
           </div>
           <div className="rounded-xl border border-light-200 dark:border-dark-200 bg-light-secondary dark:bg-dark-secondary p-5">
-            <div className="text-4xl font-bold text-black dark:text-white font-mono tabular-nums">
-              {result.toLocaleString()}
+            <div className="text-4xl font-bold text-black dark:text-white font-mono tabular-nums break-all">
+              {result}
             </div>
           </div>
         </div>

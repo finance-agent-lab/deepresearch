@@ -50,6 +50,7 @@ test('only complete structured answers are accepted and errors cannot trigger a 
     assert.equal(String(url), 'https://api.openai.com/v1/chat/completions');
     const body = JSON.parse(options.body);
     assert.equal(body.response_format.json_schema.strict, true);
+    assert.equal(body.reasoning_effort, 'high');
     assert.equal(body.store, false);
     assert.equal(body.model, model);
     assert.equal(options.redirect, 'error');
@@ -150,7 +151,10 @@ test('truncated SSE, refusal, content filter, blank and post-terminal text fail 
       [{}, 'stop'],
     ],
   ];
-  t.mock.method(globalThis, 'fetch', async () => stream(frames.shift()));
+  t.mock.method(globalThis, 'fetch', async (_, options) => {
+    assert.equal(JSON.parse(options.body).reasoning_effort, 'high');
+    return stream(frames.shift());
+  });
   const llm = new OpenAILLM({ apiKey, model });
   const run = () => Array.fromAsync(llm.streamText(input));
   for (let i = 0; i < 5; i++) await assert.rejects(run());
@@ -254,4 +258,31 @@ test('model budget is set on both SDK and dispatcher without hidden retry or red
     ),
     /VANE_MODEL_TIMEOUT_MS/,
   );
+});
+
+test('only the exact undeclared JSON Schema dialect echo is metadata', async (t) => {
+  let reply;
+  t.mock.method(globalThis, 'fetch', async (_url, options) => {
+    const { $schema } = JSON.parse(options.body).response_format.json_schema
+      .schema;
+    assert.equal(typeof $schema, 'string');
+    const message = { content: JSON.stringify({ $schema, ...reply }) };
+    return Response.json({ choices: [{ message, finish_reason: 'stop' }] });
+  });
+  const llm = new OpenAILLM({ apiKey, model });
+  const run = (fields = {}) =>
+    llm.generateObject({
+      ...input,
+      schema: z.strictObject({ ok: z.boolean(), ...fields }),
+    });
+  reply = { ok: true };
+  assert.deepEqual(await run(), { ok: true });
+  assert.equal(typeof (await run({ $schema: z.string() })).$schema, 'string');
+  for (reply of [
+    { ok: true, $schema: 'other' },
+    { ok: true, extra: 1 },
+    { ok: 'yes' },
+    {},
+  ])
+    await assert.rejects(run(), z.ZodError);
 });

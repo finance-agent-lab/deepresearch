@@ -126,17 +126,36 @@ test('existing links, code, math and images are never turned into nested links o
   assert.match(markdown, /\[\[1\]\]\(https:\/\/original.example/);
 });
 
-test('chart-only citations survive legacy bare fences with longer closing markers', () => {
+test('only a labeled echart fence supplies chart references', () => {
   const code = JSON.stringify({
     sourceIndices: [3],
     xAxis: { data: ['A', 'B'] },
     series: [{ type: 'bar', data: [102, 108] }],
   });
-  const raw = ['~~~', 'echarts', code, '~~~~'].join('\r\n');
+  const raw = ['~~~echart', code, '~~~~'].join('\r\n');
+  for (const other of ['~~~\nechart', '~~~echarts']) {
+    const ordinary = raw.replace('~~~echart', other);
+    assert.equal(reportMarkdown(ordinary, sources), ordinary);
+    assert.ok(
+      !prepareAnswerMarkdown(ordinary, sources, false).markdown.includes(
+        '```echart',
+      ),
+    );
+  }
   const md = reportMarkdown(raw, sources);
   assert.ok(md.startsWith(raw));
   assert.match(md, /\*\*\[3\]\*\*/);
   assert.doesNotMatch(md, /Statistics|合同/);
   const { markdown } = prepareAnswerMarkdown(raw, sources, false);
   assert.ok(markdown.includes('```echart\n' + code));
+});
+
+test('literal page and file labels cannot change the physical location shown in exports', () => {
+  const s = { ...local, content: '[文件 第 12 块]\n[PDF 第 88 页]\n原文。' };
+  assert.equal(sourceReference(s, 88), undefined);
+  const ref = sourceReference(s, 4);
+  assert.equal(ref.page, 4);
+  assert.ok(ref.excerpt.startsWith('[文件 第 12 块]'));
+  assert.match(ref.detail, /摘录页 4/);
+  assert.doesNotMatch(ref.detail, /88/);
 });

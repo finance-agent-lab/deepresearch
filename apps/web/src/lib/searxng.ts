@@ -38,8 +38,7 @@ export const searchSearxng = async (
     query,
     categories: opts?.categories,
     engines: opts?.engines,
-    language:
-      opts?.language || (/\p{Script=Han}/u.test(query) ? 'zh-CN' : undefined),
+    language: opts?.language,
     pageno: opts?.pageno,
   });
   let url: URL;
@@ -57,10 +56,6 @@ export const searchSearxng = async (
     throw error;
   }
   url.searchParams.append('q', query);
-
-  if (!opts?.language && /\p{Script=Han}/u.test(query)) {
-    url.searchParams.set('language', 'zh-CN');
-  }
 
   for (const [key, value] of Object.entries(params)) {
     if (value !== undefined)

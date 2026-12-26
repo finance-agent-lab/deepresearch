@@ -1,6 +1,5 @@
 import z from 'zod';
 import type { ResearchAction } from '../../types';
-import { uploadedEvidence } from '../../evidence';
 import UploadStore from '@/lib/uploads/store';
 
 const schema = z.object({
@@ -38,20 +37,16 @@ const uploadsSearchAction: ResearchAction<typeof schema> = {
       queries,
     });
 
-    const uploadStore = new UploadStore({
-      llm: additionalConfig.llm,
-      fileIds: additionalConfig.fileIds,
-      question: additionalConfig.question,
-      mode: additionalConfig.mode,
-    });
-
-    const results = await uploadStore.query(queries, 10);
-    const filteredSearchResults = uploadedEvidence(results);
-
+    const filteredSearchResults = await new UploadStore(
+      additionalConfig.fileIds,
+    ).originals();
     session.recordResearchStep(researchBlockId, {
       id: crypto.randomUUID(),
       type: 'upload_search_results',
-      results: filteredSearchResults,
+      results: filteredSearchResults.map(({ metadata }) => ({
+        metadata,
+        content: '',
+      })),
     });
 
     return {

@@ -1,3 +1,4 @@
+import { reportDigest } from '../src/lib/utils/reportIntegrity.ts';
 // Run after pnpm build. Default: isolated SQLite, local model fixture and an uploaded text.
 // --live deliberately uses the specified model on a running Vane instance.
 import { requestVane, timeoutEnv } from './client-http.mjs';
@@ -15,11 +16,19 @@ import { readChatStream, answerText } from '../src/lib/hooks/chatStream.ts';
 import { parseChart } from '../src/components/MessageRenderer/EChart/parse.ts';
 import { reportMarkdown } from '../src/lib/utils/reportMarkdown.ts';
 
+import {
+  approvedAgenda,
+  intent,
+  unresolved,
+  neutralReview,
+  descriptiveClauses,
+} from './research-fixtures.mjs';
 const live = process.argv.includes('--live');
 const model = live ? process.env.OPENAI_CHAT_MODEL : 'gpt-6.2-sol';
 const chatModel = { providerId: 'env-openai', key: model };
 const fixtureText = '2024年样本市场销售额为100亿元。';
 const fixtureForecast = {
+  sectionIndex: 1,
   scope: '样本行业',
   sourceIndex: 1,
   quote: fixtureText,
@@ -36,6 +45,7 @@ const fixtureForecast = {
 };
 const calls = [];
 const resumeDraft = Promise.withResolvers();
+let resumeReplacement;
 let failure = '';
 const endpoint = createServer(async (req, res) => {
   let body = '';
@@ -76,13 +86,21 @@ const endpoint = createServer(async (req, res) => {
   }
   if (request.stream) {
     await resumeDraft.promise;
+    await resumeReplacement?.promise;
     res.writeHead(200, { 'Content-Type': 'text/event-stream' });
     const normal = request.messages.some((m) =>
       m.content?.includes('附件的销售额是多少'),
     );
+    const block = Number(
+      /only block ([12]) of 2/.exec(request.messages.at(-1).content)?.[1],
+    );
     const chunks =
       failure === 'audit'
-        ? ['## 市场规模\n\n市场销售额为999亿元[99]。']
+        ? [
+            block === 2
+              ? '未经核实的预测[99]。'
+              : '## 市场规模\n\n市场销售额为999亿元[99]。',
+          ]
         : normal
           ? ['样本销售额为100亿元[1]。']
           : [
@@ -91,7 +109,13 @@ const endpoint = createServer(async (req, res) => {
               '各情景只改变假设的增长路径。如果增长来自单价提升而销量停滞，收入上升便不足以证明用户扩大。反过来，降价也可能抵消新增销量。下一期应比较同一客户群的购买数量和平均支付价格，验证原来的判断是否仍然成立。\n\n',
               '[[VANE_FORECAST]]',
             ];
-    for (const content of chunks) {
+    const assigned =
+      block && failure !== 'audit'
+        ? block === 1
+          ? chunks.slice(0, 2)
+          : chunks.slice(2)
+        : chunks;
+    for (const content of assigned) {
       res.write(
         'data: ' +
           JSON.stringify({
@@ -114,134 +138,8 @@ const endpoint = createServer(async (req, res) => {
   const schema = request.response_format.json_schema;
   assert.equal(schema.strict, true);
   const props = schema.schema.properties;
-  if (props.decisions && failure === 'decision')
-    return json({ error: { message: 'fixture-private-secret' } }, 429);
-  const result = props.figures
-    ? { figures: [] }
-    : props.chapterChecks
-      ? {
-          edits: [],
-          notes: ['同一口径下的条件测算。'],
-          integration: null,
-          contrast: null,
-          evidenceChecks: [
-            {
-              id: 1,
-              line: 3,
-              claim: '样本市场销售额为100亿元',
-              quote: fixtureText,
-            },
-          ],
-          blockers: [],
-          chapterChecks: [
-            {
-              line: 3,
-              finding: '基期取自样本',
-              argument: {
-                judgment: '不能把样本份额外推到全国',
-                reason: '如果增长来自单价提升而销量停滞',
-                challenge: '降价也可能抵消新增销量',
-              },
-              finance: {
-                verdict: 'supported',
-                sourceIndex: 1,
-                page: 0,
-                quote: fixtureText,
-                basis: '仅为附件样本年销售额',
-                reversal: '对照实际购买量与样本价格',
-              },
-              limitation: '覆盖范围不完整',
-              treatment: 'analysis',
-              interpretationLine: 5,
-              interpretation: '区分单价与购买量',
-            },
-          ],
-        }
-      : props.decisions
-        ? {
-            decisions: [
-              { index: 1, role: 'support', quote: fixtureText, anchors: [] },
-            ],
-          }
-        : props.classification
-          ? {
-              classification: {
-                skipSearch: false,
-                personalSearch: true,
-                academicSearch: false,
-                discussionSearch: false,
-                showStockWidget: false,
-                showCalculationWidget: false,
-                showWeatherWidget: false,
-              },
-              standaloneFollowUp: '附件的销售额是多少',
-            }
-          : props.coverage
-            ? {
-                coverage: [
-                  {
-                    sectionIndex: 1,
-                    sourceIndex: 1,
-                    quote: fixtureText,
-                    gap: '',
-                  },
-                ],
-                ...(props.queries ? { queries: [] } : {}),
-              }
-            : props.facts
-              ? {
-                  facts: [
-                    {
-                      subject: '样本',
-                      metric: '销售额',
-                      sourceIndex: 1,
-                      passageIndex: 1,
-                      sectionIndex: 1,
-                      role: 'supporting',
-                    },
-                  ],
-                  forecast: fixtureForecast,
-                  synthesis: {
-                    answer: '只能进行条件测算',
-                    tension: '缺少全行业抽样',
-                    chapters: [
-                      {
-                        sectionIndex: 1,
-                        finding: '存在样本基期',
-                        explanation: '样本覆盖有限',
-                        challenge: '量价背离',
-                        implication: '需要客户明细',
-                        sourceIndices: [1],
-                      },
-                    ],
-                  },
-                }
-              : {
-                  design: {
-                    question: '如何判断样本市场增长？',
-                    scope: '仅看附件',
-                    method: 'industry',
-                    chapters: [
-                      {
-                        question: '什么可以当作基期？',
-                        comparison: '同一样本',
-                        alternative: '价格变化',
-                        evidence: '基期记录',
-                        query: '样本行业',
-                      },
-                    ],
-                  },
-                  topic: '样本',
-                  market: '市场规模',
-                  industry: '样本行业',
-                  filings: [],
-                  checks: [],
-                  sections: ['市场规模'],
-                  forecastRequested: true,
-                };
-  res.writeHead(200, { 'Content-Type': 'application/json' });
-  res.end(
-    JSON.stringify({
+  const completion = (result) =>
+    json({
       choices: [
         {
           index: 0,
@@ -249,8 +147,191 @@ const endpoint = createServer(async (req, res) => {
           finish_reason: 'stop',
         },
       ],
-    }),
-  );
+    });
+  if (props.agendaChecks)
+    return completion(approvedAgenda(request.messages));
+  if (props.analysis && !props.coverage && failure === 'decision')
+    return json({ error: { message: 'fixture-private-secret' } }, 429);
+  const result = props.firstRelevantTurn
+    ? JSON.parse(request.messages[1].content).currentRequest ===
+      '仅看附件的销售额是多少？'
+      ? intent({ policy: 'local', requireFiles: true, report: false })
+      : intent({
+          policy: 'local',
+          requireFiles: true,
+          forecastRequested: true,
+          writing: { split: true },
+        })
+    : props.analysis && !props.coverage
+      ? { analysis: { reason: '仅转述', inputs: [], steps: [] } }
+      : props.forecastAllowed
+        ? { forecastAllowed: true, baseYear: 2024, decimal: '100' }
+        : props.relations
+          ? descriptiveClauses(JSON.parse(request.messages[1].content))
+          : props.reviews
+            ? {
+                reviews: JSON.parse(request.messages[1].content).targets.map(
+                  neutralReview,
+                ),
+              }
+            : props.checkedLines
+              ? (() => {
+                  const { lines } = JSON.parse(
+                    request.messages[1].content.split('\n')[0],
+                  );
+                  const observation = lines.find((row) =>
+                    row.text.includes('销售额为100亿元[1]'),
+                  );
+                  return {
+                    checkedLines: lines.map((l) => l.line),
+                    quantities: observation
+                      ? [
+                          {
+                            line: observation.line,
+                            claim: '销售额为100亿元',
+                            origin: 'original',
+                            stepId: '',
+                            decimal: '',
+                            unit: '',
+                            sources: [
+                              { sourceIndex: 1, quote: fixtureText, page: 0 },
+                            ],
+                          },
+                        ]
+                      : [],
+                    problems: [],
+                  };
+                })()
+              : props.figures
+                ? { figures: [] }
+                : props.chapterChecks
+                  ? {
+                      ...(props.researchNeeds ? { researchNeeds: [] } : {}),
+                      edits: [],
+                      notes: ['同一口径下的条件测算。'],
+                      integration: null,
+                      contrast: null,
+                      evidenceChecks: [
+                        {
+                          id: 1,
+                          line: 3,
+                          claim: '样本市场销售额为100亿元',
+                          quote: fixtureText,
+                        },
+                      ],
+                      blockers: [],
+                      chapterChecks: [
+                        {
+                          line: 3,
+                          counterChecks: [],
+                          finding: '基期取自样本',
+                          argument: {
+                            judgment: '不能把样本份额外推到全国',
+                            reason: '如果增长来自单价提升而销量停滞',
+                            challenge: '降价也可能抵消新增销量',
+                          },
+                          limitation: '覆盖范围不完整',
+                          treatment: 'analysis',
+                          interpretationLine: 5,
+                          interpretation: '区分单价与购买量',
+                        },
+                      ],
+                    }
+                  : props.decisions
+                    ? {
+                        decisions: [
+                          {
+                            index: 1,
+                            role: 'support',
+                            quote: fixtureText,
+                            anchors: [],
+                          },
+                        ],
+                      }
+                    : props.classification
+                      ? {
+                          classification: {
+                            skipSearch: false,
+                            personalSearch: true,
+                            academicSearch: false,
+                            discussionSearch: false,
+                            showStockWidget: false,
+                            showCalculationWidget: false,
+                            showWeatherWidget: false,
+                          },
+                          standaloneFollowUp: '附件的销售额是多少',
+                        }
+                      : props.coverage
+                        ? {
+                            analysis: {
+                              reason: '按用户要求单独进行预测',
+                              inputs: [],
+                              steps: [],
+                            },
+                            ...(props.tests ? { tests: [unresolved()] } : {}),
+                            coverage: [
+                              {
+                                sectionIndex: 1,
+                                sourceIndex: 1,
+                                quote: fixtureText,
+                                gap: '',
+                              },
+                            ],
+                            ...(props.queries ? { queries: [] } : {}),
+                          }
+                        : props.facts
+                          ? {
+                              facts: [
+                                {
+                                  subject: '样本',
+                                  quote: fixtureText,
+                                  metric: '销售额',
+                                  sourceIndex: 1,
+                                  passageIndex: 1,
+                                  sectionIndex: 1,
+                                  role: 'supporting',
+                                },
+                              ],
+                              forecast: fixtureForecast,
+                              synthesis: {
+                                answer: '只能进行条件测算',
+                                tension: '缺少全行业抽样',
+                                chapters: [
+                                  {
+                                    sectionIndex: 1,
+                                    finding: '存在样本基期',
+                                    explanation: '样本覆盖有限',
+                                    challenge: '量价背离',
+                                    implication: '需要客户明细',
+                                  },
+                                ],
+                              },
+                            }
+                          : {
+                              design: {
+                                question: '如何判断样本市场增长？',
+                                scope: '仅看附件',
+                                method: 'industry',
+                              },
+                              topic: '样本',
+                              market: '市场规模',
+                              industry: '样本行业',
+                              filings: [],
+                              checks: [],
+                              sections: [
+                                {
+                                  heading: '市场规模',
+                                  chapter: {
+                                    question: '什么可以当作基期？',
+                                    comparison: '同一样本',
+                                    alternative: '价格变化',
+                                    evidence: '基期记录',
+                                    query: '样本行业',
+                                  },
+                                },
+                              ],
+                            };
+  return completion(result);
 });
 
 async function listen(server) {
@@ -386,8 +467,15 @@ try {
       'files',
       new File([fixtureText], '样本.txt', { type: 'text/plain' }),
     );
+    form.append(
+      'files',
+      new File([fixtureText], '副本.txt', { type: 'text/plain' }),
+    );
     const { files } = await (await post('/api/uploads', form)).json();
-    assert.equal(files.length, 1);
+    assert.equal(files.length, 2);
+    assert.ok(files[0].contentId);
+    assert.equal(files[0].contentId, files[1].contentId);
+    assert.notEqual(files[0].fileId, files[1].fileId);
     assert.deepEqual(calls, [], 'upload must not call a model');
     const ids = { chatId: crypto.randomUUID(), messageId: crypto.randomUUID() };
     // Never hang if a server regression starts buffering the entire stream.
@@ -395,11 +483,11 @@ try {
     const res = await post('/api/chat', {
       message: {
         ...ids,
-        content: '仅基于上传文件，做三情景市场规模预测。',
+        content: '仅基于上传文件，分两部分写三情景市场规模预测。',
       },
-      // A legacy budget without an opt-out still takes the full research path.
-      optimizationMode: 'speed',
-      files: [files[0].fileId],
+      optimizationMode: 'quality',
+      deepResearch: true,
+      files: files.map((file) => file.fileId),
       chatModel,
       sources: ['web'],
     });
@@ -412,7 +500,7 @@ try {
         .getByRole('status')
         .filter({ hasText: '正在撰写报告' });
       await status.waitFor();
-      assert.match(await status.textContent(), /第 1 组，共 1 组/);
+      assert.match(await status.textContent(), /第 1 组，共 1 组.*第 1\/2 块/);
       const timeline = page.getByRole('list', { name: '执行时间线' });
       await timeline.waitFor();
       assert.match(await timeline.innerText(), /撰写报告/);
@@ -447,23 +535,33 @@ try {
       resumeDraft.resolve();
       await preview.close();
     }
-    const progress = [];
+    const progress = [],
+      published = new Set();
     const blocks = await readChatStream(
       res,
       [],
-      () => {},
+      (blocks) => {
+        const body = answerText(blocks);
+        if (body) published.add(body);
+      },
       () => {},
       (event) => progress.push(event),
     );
     assert.deepEqual(
       progress.map((p) => p.stage),
-      ['evidence', 'figures', 'draft', 'review', 'publish'],
+      ['evidence', 'figures', 'draft', 'draft', 'review', 'publish'],
     );
     assert.ok(!blocks.some((b) => ['progress', 'heartbeat'].includes(b.type)));
     const sources = blocks.find((b) => b.type === 'source').data;
     assert.equal(sources[0].metadata.fileId, files[0].fileId);
     assert.equal(sources.length, 1);
     const text = answerText(blocks);
+    assert.deepEqual(
+      progress.filter((p) => p.stage === 'draft').map((p) => p.block),
+      [1, 2],
+    );
+    assert.ok(published.size > 1);
+    assert.ok([...published].every((part) => text.startsWith(part)));
     assert.ok(text.includes('100亿元[1]') && text.includes('121 亿元'));
     const review = blocks.find((b) => b.type === 'reportReview')?.data;
     assert.match(review, /终审通过/);
@@ -480,7 +578,7 @@ try {
     const summary = JSON.parse(await read('run.json'));
     assert.equal(summary.status, 'completed');
     assert.equal(summary.writeErrors, 0);
-    assert.equal(summary.modelCalls, 7);
+    assert.equal(summary.modelCalls, 14);
     assert.equal(await read('answer.md'), text);
     assert.equal(await read('report.md'), markdown);
     await assert.rejects(read('report-review.md'), { code: 'ENOENT' });
@@ -491,17 +589,49 @@ try {
       events.includes('report.forecast') && events.includes('model.response'),
     );
     assert.ok(!events.includes('fixture-only'));
+    const { inspectResearch } =
+      await import('../../../scripts/inspect-research.mjs');
+    const auditReplay = await inspectResearch(
+      join(dir, 'data', 'traces', traceId),
+      await read('prompt.md'),
+      text,
+      sources,
+    );
+    assert.deepEqual(auditReplay.issues, []);
+    assert.equal(auditReplay.publication.status, 'verified');
+    assert.equal(auditReplay.publication.characters, text.length);
+    assert.equal(auditReplay.publication.blocks, auditReplay.pipeline.consumedBlocks);
+    assert.equal(auditReplay.pipeline.publicationEnded, true);
+    const tampered = await inspectResearch(
+      join(dir, 'data', 'traces', traceId),
+      await read('prompt.md'),
+      text.replace('100亿元', '101亿元'),
+      sources,
+    );
+    assert.match(tampered.issues.join(' '), /版本不匹配/);
+    assert.equal(tampered.publication.status, 'failed');
     const pdf = await post('/api/report', ids);
     const bytes = Buffer.from(await pdf.arrayBuffer());
     assert.equal(bytes.toString('ascii', 0, 5), '%PDF-');
     const { verifyReportLinks } = await import('./report-links.mjs');
     await verifyReportLinks(dir, post);
-    assert.equal(calls.filter((p) => p === '/v1/chat/completions').length, 7);
+    assert.equal(calls.filter((p) => p === '/v1/chat/completions').length, 14);
     assert.equal(calls.filter((p) => p === '/v1/embeddings').length, 0);
     const trace = events
       .trim()
       .split('\n')
       .map((row) => JSON.parse(row));
+    assert.deepEqual(
+      trace.filter((e) => e.name === 'report.agenda').map((e) => e.data.accepted),
+      [true],
+    );
+    const capacity = trace.find((e) => e.name === 'report.context.budget').data;
+    assert.equal(capacity.model, chatModel.key);
+    assert.ok(capacity.evidenceTokens < capacity.windowTokens);
+    assert.equal(
+      trace.filter((e) => e.name === 'report.writing.block').length,
+      2,
+    );
     assert.equal(
       trace.find((e) => e.name === 'report.research.start').data.mode,
       'quality',
@@ -513,7 +643,14 @@ try {
     const saved = async () =>
       (await (await requestVane(base + '/api/chats/' + ids.chatId)).json())
         .messages;
-    const restored = (await saved())[0];
+    const snapshot = await (
+      await requestVane(base + '/api/chats/' + ids.chatId)
+    ).json();
+    assert.deepEqual(
+      snapshot.chat.files.map((f) => f.fileId),
+      [files[0].fileId],
+    );
+    const restored = snapshot.messages[0];
     assert.equal(restored.optimizationMode, 'deepResearch');
     assert.equal(
       restored.responseBlocks.find((b) => b.type === 'reportReview')?.data,
@@ -618,19 +755,33 @@ try {
         0,
       );
 
-      // Malicious review strings must be shown literally, and older reports
-      // without a review block should still have their Markdown action.
+      // Only reviewed reports offer report export. Render review strings literally.
       const hostile = '<img src="invalid">' + 'A'.repeat(400);
-      let withReview = true;
+      let ordinary = false,
+        withReview = true,
+        corrupt = false;
       await page.route('**/api/chats/' + ids.chatId, async (route) => {
         const response = await route.fetch();
         const data = await response.json();
+        if (ordinary) data.messages[0].optimizationMode = 'speed';
         data.messages[0].responseBlocks = restored.responseBlocks.flatMap(
           (block) =>
             block.type !== 'reportReview'
-              ? [block]
+              ? [
+                  ordinary && block.type === 'source'
+                    ? { ...block, requiresReview: undefined }
+                    : block,
+                ]
               : withReview
-                ? [{ ...block, data: hostile }]
+                ? [
+                    {
+                      ...block,
+                      data: hostile,
+                      digest: corrupt
+                        ? block.digest
+                        : reportDigest(text, sources, hostile),
+                    },
+                  ]
                 : [],
         );
         await route.fulfill({ json: data });
@@ -640,11 +791,48 @@ try {
       assert.equal(await notes.textContent(), hostile);
       assert.equal(await panel.locator('img').count(), 0);
       assert.ok(await notes.evaluate((el) => el.scrollWidth <= el.clientWidth));
+      corrupt = true;
+      await page.reload();
+      await page
+        .getByText('报告正文、来源或审稿意见与终审版本不符。')
+        .waitFor();
+      assert.equal(await button.count(), 0);
+      assert.equal(await summary.count(), 0);
       withReview = false;
       await page.reload();
-      await button.waitFor({ state: 'visible' });
+      await page
+        .getByText('报告正文、来源或审稿意见与终审版本不符。')
+        .waitFor();
+      assert.equal(await button.count(), 0);
+      assert.equal(
+        await page.getByText('样本市场销售额为', { exact: false }).count(),
+        0,
+      );
+      ordinary = true;
+      await page.reload();
+      await page
+        .getByText('样本市场销售额为', { exact: false })
+        .first()
+        .waitFor();
+      assert.equal(await button.count(), 0);
+      assert.equal(
+        await page.getByRole('button', { name: '导出研报 PDF' }).count(),
+        0,
+      );
+      await page.getByRole('button', { name: '导出已完成的回答' }).click();
+      assert.equal(
+        await page.getByRole('button', { name: '导出研报 PDF' }).count(),
+        0,
+      );
+      assert.equal(
+        await page.getByRole('button', { name: '导出完整对话' }).count(),
+        1,
+      );
       assert.equal(await summary.count(), 0);
-      assert.equal(calls.filter((p) => p === '/v1/chat/completions').length, 7);
+      assert.equal(
+        calls.filter((p) => p === '/v1/chat/completions').length,
+        14,
+      );
     } finally {
       await browser.close();
     }
@@ -668,11 +856,34 @@ try {
     assert.match(answerText(reply), /100亿元\[1\]/);
     assert.ok(!reply.some((b) => b.type === 'reportReview'));
     assert.equal(calls.filter((p) => p === '/v1/responses').length, 1);
+    // A confirmed rewrite must not retire the already verified report
+    // or its follow-up until the new answer has actually committed.
+    const historyBefore = await saved();
+    const duplicate = await requestVane(base + '/api/chat', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(q),
+    });
+    assert.equal(duplicate.status, 409);
+    const rewrite = {
+      ...q,
+      message: {
+        ...q.message,
+        messageId: ids.messageId,
+        replace: {
+          target: restored.backendId,
+          tail: historyBefore.at(-1).backendId,
+        },
+      },
+    };
+    failure = 'decision';
+    await assert.rejects(consume(rewrite), /额度/);
+    assert.deepEqual(await saved(), historyBefore);
     for (const scenario of ['decision', 'stream', 'audit']) {
       failure = scenario;
       const task =
         failure === 'audit'
-          ? ask('仅看附件，做三情景市场规模预测。', true)
+          ? ask('仅看附件，分两部分写三情景市场规模预测。', true)
           : ask(q.message.content);
       const before = calls.length;
       await assert.rejects(
@@ -693,7 +904,7 @@ try {
         ),
         'unverified text saved',
       );
-      if (failure === 'decision') assert.equal(calls.slice(before).length, 3);
+      if (failure === 'decision') assert.equal(calls.slice(before).length, 4);
       if (failure === 'audit') {
         const denied = await requestVane(base + '/api/report', {
           method: 'POST',
@@ -705,6 +916,7 @@ try {
     }
     const before = calls.length;
     for (const [override, expected] of [
+      [{ history: [['human', '旧协议']] }, 400],
       [{ embeddingModel: { key: 'vane:keywords' } }, 400],
       [{ chatModel: { ...chatModel, key: 'qwen' } }, 400],
       [{ chatModel: { ...chatModel, providerId: 'lmstudio' } }, 400],
@@ -722,7 +934,68 @@ try {
       });
       assert.equal(result.status, expected);
     }
-    assert.equal(calls.length, before);
+    assert.equal(calls.length, before + 1);
+    // A stale browser cannot drop intervening turns. A valid replacement can
+    // be reattached while the published report is still the durable version.
+    failure = '';
+    const conflict = await requestVane(base + '/api/chat', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(rewrite),
+    });
+    assert.equal(conflict.status, 409);
+    const prior = await saved();
+    rewrite.message.replace.tail = prior.at(-1).backendId;
+    rewrite.files = [files[1].fileId];
+    resumeReplacement = Promise.withResolvers();
+    const unlock = setTimeout(resumeReplacement.resolve, 30_000).unref();
+    const stream = await post('/api/chat', rewrite);
+    const activeId = stream.headers.get('x-vane-session-id');
+    assert.ok(activeId);
+    let attached;
+    try {
+      const pending = await (
+        await requestVane(base + '/api/chats/' + ids.chatId)
+      ).json();
+      assert.equal(pending.chat.files[0].fileId, files[0].fileId);
+      const { replacement, ...committed } = pending.messages[0];
+      assert.deepEqual([committed, ...pending.messages.slice(1)], prior);
+      assert.equal(replacement.backendId, activeId);
+      assert.equal(replacement.selection.files[0].fileId, files[1].fileId);
+      attached = await post('/api/reconnect/' + activeId, {});
+    } finally {
+      clearTimeout(unlock);
+      resumeReplacement.resolve();
+    }
+    const [newAnswer, reattached] = await Promise.all(
+      [stream, attached].map((response) =>
+        readChatStream(
+          response,
+          [],
+          () => {},
+          () => {},
+        ),
+      ),
+    );
+    assert.deepEqual(reattached, newAnswer);
+    const after = await (
+      await requestVane(base + '/api/chats/' + ids.chatId)
+    ).json();
+    assert.equal(after.messages.length, 1);
+    assert.equal(after.messages[0].backendId, activeId);
+    assert.equal(after.messages[0].status, 'completed');
+    assert.deepEqual(after.messages[0].responseBlocks, newAnswer);
+    assert.equal(after.chat.files[0].fileId, files[1].fileId);
+    assert.equal(
+      newAnswer.find((b) => b.type === 'source').data[0].metadata.fileId,
+      files[1].fileId,
+    );
+    for (const obsolete of [restored.backendId, prior.at(-1).backendId]) {
+      const gone = await requestVane(base + '/api/reconnect/' + obsolete, {
+        method: 'POST',
+      });
+      assert.equal(gone.status, 404);
+    }
     assert.ok(!calls.some((path) => path.startsWith('/search')));
     console.log({
       model,

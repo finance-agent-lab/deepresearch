@@ -27,15 +27,8 @@ export function* markdownFences(text: string): Generator<Fence> {
     end: number,
     closed: boolean,
   ) {
-    let { language } = start;
-    let body = text.slice(start.start, stop);
-    // Some older answers put the language on the first line inside a bare fence.
-    const standalone = !language && /^\s*echarts?[ \t]*(?:\r?\n|$)/i.exec(body);
-    if (standalone) {
-      language = 'echart';
-      body = body.slice(standalone[0].length);
-    }
-    if (/^echarts?$/i.test(language)) language = 'echart';
+    const { language } = start;
+    const body = text.slice(start.start, stop);
     return { index: start.index, end, language, body, closed };
   }
   for (const line of text.matchAll(/^ {0,3}(`{3,}|~{3,})([^\r\n]*)$/gm)) {
@@ -55,19 +48,45 @@ export function* markdownFences(text: string): Generator<Fence> {
   if (open) yield block(open, text.length, text.length, false);
 }
 
+// Literal boundaries must survive the renderer's size budget. Stop an
+// unclosed TeX opener at the next opener so it cannot claim another formula.
 export const inlineMathOrCode =
-  /`+[^\n`]*`+|\\\(([\s\S]{1,3000}?)\\\)|\\\[([\s\S]{1,3000}?)\\\]|\$\$([\s\S]{1,3000}?)\$\$|(?<![\\$])\$(?![\s$])([^$\n]{1,500}?)\$(?![\d$])/g;
+  /`+[^\n`]*`+|(?<!\\)\\\(((?:(?!(?<!\\)\\\()[\s\S])+?)\\\)|(?<!\\)\\\[((?:(?!(?<!\\)\\\[)[\s\S])+?)\\\]|\$\$([\s\S]+?)\$\$|(?<![\\$])\$(?![\s$])([^$\n]+)\$(?![\d$])/g;
 export const isShortMath = (text?: string) =>
   !text || /[a-zA-Z\\_^=]/.test(text);
+
+// Keep the exact UTF-16 addresses for writing, reviewing and delivery.
+// Formula delimiters on opposite sides of a fence cannot close each other.
+export function protectedBlocks(text: string) {
+  const ranges: { index: number; end: number }[] = [];
+  let cursor = 0;
+  function collect(end: number) {
+    for (const match of text.slice(cursor, end).matchAll(inlineMathOrCode)) {
+      if (!match[2] && !match[3] && !match[0].includes('\n')) continue;
+      const index = cursor + match.index;
+      ranges.push({ index, end: index + match[0].length });
+    }
+  }
+  for (const fence of markdownFences(text)) {
+    collect(fence.index);
+    ranges.push({ index: fence.index, end: fence.end });
+    cursor = fence.end;
+  }
+  collect(text.length);
+  return ranges;
+}
 
 // A page locator is not a Markdown link, even without whitespace after ].
 // Bound the number of pages in one locator and never infer intermediate pages.
 const locator =
-  /^[ \t]*[（(]?[ \t]*(?:PDF[ \t]*)?(?:物理[ \t]*)?(?:第[ \t]*\d+(?:[ \t]*(?:页[ \t]*)?[,，、–—至~-][ \t]*(?:第[ \t]*)?\d+){0,31}[ \t]*页|(?:pp?|pages?)\.?[ \t]*\d+(?:[ \t]*[,，、–—~-][ \t]*\d+){0,31}\b)/i;
+  /^[ \t]*[（(]?[ \t]*(?:(?:PDF|原文)[ \t]*)?(?:物理[ \t]*)?(?:第[ \t]*\d+(?:[ \t]*(?:页[ \t]*)?[,，、–—至~-][ \t]*(?:第[ \t]*)?\d+){0,31}[ \t]*页|(?:pp?|pages?)\.?[ \t]*\d+(?:[ \t]*[,，、–—~-][ \t]*\d+){0,31}\b)/i;
 
 function blank(text: string) {
   return text.replace(/[^\r\n]/g, ' ');
 }
+
+const webLocator =
+  /^[ \t]*[（(][ \t]*网页[ \t]*第[^)）\r\n。！？.]{0,240}段[ \t]*[)）]/;
 
 function pageLabel(suffix: string) {
   const label = suffix.match(locator)?.[0];
@@ -83,27 +102,45 @@ function pageLabel(suffix: string) {
 export function replaceFences(
   text: string,
   replace: (block: Fence, raw: string) => string,
+  prose: (raw: string) => string = (raw) => raw,
 ) {
   let result = '';
   let cursor = 0;
   for (const block of markdownFences(text)) {
     result +=
-      text.slice(cursor, block.index) +
+      prose(text.slice(cursor, block.index)) +
       replace(block, text.slice(block.index, block.end));
     cursor = block.end;
   }
-  return result + text.slice(cursor);
+  return result + prose(text.slice(cursor));
 }
 
 export function withoutFences(text: string) {
   return replaceFences(text, (_, raw) => blank(raw));
 }
 
-export function maskNonProse(text: string) {
-  let result = withoutFences(text);
-  result = result.replace(inlineMathOrCode, (match, _a, _b, _c, short) =>
-    isShortMath(short) ? blank(match) : match,
+// Match each prose span independently, as the Markdown renderer does. An
+// incomplete formula cannot hide a citation or control tag across a fence.
+export function maskMarkdownLiterals(text: string, protectShortMath = true) {
+  return replaceFences(
+    text,
+    (_, raw) => blank(raw),
+    (prose) =>
+      prose.replace(inlineMathOrCode, (match, _a, _b, _c, short) => {
+        if (!short) return blank(match);
+        if (protectShortMath) return isShortMath(short) ? blank(match) : match;
+        // A pair of currency signs is ambiguous for the privacy filter.
+        // Allow a single explicit TeX label, never a span containing both
+        // a label and other potentially private text.
+        return /^\\(?:text|texttt|mathrm|mathtt)\{[ \t]*<\/?think>[ \t]*\}$/i.test(short)
+          ? blank(match)
+          : match;
+      }),
   );
+}
+
+export function maskNonProse(text: string) {
+  let result = maskMarkdownLiterals(text);
   // Protect the whole label, not just its final bracket, for [[n]](url).
   const definitions = new Set<string>();
   result = result.replace(
@@ -119,7 +156,10 @@ export function maskNonProse(text: string) {
       /!?\[(?:[^\[\]\r\n]|\[[^\[\]\r\n]*\])*\]\((?:[^()\r\n]|\([^()\r\n]*\))*\)/g,
       (link) => {
         const suffix = link.slice(link.indexOf('](') + 1);
-        return /^\[\d/.test(link) && pageLabel(suffix) ? link : blank(link);
+        return /^\[\d/.test(link) &&
+          (pageLabel(suffix) || webLocator.test(suffix))
+          ? link
+          : blank(link);
       },
     );
   if (!definitions.size) return result;
@@ -139,7 +179,12 @@ export function scanCitations(text: string): CitationMatch[] {
     const end = match.index + match[0].length;
     const suffix = pageLabel(prose.slice(end, end + 256));
     // An incomplete or unfamiliar Markdown destination remains a link.
-    if (prose[end] === '(' && !suffix) continue;
+    if (
+      prose[end] === '(' &&
+      !suffix &&
+      !webLocator.test(prose.slice(end, end + 256))
+    )
+      continue;
     const pages = [...new Set((suffix?.match(/\d+/g) ?? []).map(Number))];
     result.push({
       index: match.index,
@@ -150,6 +195,91 @@ export function scanCitations(text: string): CitationMatch[] {
     });
   }
   return result;
+}
+
+function locatorEnd(text: string, ref: CitationMatch) {
+  const suffix = text.slice(ref.end, ref.end + 256);
+  // Keep malformed paragraph numbers attached as well. The evidence
+  // checker must see them and reject the location, never widen its scope.
+  const web = suffix.match(webLocator)?.[0];
+  if (web) return ref.end + web.length;
+  const broken = suffix.match(/^[ \t]*[（(][ \t]*网页[ \t]*第/);
+  if (broken) return ref.end + broken[0].length;
+  const label = pageLabel(suffix);
+  if (!label) return ref.end;
+  const end = ref.end + label.length;
+  const opener = label.trimStart()[0];
+  if (opener !== '(' && opener !== '（') return end;
+  const close = text.slice(end).match(/^[ \t]*[)）]/)?.[0];
+  return close ? end + close.length : end;
+}
+
+// Keep UTF-16 positions intact. Source ids, physical pages and web
+// paragraph numbers cannot serve as a reported amount or an answer.
+export function maskReferences(line: string) {
+  let result = '';
+  let cursor = 0;
+  for (const ref of scanCitations(line)) {
+    const end = locatorEnd(line, ref);
+    result += line.slice(cursor, ref.index) + ' '.repeat(end - ref.index);
+    cursor = end;
+  }
+  return result + line.slice(cursor);
+}
+
+// Used after a closing quotation mark. Keep the quoted sentence's own
+// citation and locator, never the following sentence or its references.
+export function trailingCitations(text: string) {
+  if (!/^[ \t]*\[\d/.test(text)) return 0;
+  let end = 0;
+  for (const ref of scanCitations(text)) {
+    if (!/^[ \t]*$/.test(text.slice(end, ref.index))) break;
+    end = locatorEnd(text, ref);
+  }
+  return end;
+}
+
+// A writer may attach its citations directly to the outside of a sentence.
+// Only move a complete, unambiguous trailing cluster, including PDF locators.
+// Never attach a freestanding prefix, cross a line, or rewrite a quoted source.
+export function normalizeCitationPosition(text: string) {
+  if (!/[。！？.!?]\[\d/.test(text)) return text;
+  const refs = scanCitations(text);
+  const unquoted = text.replace(
+    /“[^”\r\n]*”|‘[^’\r\n]*’|「[^」\r\n]*」|『[^』\r\n]*』|"[^"\r\n]*"/g,
+    blank,
+  );
+  let output = '';
+  let cursor = 0;
+  for (let i = 0; i < refs.length; i++) {
+    const ref = refs[i];
+    const mark = ref.index - 1;
+    if (mark <= cursor || !'。！？.!?'.includes(unquoted[mark])) continue;
+    if (/[\s。！？.!?]/u.test(text[mark - 1])) continue;
+    // Ordered lists, abbreviations and URL punctuation are not prose endings.
+    const before = text.slice(Math.max(0, mark - 256), mark);
+    if (/(?:^|\s)https?:\/\/\S+$/iu.test(before)) continue;
+    if (
+      text[mark] === '.' &&
+      (/(?:^|\n)[ \t]*\d+$/u.test(before) ||
+        /(?:^|\s)(?:[a-z]|pp?|dr|mrs?|ms|prof|e\.g|i\.e)$/iu.test(before))
+    )
+      continue;
+    let end = locatorEnd(text, ref);
+    while (
+      i + 1 < refs.length &&
+      /^[ \t]*$/.test(text.slice(end, refs[i + 1].index))
+    ) {
+      end = locatorEnd(text, refs[++i]);
+    }
+    if (end < text.length && !/[\s|]/.test(text[end])) continue;
+    const tail = text.slice(ref.index, end);
+    if (/[（(][^）)]*$/.test(tail)) continue;
+    output +=
+      text.slice(cursor, mark) + text.slice(ref.index, end) + text[mark];
+    cursor = end;
+  }
+  return output + text.slice(cursor);
 }
 
 export function replaceCitations(

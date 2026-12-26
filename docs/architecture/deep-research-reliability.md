@@ -1,5 +1,7 @@
 # 财报取数、原文引用和因果判断的复测
 
+> 本文保留当时的实验结果和实现说明。现行请求解读、原文取证、计算与验收流程见[深研取证、计算与分块验收](deep-research-depth.md)。
+
 2026 年 12 月 20 日。接续[上轮全流程验证](deep-research-verification.md)。本轮先复现旧稿的失败，再用交易所 PDF、同一公告的网页和历史抓取结果交叉核对。写作复测固定材料与草稿，以便观察改了什么。以下数字反映这批样例及本地代码，不代表生产环境的准确率。
 
 [阅读 6 页快递业研究报告](../../output/pdf/快递业研究-件量增长如何影响顺丰与圆通利润-20261220.pdf) · [对照未改动的自动稿](../../output/pdf/快递业-写作与审稿复测-20261220.md)
@@ -36,20 +38,22 @@ PDF 依据自动稿另行编辑，补查了顺丰分部原表、圆通全年现�
 - 反向测试还发现，表头损坏时，资产增幅 1.24% 和净资产增幅 7.95% 曾能冒充营收增幅。现在表格中的百分比不能再通过普通正文扫描提供无口径的依据。对识别出的三年摘要，出现正基数、同精度金额和两位小数同比时，会检查两侧金额各自四舍五入后是否仍可能得到该同比。粘连表因缺少列边界，要求更严格。
 - 两层“年份／金额与占比”表按列名取金额，两组列序可以不同。列名缺失、单元格异常合并、重述口径含混时不推算。网页续表必须定位到实际数据行。报告年份和被比较年份分开处理，允许 2025 年年报中列出的 2024 年金额。只写“两年”时，需在同一段中连续引用相同来源和物理页，并有明确的起始年份顺序。
 
-相关实现包括[网页提取](../../apps/web/src/lib/scraper.ts)、[多层表头](../../apps/web/src/lib/agents/search/financialHeaders.ts)、[历史公告识别](../../apps/web/src/lib/agents/search/financialWeb.ts)、[财报单元格](../../apps/web/src/lib/agents/search/financialTables.ts)和[数值核查](../../apps/web/src/lib/agents/search/reportAudit.ts)。
+相关实现包括[网页提取](../../apps/web/src/lib/scraper.ts)、多层表头（当时的 `financialHeaders.ts`）、历史公告识别（当时的 `financialWeb.ts`）、财报单元格（当时的 `financialTables.ts`）和[数值核查](../../apps/web/src/lib/agents/search/reportAudit.ts)。
 
 ## 两张用于追加验证的原表
 
-**顺丰的分部列。** [审计报告第 141 至 143 页](https://disc.static.szse.cn/disc/disk03/finalpage/2026-03-31/e18bb9e6-0c87-4dde-a06a-7fadd140d2da.PDF#page=141)把分部放在列上，两年分别列在相邻两页。复现时，两页文字已进入 4,000 字符的摘录，原先可核验的分部数值仍为零。[分部附注解析](../../apps/web/src/lib/agents/search/financialNote.ts)要求同一页出现公司、单位、观察年度和印刷列名。逐行核对合计，逐列核对税前利润减所得税等于净利润。括号负数保留负号，抵销栏横线不会作为观测值发布。三项分部、两年、两个指标的 12 个原值逐项通过，分别改动主体、年份、分部范围、利润归属、单位、页码或指标的 84 个变体均被拦截。[分部异常测试](../../apps/web/tests/financial-note.test.mjs)另覆盖同一行合计不变但交换净利润列的情况。收入行内若有两个数被交换且合计不变，仍需查原表列位置。
+**顺丰的分部列。** [审计报告第 141 至 143 页](https://disc.static.szse.cn/disc/disk03/finalpage/2026-03-31/e18bb9e6-0c87-4dde-a06a-7fadd140d2da.PDF#page=141)把分部放在列上，两年分别列在相邻两页。复现时，两页文字已进入 4,000 字符的摘录，原先可核验的分部数值仍为零。分部附注解析（当时的 `financialNote.ts`）要求同一页出现公司、单位、观察年度和印刷列名。逐行核对合计，逐列核对税前利润减所得税等于净利润。括号负数保留负号，抵销栏横线不会作为观测值发布。三项分部、两年、两个指标的 12 个原值逐项通过，分别改动主体、年份、分部范围、利润归属、单位、页码或指标的 84 个变体均被拦截。分部异常测试（当时的 `financial-note.test.mjs`）另覆盖同一行合计不变但交换净利润列的情况。收入行内若有两个数被交换且合计不变，仍需查原表列位置。
 
-**圆通的续表。** [摘要第 9 至 10 页](https://static.cninfo.com.cn/finalpage/2026-04-23/1225154070.PDF#page=9)将扣非归母和经营现金流移到下一页，标题重复，正文没有连续印刷页码。旧提取器还会切掉首张表的最后两行，让重复的重建表为错误年份提供依据。新逻辑优先保留原生行，仅在连续物理页、公司和表头一致、币种相同、同比成立、四项季度合计均与年表相符时，才接受这种续表。第 9 和第 10 页原文合计从 36 个可查单元格增加到 44 个。用 4,000 和 1,200 字符的预算重新选材，均保留 44 个。缩至 800 字符时，只允许使用第 9 页可完整验证的部分。[跨页测试](../../apps/web/tests/financial-summary-continuation.test.mjs)覆盖缺行、错页、季度冲突和重建表误用。
+**圆通的续表。** [摘要第 9 至 10 页](https://static.cninfo.com.cn/finalpage/2026-04-23/1225154070.PDF#page=9)将扣非归母和经营现金流移到下一页，标题重复，正文没有连续印刷页码。旧提取器还会切掉首张表的最后两行，让重复的重建表为错误年份提供依据。新逻辑优先保留原生行，仅在连续物理页、公司和表头一致、币种相同、同比成立、四项季度合计均与年表相符时，才接受这种续表。第 9 和第 10 页原文合计从 36 个可查单元格增加到 44 个。用 4,000 和 1,200 字符的预算重新选材，均保留 44 个。缩至 800 字符时，只允许使用第 9 页可完整验证的部分。跨页测试（当时的 `financial-summary-continuation.test.mjs`）覆盖缺行、错页、季度冲突和重建表误用。
 
 **补取原件对结论的影响。** 自动稿第 51 行对无明确列名的分部“金额”保留判断。原件确认顺丰速运及大件分部对外交易收入上升，分部净利润下降。圆通自动稿第 75 行只能比较半年现金流，补取年报后可确认全年经营现金流增长 34.03%。[圆通现金流补充资料第 108 页](https://static.cninfo.com.cn/finalpage/2026-04-23/1225154093.PDF#page=108)显示，经营性应付项目的正向调节比上年多约 13.06 亿元，约为集团经营现金流增量的 65.5%。因此，现金增加不能单独证明客户回款加快。PDF 第 4 页分拆了件量和平均利润，第 5 页解释了应收、应付和经营现金的关系。
 
 ## 审稿怎样处理分歧
 
+> 下列分批上限和复议规则是当时的实现。现行流程另有[反证方向核对](deep-research-depth.md#如何核对反证方向)和[按请求预算拆批复核](deep-research-depth.md#审稿超限和重试)。原文定位成功仍需核对观察与命题的关系。
+
 1. [原文定位](../../apps/web/src/lib/agents/search/reportQuoteLocations.ts)为本轮有引用的原生文本生成临时编号。审稿可选编号或提交逐字引文。编号不能替代正文引用。对实际错字，系统可以提示同页候选，必须重新核查。表内两个相同数字不构成可互换的证据。待核转录不获得位置编号。
-2. [原文冲突规则](../../apps/web/src/lib/agents/search/reportCausality.ts)检查可明确绑定的情况，例如同一产品的生产与销售列、分部“金额”和“净利润”、子任务和完整工作项。另一网页段落不能为当前明确段号补充依据或抵消异议。
+2. 原文冲突规则（当时的 `reportCausality.ts`）检查可明确绑定的情况，例如同一产品的生产与销售列、分部“金额”和“净利润”、子任务和完整工作项。另一网页段落不能为当前明确段号补充依据或抵消异议。
 3. 有研究设计的稿件进入[推论复核](../../apps/web/src/lib/agents/search/reportInference.ts)。独立请求使用同一配置模型，只提供目标句、所在段落和允许引用的材料。对每项给出观察、替代解释和可区分它们的检验。区分可识别的影响、来源自己的解释、有边界的判断和依据不足。每批最多 12 句，约 36,000 字符的分批预算。单个超大目标单独处理。模型未覆盖全部编号、串用材料或给出无证据的肯定归因时不得通过。
 4. [终审](../../apps/web/src/lib/agents/search/reportEditor.ts)必须修改或阻止存在实质异议的段落。若语义复核把否定理解为肯定、擅自增强结论、误读转述或误判会计恒等式，终审须保留原句、明确指出误读，并提供该句范围内的原文编号。硬性冲突不能用这条路径撤销。任何段落变更都会使相关判断失效，只有同稿同段和相同证据可以复用。最多六轮，重复且未解决的修改目标不会无限重试。
 5. [发布前及离线复核](../../apps/web/src/lib/agents/search/reportInferenceScope.ts)重新核对终稿行号、目标句、材料编号及异议依据。能核对文本位置和审查记录，无法据此证明模型判断必然正确。
@@ -79,4 +83,4 @@ pnpm verify
 pnpm trace:review ./data/traces/运行编号
 ```
 
-本轮本地 629 项 Web 测试和 32 项 PDF 测试通过，无跳过。重点反例见[公告表格](../../apps/web/tests/financial-web.test.mjs)、[合并表头](../../apps/web/tests/financial-html-columns.test.mjs)、[引文定位](../../apps/web/tests/report-quote-locations.test.mjs)、[网页段号](../../apps/web/tests/report-web-paragraphs.test.mjs)、[因果冲突](../../apps/web/tests/report-causality.test.mjs)、[推论复核](../../apps/web/tests/report-inference.test.mjs)和[终审与发布](../../apps/web/tests/report-chapters.test.mjs)。原始私有运行日志和模型请求未纳入交付稿。
+本轮本地 629 项 Web 测试和 32 项 PDF 测试通过，无跳过。重点反例见公告表格（当时的 `financial-web.test.mjs`）、[合并表头](../../apps/web/tests/financial-html-columns.test.mjs)、[引文定位](../../apps/web/tests/report-quote-locations.test.mjs)、[网页段号](../../apps/web/tests/report-web-paragraphs.test.mjs)、因果冲突（当时的 `report-causality.test.mjs`）、[推论复核](../../apps/web/tests/report-inference.test.mjs)和[终审与发布](../../apps/web/tests/report-chapters.test.mjs)。原始私有运行日志和模型请求未纳入交付稿。

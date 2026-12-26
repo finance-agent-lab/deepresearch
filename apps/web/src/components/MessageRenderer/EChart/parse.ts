@@ -1,9 +1,4 @@
-import {
-  electrical,
-  scalePattern,
-  energyKey,
-} from '../../../lib/utils/measurement.ts';
-import { calculationText } from '../../../lib/utils/pdfEvidence.ts';
+import { evidencePassages } from '../../../lib/utils/pdfEvidence.ts';
 import { z } from 'zod';
 import type { Chunk } from '@/lib/types';
 
@@ -160,60 +155,10 @@ function validShape(chart: ChartData) {
   );
 }
 
-// Match numbers within each source. Preserve explicit period and unit clues
-// without inferring periods for unlabelled table cells or ambiguous prose.
-const unitPattern = new RegExp(
-  `%|个百分点|(?:${scalePattern})?(?:美元|欧元|港元|日元|元|${electrical})`,
-  'i',
-);
-const yearPattern = /(?:^|\D)((?:19|20)\d{2})(?![\d.])/g;
-
-function measurements(content: string) {
-  const values = new Map<number | string, { year?: string; unit?: string }[]>();
-  const rows = content
-    .replace(/\[(?:PDF|网页|文件)\s*第\s*\d+\s*[页段块]\]/gi, '')
-    .replace(/，/g, ' ')
-    .normalize('NFKC')
-    .replace(/−/g, '-')
-    .split(/[\n。;]|(?<=\.)\s+/);
-  for (const row of rows) {
-    const years = new Set(Array.from(row.matchAll(yearPattern), (m) => m[1]));
-    const year = years.size === 1 ? [...years][0] : undefined;
-    const text = row
-      .replace(/\b(?:19|20)\d{2}[-/]\d{1,2}[-/]\d{1,2}\b/g, ' ')
-      .replace(/\d+\s*(?:[年月]|日(?!元))|\[\d+\]/g, ' ');
-    for (const token of text.matchAll(
-      /[-+]?(?:\d{1,3}(?:,\d{3})+(?!\d)|\d+)(?:\.\d+)?/g,
-    )) {
-      const n = Number(token[0].replace(/,/g, ''));
-      const end = token.index! + token[0].length;
-      const suffix = text
-        .slice(end, end + 32)
-        .trimStart()
-        .replace(/^\|\s*/, '');
-      const unit = suffix.match(unitPattern);
-      const explicit = unit?.index === 0 ? unit[0] : undefined;
-      if (!explicit && years.has(token[0])) continue;
-      const key = energyKey(token[0], explicit) ?? n;
-      const entries = values.get(key) ?? [];
-      entries.push({
-        year,
-        unit: typeof key === 'string' ? undefined : explicit,
-      });
-      values.set(key, entries);
-    }
-  }
-  return values;
-}
-
-function supportedValues(chart: ChartData, sources: Chunk[]) {
-  if (!chart.sourceIndices) return true;
-  const ids = [...new Set(chart.sourceIndices)];
-  const refs = ids.map((id) => sources[id - 1]);
-  if (refs.some((source) => !source)) return false;
-  const texts = refs.map(calculationText);
-  if (texts.some((text) => !text)) return false;
-
+function verifiedPrices(chart: ChartData, sources: Chunk[]) {
+  if (!chart.sourceIndices || chart.sourceIndices.length !== 1) return false;
+  const refs = [sources[chart.sourceIndices[0] - 1]];
+  if (!refs[0]) return false;
   // Daily quote rows already have exact date, OHLC and volume fields.
   const [first, volume] = chart.series;
   if (
@@ -237,53 +182,64 @@ function supportedValues(chart: ChartData, sources: Chunk[]) {
     });
   }
 
-  const evidence = texts.map(measurements);
-  const used = new Set<number>();
-  const categories = chart.xAxis?.data ?? chart.yAxis?.data;
-  const matched = chart.series.every((s) =>
-    s.data.every((point, i) => {
-      if (point === null) return true;
-      const value =
-        typeof point === 'object' && 'value' in point ? point.value : point;
-      const numbers = Array.isArray(value) ? value : [value];
-      const year = String(categories?.[i]).match(
-        /^(?:19|20)\d{2}(?=年|$|[-/])/,
-      )?.[0];
-      const axis =
-        'yAxisIndex' in s && s.yAxisIndex
-          ? chart.secondaryAxis
-          : chart.xAxis?.data
-            ? chart.yAxis
-            : chart.xAxis;
-      let found = false;
-      evidence.forEach((values, id) => {
-        // Do not splice a composite observation from unrelated sources.
-        if (
-          numbers.every((n, j) => {
-            const label =
-              s.type === 'scatter'
-                ? (j ? chart.yAxis : chart.xAxis)?.name
-                : s.type === 'pie'
-                  ? chart.title?.text
-                  : axis?.name;
-            const unit = label?.normalize('NFKC').match(unitPattern)?.[0];
-            return values
-              .get(energyKey(String(n), unit) ?? n)
-              ?.some(
-                (entry) =>
-                  (!year || !entry.year || year === entry.year) &&
-                  (!unit || !entry.unit || unit === entry.unit),
-              );
-          })
-        ) {
-          used.add(id);
-          found = true;
-        }
-      });
-      return found;
-    }),
-  );
-  return matched && used.size === ids.length;
+  return false;
+}
+
+// Only a point-by-point review can authorize a factual data series. An
+// identical cell elsewhere on another page cannot substitute for its source.
+function verifiedRows(chart: ChartData, code: string, sources: Chunk[]) {
+  const ids = chart.sourceIndices;
+  if (!ids?.length || new Set(ids).size !== ids.length) return;
+  const count = chart.series.reduce((n, s) => n + s.data.length, 0);
+  const points = new Set<number>();
+  const pages = new Map<number, number[]>();
+  const origins: string[] = [];
+  for (const id of ids) {
+    const source = sources[id - 1],
+      m = source?.metadata;
+    if (
+      !source ||
+      m?.evidenceType !== 'excerpt' ||
+      m.unverified ||
+      m.needsReview ||
+      m.truncated ||
+      m.publicationStatus ||
+      (m.method && m.method !== 'native') ||
+      !Array.isArray(m.verifiedFigures)
+    )
+      return;
+    const receipts = m.verifiedFigures.filter((r) => r?.code === code);
+    if (receipts.length !== 1) return;
+    const rows = receipts[0].points;
+    if (!Array.isArray(rows) || !rows.length || rows.length > count) return;
+    const passages = evidencePassages(source).filter((p) => !p.needsReview);
+    const locations = new Set<number>();
+    for (const { index, page, quote } of rows) {
+      if (
+        !Number.isSafeInteger(index) ||
+        index < 1 ||
+        index > count ||
+        points.has(index) ||
+        !Number.isSafeInteger(page) ||
+        page < 0 ||
+        typeof quote !== 'string' ||
+        !quote.trim() ||
+        !source.content.includes(quote) ||
+        !passages.some(
+          (p) =>
+            (p.page ?? m.page ?? 0) === page &&
+            (p.text.includes(quote) ||
+              p.text.includes(quote.replaceAll('\r\n', '\n'))),
+        )
+      )
+        return;
+      points.add(index);
+      if (page > 0) locations.add(page);
+      origins.push(JSON.stringify([id, page, quote.trim()]));
+    }
+    if (locations.size) pages.set(id, [...locations].sort((a, b) => a - b));
+  }
+  if (points.size === count) return { origins: origins.sort(), pages };
 }
 
 export function parseChart(code: string, sources: Chunk[]) {
@@ -293,30 +249,28 @@ export function parseChart(code: string, sources: Chunk[]) {
     if (!validShape(data))
       return { error: '图表数据与坐标或序列不一致' } as const;
     // Policy sources may support assumptions, never the projected values.
-    const scenario =
-      /情景/.test(data.title?.text ?? '') &&
-      /预测|测算/.test(data.title?.text ?? '') &&
-      data.xAxis?.data?.every((year) => /^20\d{2}E?$/.test(String(year))) &&
-      data.series.length === 3 &&
-      ['悲观', '基准', '乐观'].every((name) =>
-        data.series.some((s) => s.type === 'line' && s.name === name),
-      );
     if (
       data.basis === 'estimate' &&
       (data.sourceIndices || data.series[0].type === 'candlestick')
     )
       return { error: '推演图不可附实绩引文或充当交易行情' } as const;
-    if (scenario || data.basis === 'estimate')
+    if (data.basis === 'estimate')
       return {
         data: { ...data, sourceIndices: undefined },
         scenario: true,
       } as const;
-    if (!supportedValues(data, sources)) {
+    const verified = verifiedRows(data, code.trim(), sources);
+    if (data.sourceIndices && !verified && !verifiedPrices(data, sources)) {
       return {
         error: '图表数值、时期、单位或来源编号与检索资料不符',
       } as const;
     }
-    return { data, scenario: false } as const;
+    return {
+      data,
+      scenario: false,
+      origins: verified?.origins,
+      pages: verified?.pages,
+    } as const;
   } catch {
     return { error: '图表格式无效或暂不支持' } as const;
   }
@@ -333,43 +287,13 @@ export function chartDisclosure(data: ChartData, scenario: boolean) {
 }
 
 // A two-period disclosure is a comparison, not a historical curve.
-export function comparison(data: ChartData) {
-  const s = data.series[0];
-  if (
-    data.series.length !== 1 ||
-    !data.sourceIndices ||
-    s.type !== 'bar' ||
-    s.data.length !== 2 ||
-    !data.xAxis?.data ||
-    !data.yAxis?.name
-  )
-    return;
-  const [a, b] = s.data;
-  if (
-    a === null ||
-    b === null ||
-    a <= 0 ||
-    b < 0 ||
-    !data.xAxis.data.every((t) => /20\d\d/.test(String(t)))
-  )
-    return;
-  if (a === b) return '两期数值持平 · ' + data.yAxis.name;
-  const direction = b > a ? '增加' : '减少';
-  const diff = Math.abs(b - a);
-  const unit = data.yAxis.name;
-  const change =
-    unit === '人民币元' && diff >= 1e8
-      ? (diff / 1e8).toFixed(2) + ' 亿元'
-      : diff.toLocaleString('zh-CN', { maximumFractionDigits: 4 }) + ' ' + unit;
+export function isTwoPeriodChart(data: ChartData) {
   return (
-    '两期对比 · ' +
-    direction +
-    ' ' +
-    change +
-    '（' +
-    (b > a ? '+' : '') +
-    ((b / a - 1) * 100).toFixed(2) +
-    '%） · 单位：' +
-    unit
+    data.series.length === 1 &&
+    !!data.sourceIndices?.length &&
+    data.series[0].type === 'bar' &&
+    data.series[0].data.length === 2 &&
+    !!data.xAxis?.data &&
+    !!data.yAxis?.name
   );
 }

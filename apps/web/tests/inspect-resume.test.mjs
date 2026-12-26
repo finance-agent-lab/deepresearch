@@ -1,3 +1,4 @@
+import { fixtureBrief, finalReview } from './research-fixtures.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -21,7 +22,7 @@ const script = fileURLToPath(
   new URL('../../../scripts/inspect-report.mjs', import.meta.url),
 );
 const prompt = '检查实验对照组';
-const report = { sections: ['对照结果'] };
+
 const answer = '## 对照结果\n对照组同期也发生变化[1]。';
 const source = {
   content: '对照组同期也发生变化。',
@@ -31,6 +32,7 @@ const source = {
     evidenceType: 'excerpt',
   },
 };
+const report = fixtureBrief([source], { sections: ['对照结果'] }, {});
 const request = {
   message: { chatId: 'chat', messageId: 'turn', content: prompt },
   deepResearch: true,
@@ -105,8 +107,13 @@ async function fixture(t) {
       'report.groups': { groups: [report.sections] },
       'report.group.resume': { group: 1 },
       'report.group.end': { group: 1, unresolved: [] },
-      'report.final_review': { issues: [] },
-      'report.writer.end': { groupCount: 1, unresolved: [] },
+      'report.computations': { analysis: report.analysis },
+      'report.final_review': finalReview(answer, [source]),
+      'report.writer.end': {
+        comparisonCount: 0,
+        groupCount: 1,
+        unresolved: [],
+      },
       'run.completed': success,
     },
   };

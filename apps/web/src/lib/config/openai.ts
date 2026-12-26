@@ -68,8 +68,7 @@ export function environmentProvider(
   const config = parseOpenAIConfig({
     apiKey: env.OPENAI_API_KEY,
     baseURL: env.OPENAI_BASE_URL?.trim() || undefined,
-    chatModel:
-      env.OPENAI_CHAT_MODEL?.trim() || env.OPENAI_MODEL?.trim() || undefined,
+    chatModel: env.OPENAI_CHAT_MODEL?.trim() || undefined,
   });
   return {
     id: ENV_PROVIDER_ID,
@@ -94,8 +93,8 @@ export function parseModel(type: 'chat', model: Model): Model {
   return { key, name: model.name.trim() };
 }
 
-// Old keys for compatible gateways must never be reinterpreted as OpenAI
-// credentials. Build a filtered view without rewriting the persisted records.
+// Credentials are eligible only when the full stored connection matches
+// the current schema. Never infer a gateway or a model from a partial record.
 export function activeStoredProvider(
   record: ConfigModelProvider,
 ): ConfigModelProvider | undefined {
@@ -105,21 +104,25 @@ export function activeStoredProvider(
     !/^[a-zA-Z0-9_-]{1,120}$/.test(record.id) ||
     record.id === ENV_PROVIDER_ID ||
     typeof record.name !== 'string' ||
-    !record.config?.baseURL
+    !record.config?.baseURL ||
+    !record.config.chatModel ||
+    !Array.isArray(record.chatModels) ||
+    Object.keys(record).some(
+      (key) =>
+        !['id', 'type', 'name', 'config', 'chatModels', 'hash'].includes(key),
+    )
   )
     return;
   try {
-    const { apiKey, baseURL, chatModel } = record.config;
-    const config = parseOpenAIConfig({ apiKey, baseURL, chatModel });
-    const chatModels = Array.isArray(record.chatModels)
-      ? record.chatModels.flatMap((model) => {
-          try {
-            return [parseModel('chat', model)];
-          } catch {
-            return [];
-          }
-        })
-      : [];
+    const config = parseOpenAIConfig(record.config);
+    const chatModels = record.chatModels.map((model) =>
+      parseModel('chat', model),
+    );
+    if (
+      new Set([config.chatModel, ...chatModels.map((m) => m.key)]).size !==
+      chatModels.length + 1
+    )
+      return;
     return {
       id: record.id,
       type: 'openai',

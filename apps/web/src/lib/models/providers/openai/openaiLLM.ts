@@ -10,6 +10,11 @@ import {
   OPENAI_BASE_URL,
 } from '../../../config/openai.ts';
 import { researchTools } from './researchTools.ts';
+import {
+  assertModelContext,
+  modelCapacity,
+  researchEffort,
+} from '../../context.ts';
 import BaseLLM from '../../base/llm.ts';
 import type {
   GenerateObjectInput,
@@ -52,8 +57,13 @@ export default class OpenAILLM extends BaseLLM<OpenAIConfig> {
   private readonly client: OpenAI;
   private readonly recovery = new ModelRecovery();
 
+  override get modelId() {
+    return this.config.model;
+  }
+
   constructor(config: OpenAIConfig) {
     super({ ...config, model: assertChatModel(config.model) });
+    modelCapacity(this.config.model);
     this.client = new OpenAI({
       apiKey: config.apiKey,
       baseURL: assertOpenAIBaseURL(config.baseURL ?? OPENAI_BASE_URL),
@@ -80,6 +90,7 @@ export default class OpenAILLM extends BaseLLM<OpenAIConfig> {
     const options = { ...this.config.options, ...input.options };
     return {
       model: this.config.model,
+      reasoning_effort: researchEffort(this.config.model),
       messages: messages(input.messages),
       store: false,
       temperature: options.temperature,
@@ -95,8 +106,11 @@ export default class OpenAILLM extends BaseLLM<OpenAIConfig> {
     request: OpenAI.Chat.Completions.ChatCompletionCreateParamsNonStreaming,
     signal?: AbortSignal,
   ) {
+    assertModelContext(request);
     return this.recovery.run(
-      'completion',
+      request.response_format?.type === 'json_schema'
+        ? 'structured'
+        : 'completion',
       this.client.timeout,
       signal,
       (active) => this.requestCompletion(request, active),
@@ -115,7 +129,9 @@ export default class OpenAILLM extends BaseLLM<OpenAIConfig> {
       if (first?.message?.refusal || first?.finish_reason === 'content_filter')
         throw new Error('OpenAI refusal');
       if (first?.finish_reason !== 'stop')
-        throw new Error('Incomplete OpenAI response');
+        throw Object.assign(new Error('Incomplete OpenAI response'), {
+          finishReason: first?.finish_reason ?? null,
+        });
       const content = first.message?.content;
       if (!content?.trim()) throw new Error('Empty model response');
       record?.(
@@ -181,6 +197,7 @@ export default class OpenAILLM extends BaseLLM<OpenAIConfig> {
       stream: true as const,
       ...(tracing() ? { stream_options: { include_usage: true } } : {}),
     };
+    assertModelContext(request);
     // Ordinary chat publishes immediately, so replay could duplicate a prefix.
     if (!input.atomic) {
       yield* this.readStream(request, input.signal);
@@ -245,8 +262,12 @@ export default class OpenAILLM extends BaseLLM<OpenAIConfig> {
           summary.content += content;
         }
         if (part.finish_reason) {
-          // A report may explicitly request one continuation for a length stop.
-          if (part.finish_reason !== 'stop' && part.finish_reason !== 'length')
+          // Only private report drafts can resume after a length stop.
+          if (
+            !['stop', 'length', 'max_output_tokens'].includes(
+              part.finish_reason,
+            )
+          )
             throw new Error('Incomplete OpenAI response');
           summary.finishReason = part.finish_reason;
         }
@@ -259,7 +280,10 @@ export default class OpenAILLM extends BaseLLM<OpenAIConfig> {
       }
       signal?.throwIfAborted();
       if (!summary.finishReason) throw new Error('Incomplete OpenAI response');
-      if (!hasText) throw new Error('Empty model response');
+      if (!hasText)
+        throw Object.assign(new Error('Empty model response'), {
+          finishReason: summary.finishReason,
+        });
     } catch (error) {
       failure = error;
       throw error;
@@ -269,16 +293,35 @@ export default class OpenAILLM extends BaseLLM<OpenAIConfig> {
   }
 
   async generateObject<T>(input: GenerateObjectInput): Promise<T> {
+    const format = zodResponseFormat(input.schema, 'object');
     const raw = await this.complete(
       {
         ...this.chatRequest(input),
-        response_format: zodResponseFormat(input.schema, 'object'),
+        response_format: format,
       },
       input.signal,
     );
+    let object: unknown;
     try {
-      return input.schema.parse(JSON.parse(raw)) as T;
+      object = JSON.parse(raw);
+      // Some providers echo the request's JSON Schema dialect as instance data.
+      // Only a verbatim root annotation outside the requested fields is metadata.
+      const schema = format.json_schema.schema;
+      if (
+        object &&
+        typeof object === 'object' &&
+        '$schema' in object &&
+        typeof schema?.$schema === 'string' &&
+        object.$schema === schema.$schema &&
+        schema.properties &&
+        typeof schema.properties === 'object' &&
+        !Object.hasOwn(schema.properties, '$schema')
+      ) {
+        Reflect.deleteProperty(object, '$schema');
+      }
+      return input.schema.parse(object) as T;
     } catch (error) {
+      if (object !== undefined) input.onInvalidObject?.(object);
       traceEvent('model.parseError', { error });
       throw error;
     }

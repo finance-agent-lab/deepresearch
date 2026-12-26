@@ -125,8 +125,13 @@ export async function withFigures<
       }
     }),
   );
+  const captions = visual.filter(Boolean).join('\n\n');
+  if (!captions) return article;
   return {
     ...article,
-    content: [article.content, ...visual].filter(Boolean).join('\n\n'),
+    // Only the producer knows this boundary. The separator belongs to the
+    // provisional suffix, so the native prefix remains byte-for-byte intact.
+    webVisualStart: article.content.length,
+    content: [article.content, captions].filter(Boolean).join('\n\n'),
   };
 }

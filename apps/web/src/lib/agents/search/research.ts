@@ -1,13 +1,8 @@
 import type SessionManager from '@/lib/session';
-import { isResearchReport, reportThread } from '@/lib/prompts/search/report';
-import {
-  reportContext,
-  reportQuestion,
-  userRequests,
-} from './reportContext.ts';
+import type { ResearchIntent } from './reportIntent.ts';
+import { resolveReportContext, reportQuestion } from './reportContext.ts';
 import { classify } from './classifier';
-import { recentHistory } from './evidence';
-import { asksForWeb, researchReport, userLinks } from './reportResearch';
+import { researchReport } from './reportResearch';
 import Researcher from './researcher';
 import { ActionRegistry } from './researcher/actions';
 import type { ResearcherOutput, SearchAgentInput, WidgetOutput } from './types';
@@ -20,14 +15,28 @@ export async function gatherEvidence(
 ): Promise<{
   searchResults: ResearcherOutput | null;
   widgetOutputs: WidgetOutput[];
+  intent: ResearchIntent;
 }> {
-  const { config, followUp } = input;
-  if (config.deepResearch === true || isResearchReport(followUp)) {
-    const context = reportContext(input);
+  const { followUp } = input;
+  const context = await resolveReportContext(input);
+  const { intent: request, policy, history: chatHistory } = context;
+  const config =
+    request.excludeFiles || policy === 'links'
+      ? { ...input.config, fileIds: [] }
+      : input.config;
+  if (
+    (request.requireFiles && !config.fileIds.length) ||
+    (request.approvedLinks.length > 0 && !config.sources.includes('web')) ||
+    (policy === 'links' &&
+      (!config.sources.includes('web') || !request.approvedLinks.length)) ||
+    (request.requirePublic && !config.sources.length)
+  )
+    throw new Error('No enabled research source');
+  if (config.deepResearch === true || request.report) {
     const question = reportQuestion({ followUp, chatHistory: context.history });
     const searchResults = await researchReport(
       session,
-      input,
+      { ...input, config },
       (researchBlockId, name, params) =>
         ActionRegistry.execute(name, params, {
           session,
@@ -40,28 +49,8 @@ export async function gatherEvidence(
         }),
       context,
     );
-    return { searchResults, widgetOutputs: [] };
+    return { searchResults, widgetOutputs: [], intent: request };
   }
-  // A prior answer may quote selected files verbatim. Only the user's own
-  // context is suitable for planning subsequent searches over those files.
-  const chatHistory = recentHistory(
-    config.fileIds.length
-      ? input.chatHistory.filter((message) => message.role === 'user')
-      : input.chatHistory,
-  );
-  const { policy } = reportThread(followUp, userRequests(input.chatHistory));
-  const attachment = /附件|上传的|这张图|截图|attached|uploaded/i.test(
-    followUp,
-  );
-  if (
-    policy === 'local' &&
-    !config.fileIds.length &&
-    (attachment ||
-      /(?:仅|只).{0,18}(?:文件|文档|PDF|图片|照片|扫描件)|only .{0,25}(?:files?|documents?|pdfs?|images?|photos?|scans?)/i.test(
-        followUp,
-      ))
-  )
-    throw new Error('No enabled research source');
   const classification = await classify({
     chatHistory,
     enabledSources: policy === 'open' ? config.sources : [],
@@ -69,6 +58,7 @@ export async function gatherEvidence(
     llm: config.llm,
   });
   const intent = classification.classification;
+  if (!request.allowCalculation) intent.showCalculationWidget = false;
   if (policy !== 'open' || !config.sources.includes('web')) {
     intent.showStockWidget = false;
     intent.showWeatherWidget = false;
@@ -76,19 +66,16 @@ export async function gatherEvidence(
   const specifiedFiles =
     config.fileIds.length > 0 &&
     policy !== 'links' &&
-    (intent.personalSearch || policy === 'local' || attachment);
+    (intent.personalSearch || policy === 'local' || request.requireFiles);
   if (specifiedFiles) {
     intent.personalSearch = true;
     intent.showCalculationWidget = false;
   }
   const external =
-    policy !== 'local' &&
-    (policy === 'links' ||
-      asksForWeb(followUp) ||
-      !!userLinks(followUp).length ||
-      /检索|搜索|查阅|调研|文献|引用来源|数据来源|最新|\b(?:search|research|cite|sources|latest)\b/i.test(
-        followUp,
-      ));
+    policy === 'links' ||
+    (policy === 'open' &&
+      (request.requirePublic || !!request.approvedLinks.length));
+  if (policy === 'local' && !config.fileIds.length) intent.skipSearch = true;
   const widget =
     intent.showWeatherWidget ||
     intent.showStockWidget ||
@@ -113,6 +100,8 @@ export async function gatherEvidence(
       ? null
       : new Researcher().research(session, {
           policy,
+          requirePublic: request.requirePublic,
+          approvedLinks: request.approvedLinks,
           chatHistory,
           followUp,
           classification,
@@ -121,5 +110,5 @@ export async function gatherEvidence(
   ]);
   if (widget && !widgetOutputs.length && !searchResults)
     throw new Error('No readable research evidence');
-  return { searchResults, widgetOutputs };
+  return { searchResults, widgetOutputs, intent: request };
 }

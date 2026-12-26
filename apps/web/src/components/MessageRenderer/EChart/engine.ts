@@ -17,7 +17,7 @@ import {
   TooltipComponent,
 } from 'echarts/components';
 import { CanvasRenderer } from 'echarts/renderers';
-import { comparison, type ChartData } from './parse.ts';
+import { isTwoPeriodChart, type ChartData } from './parse.ts';
 
 registerCharts([
   BarChart,
@@ -47,7 +47,7 @@ export function options(
   const candles = first.type === 'candlestick';
   const volume = candles && data.series.length > 1;
   if (
-    comparison(data) &&
+    isTwoPeriodChart(data) &&
     first.type === 'bar' &&
     first.data.every((v) => v !== null && v >= 0)
   ) {

@@ -7,7 +7,7 @@ import {
 import { ArrowUpRight, BookOpen, ChevronDown, Search, X } from 'lucide-react';
 import { useMemo, useState, type ReactNode } from 'react';
 import type { Chunk } from '@/lib/types';
-import { sourceReference } from '@/lib/utils/answerMarkdown';
+import { sourcePreview, sourceReference } from '@/lib/utils/answerMarkdown';
 
 export const resultButtonClass =
   'inline-flex h-8 items-center gap-1.5 rounded-lg px-2 text-[13px] text-neutral-500 transition-colors hover:bg-light-secondary hover:text-neutral-900 focus-visible:outline-blue-500 dark:text-neutral-400 dark:hover:bg-dark-secondary dark:hover:text-neutral-100';
@@ -130,11 +130,11 @@ function SourceList({ sources }: { sources: Chunk[] }) {
                   ) : (
                     <details className="group">
                       <summary className="flex cursor-pointer items-start gap-2 hover:text-blue-600 dark:hover:text-blue-400 [&::-webkit-details-marker]:hidden">
-                        <span className="sr-only group-open:hidden">
+                        <span className="shrink-0 text-blue-600 group-open:hidden dark:text-blue-400">
                           展开摘录
                         </span>
                         <span className="line-clamp-2 group-open:hidden">
-                          {content.slice(0, 100)}…
+                          {sourcePreview(content, 100)}
                         </span>
                         <span className="hidden group-open:inline">
                           收起摘录

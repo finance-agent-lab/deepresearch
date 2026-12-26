@@ -2,7 +2,8 @@ import { Check, CopyIcon } from 'lucide-react';
 import { useState } from 'react';
 import { toast } from 'sonner';
 import type { Section } from '@/lib/hooks/useChat';
-import { sourceReference } from '@/lib/utils/answerMarkdown';
+import { answerText } from '@/lib/hooks/chatStream';
+import { publicAnswerText, sourceReference } from '@/lib/utils/answerMarkdown';
 
 const Copy = ({ section }: { section: Section }) => {
   const [copied, setCopied] = useState(false);
@@ -16,10 +17,9 @@ const Copy = ({ section }: { section: Section }) => {
           b.type === 'source' ? b.data : [],
         );
 
-        const initialMessage = section.message.responseBlocks
-          .filter((block) => block.type === 'text')
-          .map((block) => block.data)
-          .join('\n\n');
+        const initialMessage = publicAnswerText(
+          answerText(section.message.responseBlocks),
+        );
 
         const contentToCopy = `${initialMessage}${
           sources.length > 0

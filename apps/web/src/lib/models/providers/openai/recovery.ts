@@ -54,7 +54,7 @@ export class ModelRecovery {
   private remaining = 2;
 
   async run<T>(
-    kind: 'completion' | 'stream' | 'research_tools',
+    kind: 'completion' | 'structured' | 'stream' | 'research_tools',
     timeout: number,
     cancel: AbortSignal | undefined,
     send: (signal: AbortSignal) => Promise<T>,
@@ -81,7 +81,16 @@ export class ModelRecovery {
       try {
         return await invoke();
       } catch (error) {
-        const reason = connectionLoss(error);
+        // A gateway can give up before the model deadline with no
+        // structured result. This is a fresh, private validation attempt,
+        // never a reason to resubmit a tool action or streamed text.
+        const reason =
+          kind === 'structured' &&
+          error instanceof OpenAI.APIError &&
+          error.status === 524 &&
+          error.headers?.get('x-should-retry') !== 'false'
+            ? 'gateway_timeout_524'
+            : connectionLoss(error);
         const delayMs = 400 + Math.floor(Math.random() * 200);
         if (
           signal.aborted ||

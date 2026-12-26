@@ -20,20 +20,33 @@ export const evidenceChecks = z.array(
     quote: z.string(),
   }),
 );
+// A page cited by a large table still needs multiple checkable locations.
+// This bound is independent of the model so saved targets replay identically.
+export const pageReviewRows = 16;
 
-export const groundingInstructions = [
+export const groundingScope = [
   'Check EVERY material factual statement in the manuscript, including headings, uncited claims, tables and all uses in citationTargets. Treat a citation as a lead. Read the actual passages. A title, navigation or legal boilerplate cannot establish an event or even an absence of disclosures.',
   'When publicationStatus flags a pre-publication copy, check that the text identifies its status and does not infer entry into force or applicability from that copy alone. Check named examples, actor, timing, direction, scope, status and causal force. A rise in production does not prove capacity expansion. A proposal, trial, forecast or candidate does not prove implementation, adoption, delivery or a result. In case studies distinguish designing a workflow from actually changing it, even if other participants in the same study made changes. Check subsequent references for the same assumption. Repeated reports may derive from one primary source. Remove unsupported names or narrow the claim to what was observed. Never fix this by appending a loosely related citation.',
-  'When recommending publication, supply one evidenceChecks entry per citationTargets id. Inspect every listed line. For a focus check its exact line and 1-based sentence, including the indicated event. Separate targets on the same source must each be supported. If focus.claim is @c, use claim="@c" for that exact observation. For other entries use the most significant observation. Supply line number, claim (an exact 4–100 character phrase from that sentence without markup), and quote (one continuous 8–100 character excerpt from the cited source and physical page supporting that observation). Use the original language of each text. For tables copy a cell. Never join fragments. For inferences verify their inputs. Treat marked transcriptions as provisional only.',
+].join(' ');
+
+export const groundingClaim =
+  'Inspect every listed line. For a focus check its exact line, 1-based sentence and, when present, 1-based independently cited clause within that sentence, including the indicated event. Resolve repeated wording against its own heading and surrounding statements. Separate targets on the same source must each be supported. If focus.claim is @c, use claim="@c" for that exact observation. For other entries use the most significant observation. Supply line number, claim (an exact 4–100 character phrase from that sentence without markup), and quote (one continuous 8–100 character excerpt from the cited source and physical page supporting that observation). Use the original language of each text. For tables copy a cell. Never join fragments. For inferences verify their inputs. Treat marked transcriptions as provisional only.';
+
+export const groundingInstructions = [
+  groundingScope,
+  'When recommending publication, supply one evidenceChecks entry per citationTargets id.',
+  groundingClaim,
   'If ANY statement goes beyond its evidence, correct the affected line or block it. When edits or blockers are nonempty return evidenceChecks=[]; checks are required again on the corrected manuscript.',
 ].join(' ');
+
+type Position = { line: number; sentence: number; clause?: number };
 
 type Target = {
   id: number;
   sourceIndex: number;
   page: number;
   lines: number[];
-  focus?: { line: number; sentence: number; event?: string; claim?: '@c' };
+  focus?: Position & { event?: string; claim?: '@c' };
   [focusedClaim]?: string;
 };
 
@@ -157,7 +170,7 @@ function confirms(evidence: RegExp, passage: string) {
   );
 }
 
-type Use = { line: number; sentence: number; body: string; state?: State };
+type Use = Position & { body: string; state?: State };
 
 // Explicit milestones always require their own support. Statements of
 // attribution and research outcomes need a check unless the entire clause
@@ -201,18 +214,6 @@ function uncitedObservation(sentence: string) {
   );
 }
 
-// A quotation can end with punctuation inside the closing quote followed by
-// its reference. Do not lend the next sentence's source to ordinary prose.
-function statements(line: string) {
-  const groups: string[] = [];
-  for (const part of sentences(line)) {
-    if (/[。！？][”」』]\**$/.test(groups.at(-1) ?? '') && /^\[\d/.test(part)) {
-      groups[groups.length - 1] += part;
-    } else groups.push(part);
-  }
-  return groups;
-}
-
 // Adjacent references can support the same claim. A new clause with its
 // own reference, e.g. 中标[1]，尚未签约[2], has its own evidence boundary.
 function citedClauses(sentence: string) {
@@ -233,8 +234,15 @@ function citedClauses(sentence: string) {
 }
 
 function* observations(line: string) {
-  for (const [index, whole] of statements(line).entries())
-    for (const body of citedClauses(whole)) yield { sentence: index + 1, body };
+  for (const [index, whole] of sentences(line).entries()) {
+    const clauses = citedClauses(whole);
+    for (const [i, body] of clauses.entries())
+      yield {
+        sentence: index + 1,
+        clause: clauses.length > 1 ? i + 1 : undefined,
+        body,
+      };
+  }
 }
 
 function claimText(sentence: string) {
@@ -285,13 +293,15 @@ export function citationReview(
     const requested = target.page
       ? undefined
       : webScope(sentence, citingRefs(sentence, target));
-    return locatedTexts(passages, requested).map(key);
+    return locatedTexts(passages, requested, sources[target.sourceIndex - 1]).map(key);
   }
   for (const [i, line] of lines.entries()) {
     if (!line.trim() || excluded.has(original[i]) || /^\s*#/.test(line))
       continue;
     const n = i + 1;
-    for (const { sentence: ordinal, body: sentence } of observations(line)) {
+    for (const { sentence: ordinal, clause, body: sentence } of observations(
+      line,
+    )) {
       const citations = scanCitations(sentence);
       const plain = claimText(sentence);
       const direct = [...plain.matchAll(quoted)];
@@ -316,7 +326,7 @@ export function citationReview(
           '第 ' +
             n +
             ' 行的归因或已发生事件缺少同句引文。回到原文核对主体和进展，补上实际出处或删改无依据的事实。待核句段 ' +
-            plain.slice(0, 150),
+            plain,
         );
       if (!citations.length) continue;
       const passages: string[] = [];
@@ -343,13 +353,15 @@ export function citationReview(
                   '] 缺少该位置可用的原文，请核对编号、物理页、网页段号及待核标记。',
               );
             passages.push(...material);
-            // A supporting quote for one status cannot clear another
-            // status or another actor, even on the same manuscript line.
+            // Deduplicate repeats of the same source/page for this occurrence
+            // only. Identical words elsewhere may refer to a different subject.
             if (!events.length && !needsReview(plain, material)) continue;
             const byUse = uses.get(target) ?? new Map<string, Use>();
             for (const state of events.length ? events : [undefined]) {
               const slot = JSON.stringify([
-                key(sentence),
+                n,
+                ordinal,
+                clause,
                 state?.actor,
                 state?.assertion,
               ]);
@@ -357,6 +369,7 @@ export function citationReview(
                 byUse.set(slot, {
                   line: n,
                   sentence: ordinal,
+                  clause,
                   body: sentence,
                   state,
                 });
@@ -400,7 +413,7 @@ export function citationReview(
     // Keep original source-page ids stable. Extra assertions get their own
     // id and exact clause, even when several share the same line and page.
     for (const use of claims.values()) {
-      const { line, sentence, state, body } = use;
+      const { line, sentence, clause, state, body } = use;
       const target: Target = page.focus
         ? {
             sourceIndex: page.sourceIndex,
@@ -411,6 +424,7 @@ export function citationReview(
         : page;
       if (target !== page) list.push(target);
       target.focus = { line, sentence };
+      if (clause !== undefined) target.focus.clause = clause;
       if (state) target.focus.event = (state.actor ?? '') + state.assertion;
       const phrase = claimText(body).replace(/[。.]$/, '');
       if (phrase.length >= 4 && phrase.length <= 100 && !phrase.includes('|')) {
@@ -420,17 +434,34 @@ export function citationReview(
       required.set(target.id, use);
     }
   }
-  function verify(checks: z.infer<typeof evidenceChecks>) {
-    const errors = [...issues];
+  for (const page of targets.values()) {
+    if (page.lines.length <= pageReviewRows) continue;
+    const focused = new Set(Array.from(uses.get(page)?.values() ?? [], (u) => u.line));
+    const ordinary = page.lines.filter((line) => !focused.has(line));
+    // Previously assigned focus ids must be stable. The original page id
+    // either retains its own focus or covers the first ordinary block.
+    page.lines = page.focus ? [page.focus.line] : ordinary.slice(0, pageReviewRows);
+    for (let start = page.focus ? 0 : pageReviewRows; start < ordinary.length; start += pageReviewRows) {
+      list.push({
+        id: list.length + 1,
+        sourceIndex: page.sourceIndex,
+        page: page.page,
+        lines: ordinary.slice(start, start + pageReviewRows),
+      });
+    }
+  }
+  function verifyBatch(selected: Target[], checks: z.infer<typeof evidenceChecks>) {
+    const errors: string[] = [];
+    const expected = new Set(selected.map((t) => t.id));
     const matches = new Map(checks.map((check) => [check.id, check]));
     if (
       checks.length !== matches.size ||
-      checks.some((c) => !Number.isSafeInteger(c.id) || !list[c.id - 1])
+      checks.some((c) => !Number.isSafeInteger(c.id) || !expected.has(c.id))
     )
       errors.push(
         'Match citationTargets ids exactly once, without extra entries.',
       );
-    for (const target of list) {
+    for (const target of selected) {
       const check = matches.get(target.id);
       const label =
         'citationTargets id ' +
@@ -440,27 +471,31 @@ export function citationReview(
         '] page ' +
         target.page +
         ': ';
-      if (!check || !target.lines.includes(check.line)) {
+      const use = required.get(target.id);
+      const location = use
+        ? ', sentence ' +
+          use.sentence +
+          (use.clause ? ', clause ' + use.clause : '')
+        : '';
+      if (
+        !check ||
+        (use ? check.line !== use.line : !target.lines.includes(check.line))
+      ) {
         errors.push(
           label +
-            (target.focus
-              ? 'missing focused check at line ' +
-                target.focus.line +
-                ', sentence ' +
-                target.focus.sentence
+            (use
+              ? 'missing focused check at line ' + use.line + location
               : 'choose a listed line ' + target.lines.join('/')),
         );
         continue;
       }
       const choice = key(check.claim.replace(/[*_]/g, ''));
       const quote = key(check.quote);
-      const use = required.get(target.id);
       const state = use?.state;
       const candidates = (
         use ? [use] : [...observations(lines[check.line - 1])]
       ).filter(
         ({ body }) =>
-          (!use || use.line === check.line) &&
           citingRefs(body, target).length &&
           key(claimText(body)).includes(choice),
       );
@@ -477,7 +512,13 @@ export function citationReview(
           label +
             'copy an exact 4–100 character phrase from the sentence citing this record and page on line ' +
             check.line +
-            '.',
+            (target.focus
+              ? location +
+                ' only.' +
+                (target.focus.claim === '@c'
+                  ? ' Recheck the cited source against that exact sentence. Use claim="@c" for this focus and quote its supporting passage. If unsupported, edit or block.'
+                  : '')
+              : '.'),
         );
         continue;
       }
@@ -508,5 +549,60 @@ export function citationReview(
     }
     return errors;
   }
-  return { targets: list, issues: [...issues], verify };
+  function verify(checks: z.infer<typeof evidenceChecks>) {
+    return [...issues, ...verifyBatch(list, checks)];
+  }
+  // One page can support a focus and ordinary observations on the same line.
+  // Only @c explicitly selects the focus. A literal objection must locate its
+  // own clause, even when a different clause on that line has a focus.
+  function disputedText(id: number, line: number, claim?: string) {
+    const target = list[id - 1];
+    if (!target?.lines.includes(line)) return;
+    const focus = required.get(id);
+    const selected = claim?.trim();
+    if (selected === '@c')
+      return focus?.line === line && target[focusedClaim]
+        ? focus.body.trim()
+        : undefined;
+    const relevant = [...observations(lines[line - 1])].filter(
+      ({ body }) => citingRefs(body, target).length,
+    );
+    // A malformed response can omit the phrase. Its line alone is sufficient
+    // only when exactly one clause cites this source and page.
+    let matches = relevant;
+    if (selected) {
+      const literal = key(selected);
+      const phrase = key(selected.replace(/[*_]/g, ''));
+      if (!/[\p{L}\p{N}]/u.test(phrase)) return;
+      matches = relevant.filter(
+        ({ body }) =>
+          key(claimText(body)).includes(phrase) || key(body) === literal,
+      );
+    }
+    if (matches.length !== 1) return;
+    const found = matches[0];
+    if (
+      focus &&
+      (focus.line !== line ||
+        focus.sentence !== found.sentence ||
+        focus.clause !== found.clause)
+    ) {
+      // A separately focused sibling has its own id. A mismatched id and
+      // phrase must not redirect an automatic edit to that sibling.
+      const page = targets.get(target.sourceIndex + '/' + target.page);
+      if (!page) return;
+      for (const use of uses.get(page)?.values() ?? [])
+        if (
+          use.line === line &&
+          use.sentence === found.sentence &&
+          use.clause === found.clause
+        )
+          return;
+    }
+    return found.body.trim();
+  }
+  return {
+    targets: list, issues: [...issues], verify, verifyBatch, disputedText,
+    focusedText: (id: number) => required.get(id)?.body,
+  };
 }

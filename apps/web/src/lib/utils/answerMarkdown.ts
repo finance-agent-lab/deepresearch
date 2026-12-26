@@ -1,11 +1,81 @@
-import { pdfNeedsReview } from './pdfEvidence.ts';
+import {
+  failedPdfPages,
+  sourceNeedsReview,
+  webVisualOffset,
+} from './pdfEvidence.ts';
+import type { PdfSegment } from '@vane/pdf';
 import type { Chunk } from '../types';
 import {
   inlineMathOrCode,
   isShortMath,
   markdownFences,
+  maskMarkdownLiterals,
   scanCitations,
 } from './citations.ts';
+
+// Previews have a separate display budget. Prefer a whole sentence, never
+// split a grapheme or make a cut-off amount look like a complete reading.
+export function sourcePreview(text: string, limit: number) {
+  if (text.length <= limit) return text;
+  const sample = text.slice(0, limit);
+  const ends = [...sample.matchAll(/[。！？\n]|[.!?](?=\s)/gu)];
+  const boundary = ends.at(-1)?.index;
+  if (boundary !== undefined && boundary >= limit / 3)
+    return sample.slice(0, boundary + 1).trimEnd() + '…';
+  const graphemes = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
+  const end = graphemes.segment(text).containing(limit)?.index ?? limit;
+  const prefix = text.slice(0, end);
+  return (/[\d.,%％]/.test(text[end] ?? '')
+    ? prefix.replace(/[+−\-\d.,，]+$/, '')
+    : prefix).trimEnd() + '…';
+}
+
+const previewLength = 220;
+const pdfLabels: Record<PdfSegment['method'], string> = {
+  native: '原生文字',
+  vision: '视觉识别待核',
+  damaged: '文字层损坏待核',
+  ocr: 'OCR 待核',
+};
+
+function preview(text: string) {
+  return {
+    excerpt: sourcePreview(text, previewLength),
+    previewOnly: text.length > previewLength,
+  };
+}
+
+// The decoder supplies each physical page and reading method. A visual
+// transcription can disagree with the native layer on that very same page.
+function pdfPreview(text: string, spans: PdfSegment[], page?: number) {
+  const parts = spans.map((s) => ({
+    label:
+      spans.length === 1
+        ? ''
+        : '【' + (page ? '' : '第 ' + s.page + ' 页 · ') + pdfLabels[s.method] + '】',
+    body: text.slice(Math.max(0, s.body), s.end).replace(/\s+/g, ' ').trim(),
+  }));
+  const render = () => parts.map((p) => p.label + p.body).join(' ');
+  if (!page || parts.length < 2) return preview(render());
+
+  // Share the tooltip budget between the layers. Keep a short correction
+  // intact even when the other layer would fill the entire preview.
+  let room = previewLength - (parts.length - 1);
+  for (const p of parts) room -= p.label.length;
+  if (room < parts.length) return preview(render());
+  let remaining = parts.length;
+  let previewOnly = false;
+  for (const p of [...parts].sort((a, b) => a.body.length - b.body.length)) {
+    const limit = Math.floor(room / remaining);
+    remaining--;
+    if (p.body.length > limit) {
+      p.body = sourcePreview(p.body, limit - 1);
+      previewOnly = true;
+    }
+    room -= p.body.length;
+  }
+  return { excerpt: render(), previewOnly };
+}
 
 // Resolve the same numbered record for reading, copying and PDF export.
 // Only validated numbers go into the citation tag. Resolve links from the source.
@@ -14,7 +84,7 @@ export function sourceReference(source: Chunk | undefined, page?: number) {
   const { metadata, content } = source;
   const { url, fileName, publishedDate, evidenceType } = metadata;
   if (typeof url !== 'string') return;
-  const uploaded = /^file_id:\/\/.+/i.test(url) || url === 'File';
+  const uploaded = /^file_id:\/\/.+/i.test(url);
   let link: URL | undefined;
   if (!uploaded) {
     if (!/^https?:\/\//i.test(url)) return;
@@ -44,13 +114,26 @@ export function sourceReference(source: Chunk | undefined, page?: number) {
           : '网页';
   const pages = new Set<number>();
   const text = content || '';
-  const markers = [...text.matchAll(/\[PDF\s*第\s*(\d+)\s*页\]/gi)];
+  const literal = uploaded || metadata.plainBody;
+  const segments: PdfSegment[] | undefined = literal
+    ? undefined
+    : metadata.pdfSegments;
+  const markers =
+    literal || segments ? [] : [...text.matchAll(/\[PDF\s*第\s*(\d+)\s*页\]/gi)];
+  // A window can begin in the middle of page N and also carry explicit
+  // headings for later pages. Its first page then has no heading of its own.
+  const openingPage =
+    Number.isSafeInteger(metadata.page) &&
+    metadata.page > 0 &&
+    (!markers.length || (metadata.revision && markers[0].index > 0))
+      ? metadata.page
+      : undefined;
+  if (openingPage && !segments) pages.add(openingPage);
+  for (const s of segments ?? []) pages.add(s.page);
   for (const marker of markers) {
     const n = Number(marker[1]);
     if (Number.isSafeInteger(n) && n > 0) pages.add(n);
   }
-  if (!pages.size && Number.isSafeInteger(metadata.page) && metadata.page > 0)
-    pages.add(metadata.page);
   if (
     page !== undefined &&
     (!Number.isSafeInteger(page) || page <= 0 || !pages.has(page))
@@ -69,24 +152,53 @@ export function sourceReference(source: Chunk | undefined, page?: number) {
       : 'page=' + physical + (link.hash ? '&' + link.hash.slice(1) : '');
   }
   const markerIndex = markers.findIndex((m) => Number(m[1]) === physical);
-  const excerpt = (
+  const addressed = segments?.filter((s) => !physical || s.page === physical);
+  const body =
     markerIndex < 0
-      ? text
+      ? physical && physical === openingPage && markers.length
+        ? text.slice(0, markers[0].index)
+        : text
       : text.slice(
           markers[markerIndex].index + markers[markerIndex][0].length,
           markers[markerIndex + 1]?.index,
-        )
-  )
-    .replace(/^\s*\[(?:网页|文件) 第 \d+ [段块]\]/, '')
-    .replace(/\s+/g, ' ')
-    .trim();
-  const location = text.match(/^\s*\[((?:网页|文件) 第 \d+ [段块])\]/)?.[1];
+        );
+  const excerpt = addressed
+    ? pdfPreview(text, addressed, physical)
+    : preview(
+        body
+          .replace(/^\s*\[(?:网页|文件) 第 \d+ [段块]\]/, (tag) =>
+            literal ? tag : '',
+          )
+          .replace(/\s+/g, ' ')
+          .trim(),
+      );
+  const location =
+    !literal && !addressed && text.match(/^\s*\[((?:网页|文件) 第 \d+ [段块])\]/)?.[1];
+  const methods = new Set(addressed?.map((s) => s.method));
+  const visualStart = webVisualOffset(source);
+  const visual =
+    metadata.method === 'vision' ||
+    (visualStart !== undefined && visualStart < text.length) ||
+    (!metadata.method && content?.includes('[视觉识别 待核]'));
+  const recognition = addressed
+    ? (methods.size > 1 || !methods.has('native')) &&
+      [...methods].map((method) => pdfLabels[method]).join('、')
+    : sourceNeedsReview(source) && (visual ? '视觉识别待核' : '识别文字待核');
+  const coverage = metadata.pdfCoverage;
+  const failed = failedPdfPages(coverage?.failedPages);
   const detail = [
     kind,
-    metadata.pdfPartial && '部分页面未收录',
-    metadata.method === 'vision' || content?.includes('[视觉识别 待核]')
-      ? '视觉识别待核'
-      : pdfNeedsReview(content) && '识别文字待核',
+    failed,
+    coverage?.partialPage && '第 ' + coverage.partialPage + ' 页未完整解析',
+    coverage?.unscannedPages &&
+      '第 ' + coverage.unscannedPages.from + ' 页起未扫描',
+    metadata.pdfPartial &&
+      !failed &&
+      !coverage?.partialPage &&
+      !coverage?.unscannedPages &&
+      '部分页面未完整读取',
+    metadata.excerptReduced && '选取原文片段',
+    recognition,
     typeof publishedDate === 'string' && publishedDate.slice(0, 10),
     physical
       ? '摘录页 ' + physical
@@ -103,7 +215,7 @@ export function sourceReference(source: Chunk | undefined, page?: number) {
     href: link?.href,
     host: link?.hostname,
     page: physical,
-    excerpt: excerpt.length > 220 ? excerpt.slice(0, 220) + '…' : excerpt,
+    ...excerpt,
   };
 }
 
@@ -133,28 +245,62 @@ export function citationIndex() {
   return { remember, references };
 }
 
+// Legacy models can embed thinking in the answer field. Never send those
+// spans to the renderer, speech engine, clipboard or downloadable documents.
+// Match both ends outside literals so an example inside a thought cannot
+// close the real tag early. Leave the saved, digest-bound answer untouched.
+export function publicAnswerText(raw: string, streaming = false) {
+  if (!/<\/?think\b/i.test(raw)) return raw;
+  let visible = '';
+  let cursor = 0;
+  let depth = 0;
+  // A pair of currency signs can resemble inline math around a real tag.
+  for (const tag of maskMarkdownLiterals(raw, false).matchAll(
+    /(?<!\\)<(\/?)think(?=[\s>])(?:[^<>"']|"[^"]*"|'[^']*')*>/gi,
+  )) {
+    if (!tag[1]) {
+      if (!depth) visible += raw.slice(cursor, tag.index);
+      depth++;
+    } else if (depth) {
+      depth--;
+      if (!depth) cursor = tag.index + tag[0].length;
+    }
+  }
+  if (!depth) {
+    const answer = visible + raw.slice(cursor);
+    return !streaming && cursor && !answer.trim()
+      ? '> 模型未返回可展示的正文。'
+      : answer;
+  }
+  return streaming
+    ? visible
+    : visible + '\n\n> 思考标签未闭合，后续内容无法安全展示。';
+}
+
+function escapeReportHtml(text: string) {
+  if (!text.includes('<')) return text;
+  const prose = maskMarkdownLiterals(text);
+  return text.replace(
+    /<(?=[a-zA-Z!/])(?!https?:\/\/[^<>\s]+>)/gi,
+    (mark, index: number) => (prose[index] === '<' ? '&lt;' : mark),
+  );
+}
+
 // Only prose contains citations. In code, [1, 2] is data, even when split
-// across network chunks. Leave the original message intact for copy/history.
+// across network chunks. Leave the original message intact for verification.
 export function prepareAnswerMarkdown(
   raw: string,
   sources: Chunk[],
   streaming: boolean,
-  query = '',
+  format: 'chat' | 'report' | 'pdf' = 'chat',
 ) {
-  const text = raw.replace(/\r\n?/g, '\n');
+  const text = publicAnswerText(raw, streaming).replace(/\r\n?/g, '\n');
+  const renderProse = (prose: string) =>
+    format === 'chat' ? prose : escapeReportHtml(prose);
   let markdown = '';
   let speech = '';
   let cursor = 0;
 
-  const inferChart =
-    !streaming &&
-    !sources.some(
-      (s) => s.metadata?.method === 'vision' || pdfNeedsReview(s.content),
-    ) &&
-    !/纯文字|纯文本|不要(?:生成)?图(?:表)?|无需图表|text only|no charts/i.test(
-      query,
-    ) &&
-    !/^(?: {0,3}(?:`{3,}|~{3,})[ \t]*)?echarts?[ \t]*$/im.test(text);
   let afterChart = false;
   // Scan the document before splitting on fences. Markdown reference links
   // can be defined after a code block and must retain their original target.
@@ -169,7 +315,7 @@ export function prepareAnswerMarkdown(
       const match = citations[nextCitation++];
       const before = text.slice(cursor, match.index);
       speech += before;
-      cited += before;
+      cited += renderProse(before);
       for (const id of match.ids) {
         for (const page of match.pages.length ? match.pages : [undefined]) {
           const attr = page === undefined ? '' : ` page="${page}"`;
@@ -181,7 +327,7 @@ export function prepareAnswerMarkdown(
     }
     const tail = text.slice(cursor, end);
     speech += tail;
-    cited += tail;
+    cited += renderProse(tail);
     // Protect TeX before Markdown consumes its backslashes.
     const visual = cited.replace(
       inlineMathOrCode,
@@ -197,9 +343,15 @@ export function prepareAnswerMarkdown(
         );
       },
     );
-    const rendered = inferChart ? addScenarioChart(visual) : visual;
-
-    markdown += foldAdjacentTables(rendered, afterChart, beforeChart);
+    markdown +=
+      format === 'pdf'
+        ? visual
+        : foldAdjacentTables(
+            visual,
+            afterChart,
+            beforeChart,
+            format === 'report',
+          );
   }
 
   for (const { index, end, language, body, closed } of markdownFences(text)) {
@@ -222,125 +374,13 @@ export function prepareAnswerMarkdown(
   return { markdown, speech };
 }
 
-// Replace complete forecast grids with a chart whose data tab holds the
-// same figures. Preserve assumptions as prose, and leave raw history intact.
-function addScenarioChart(prose: string) {
-  const lines = prose.split('\n');
-  const cells = (line: string) =>
-    line
-      .trim()
-      .slice(1, -1)
-      .split('|')
-      .map((s) => s.trim().replace(/\*\*/g, ''));
-  for (let i = 0; i + 4 < lines.length; i++) {
-    if (!/^\s*\|\s*情景\s*\|/.test(lines[i])) continue;
-    let end = i + 1;
-    while (end < lines.length && /^\s*\|/.test(lines[end])) end++;
-    const table = lines.slice(i, end);
-    if (
-      !table.every((line) => /^\s*\|.*\|\s*$/.test(line)) ||
-      table.length < 5 ||
-      table.length > 20
-    )
-      continue;
-    const [header, divider, ...rows] = table.map(cells);
-    if (
-      !divider.every((v) => /^:?-{3,}:?$/.test(v)) ||
-      [divider, ...rows].some((r) => r.length !== header.length)
-    )
-      continue;
-    const segments = /^(环节|细分领域|板块)$/.test(header[1]);
-    if (!segments && rows.length !== 3) continue;
-    const years = header.slice(segments ? 2 : 1);
-    const notes = /条件|假设|说明|依据|驱动|备注/.test(years.at(-1) ?? '');
-    if (notes && segments) continue;
-    if (notes) years.pop();
-    if (
-      years.length < 2 ||
-      years.length > 15 ||
-      !years.every(
-        (v, j) =>
-          /^20\d\dE?$/.test(v) && (!j || parseInt(v) > parseInt(years[j - 1])),
-      )
-    )
-      continue;
-    if (
-      !['基准', '乐观', '悲观'].every((name) => rows.some((r) => r[0] === name))
-    )
-      continue;
-    const context = lines
-      .slice(Math.max(0, i - 5), i)
-      .join('\n')
-      .replace(/\*\*/g, '');
-    if (!/预测|情景模型|情景测算|情景假设/.test(context)) continue;
-    const unit = context.match(/单位[为：: ]*([^\s，。；,;]{1,20})/)?.[1];
-    const values = rows.map((r) =>
-      r.slice(segments ? 2 : 1, years.length + (segments ? 2 : 1)),
-    );
-    if (
-      !values
-        .flat()
-        .every((v) => /^-?(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d+)?$/.test(v))
-    )
-      continue;
-    if (segments) {
-      if (
-        !unit ||
-        !/^[a-zA-Z0-9%％万亿千元人民币年吨个户瓦时兆度美/／]+$/.test(unit)
-      )
-        continue;
-      const panels = segmentViews(years, rows, unit);
-      if (!panels) continue;
-      const replacement = [
-        ...panels,
-        '<details><summary>展开分环节完整测算表</summary>',
-        '',
-        ...table,
-        '',
-        '</details>',
-        '',
-      ];
-      lines.splice(i, table.length, ...replacement);
-      i += replacement.length - 1;
-      continue;
-    }
-    const chart = {
-      title: { text: '三种情景预测' + (unit ? '（' + unit + '）' : '') },
-      xAxis: { type: 'category', data: years },
-      yAxis: { type: 'value', name: unit },
-      series: rows.map(([name], j) => ({
-        type: 'line',
-        name,
-        data: values[j].map((v) => Number(v.replaceAll(',', ''))),
-      })),
-    };
-    const commentary = notes
-      ? rows.flatMap((row) =>
-          row.at(-1)
-            ? ['**' + row[0] + header.at(-1) + '**　' + row.at(-1), '']
-            : [],
-        )
-      : [];
-    const replacement = [
-      '',
-      '```echart',
-      JSON.stringify(chart),
-      '```',
-      '',
-      ...commentary,
-    ];
-    lines.splice(i, 5, ...replacement);
-    i += replacement.length - 1;
-  }
-  return lines.join('\n');
-}
-
-// When a model also emitted a table, keep all notes accessible without
-// displaying two dense blocks back-to-back. Only inspect prose outside fences.
+// Adjacency alone does not establish that the chart repeats the table.
+// Keep report evidence visible by default, while allowing readers to fold it.
 function foldAdjacentTables(
   prose: string,
   afterChart: boolean,
   beforeChart: boolean,
+  report: boolean,
 ) {
   if (!afterChart && !beforeChart) return prose;
   return prose.replace(
@@ -352,92 +392,12 @@ function foldAdjacentTables(
       )
         return table;
       return (
-        '<details><summary>展开原表与说明</summary>\n\n' +
+        (report
+          ? '<details open><summary>数据表与说明</summary>\n\n'
+          : '<details><summary>展开原表与说明</summary>\n\n') +
         table +
         '\n\n</details>'
       );
     },
   );
-}
-
-// A complete scenario × segment × year cube supports two different
-// comparisons. Keep all intermediate values in the expandable original.
-function segmentViews(years: string[], rows: string[][], unit: string) {
-  const scenarios = ['悲观', '基准', '乐观'];
-  const names = [...new Set(rows.map((row) => row[1]))];
-  if (
-    names.length < 2 ||
-    names.length > 6 ||
-    rows.length !== 3 * names.length ||
-    names.some((n) => !n || n.length > 32 || /[<>|`]|合计|总计/.test(n))
-  )
-    return;
-  const cube = scenarios.map((scenario) =>
-    names.map(
-      (name) =>
-        rows
-          .find((row) => row[0] === scenario && row[1] === name)
-          ?.slice(2)
-          .map((n) => Number(n.replaceAll(',', ''))) ?? [],
-    ),
-  );
-  if (cube.flat().some((v) => v.length !== years.length)) return;
-  const chart = (title: string, labels: string[], series: object[]) => [
-    '',
-    '```echart',
-    JSON.stringify({
-      basis: 'estimate',
-      title: { text: title },
-      xAxis: { type: 'category', data: labels },
-      yAxis: { type: 'value', name: unit },
-      series,
-    }),
-    '```',
-    '',
-  ];
-  const end = years.length - 1;
-  const changes = cube[1].map((v) => v[end] - v[0]);
-  const spreads = names.map((_, i) => cube[2][i][end] - cube[0][i][end]);
-  const largest = (v: number[]) => v.indexOf(Math.max(...v));
-  const a = largest(changes),
-    b = largest(spreads);
-  if (changes[a] <= 0 || spreads[b] <= 0) return;
-  const fmt = (v: number) => Number(v.toFixed(8));
-  return [
-    ...chart(
-      '基准情景下各环节的年度变化',
-      years,
-      names.map((name, i) => ({ name, type: 'line', data: cube[1][i] })),
-    ),
-    '按表内首尾两年相减，基准情景下 **' +
-      names[a] +
-      '** 从 ' +
-      cube[1][a][0] +
-      ' 增至 ' +
-      cube[1][a][end] +
-      ' ' +
-      unit +
-      '，增加 ' +
-      fmt(changes[a]) +
-      ' ' +
-      unit +
-      '，在各环节中增量最大。判断这一增量有多稳健，还要看相同终点年份在不同情景下的差距。',
-    ...chart(
-      years[end] + ' 年各环节的情景差异',
-      names,
-      scenarios.map((name, i) => ({
-        name,
-        type: 'bar',
-        data: cube[i].map((v) => v[end]),
-      })),
-    ),
-    '**' +
-      names[b] +
-      '** 的乐观值与悲观值相差 ' +
-      fmt(spreads[b]) +
-      ' ' +
-      unit +
-      '，是期末情景差距最大的环节。这个差额反映假设变化的影响，不能当作统计置信区间。',
-    '',
-  ];
 }

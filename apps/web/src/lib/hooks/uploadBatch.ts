@@ -6,6 +6,7 @@ export type UploadedFile = {
   fileName: string;
   fileExtension: string;
   fileId: string;
+  contentId: string;
   pdf?: PdfSummary;
   pdfNote?: string;
   visual?: DBFile['visual'];
@@ -24,18 +25,71 @@ export function uploadPdfNote({
   );
 }
 
+const nonempty = (value: unknown) =>
+  typeof value === 'string' && !!value.trim();
+const count = (value: number) => Number.isSafeInteger(value) && value >= 0;
+const validVisual = (value: UploadedFile['visual']) =>
+  value === undefined ||
+  (!!value && count(value.recognized) && count(value.skipped));
+const validSummary = (pdf: PdfSummary | undefined) =>
+  pdf === undefined ||
+  (!!pdf &&
+    count(pdf.totalPages) &&
+    count(pdf.readablePages) &&
+    pdf.readablePages <= pdf.totalPages &&
+    Array.isArray(pdf.damagedPages) &&
+    Array.isArray(pdf.emptyPages) &&
+    Array.isArray(pdf.errors) &&
+    Array.isArray(pdf.ocr) &&
+    pdf.ocr.every((row) => typeof row?.status === 'string') &&
+    (pdf.vision === undefined ||
+      (Array.isArray(pdf.vision) &&
+        pdf.vision.every((row) => typeof row?.status === 'string'))));
+
 export function restoreChatFile({
   fileId,
+  contentId,
   name,
   pdfNote,
   visual,
 }: DBFile): UploadedFile {
   return {
     fileId,
+    contentId,
     fileName: name,
     fileExtension: name.split('.').pop() ?? '',
     pdfNote,
     visual,
+  };
+}
+
+// A malformed attachment must not hide the saved conversation. Recover
+// independently valid current records and explicitly report rejected rows.
+export function restoreAttachments(rows: unknown) {
+  if (!Array.isArray(rows)) return { files: [] as UploadedFile[], rejected: 1 };
+  const byId = new Map<string, string>();
+  const invalidIds = new Set<string>();
+  const valid: UploadedFile[] = [];
+  for (const row of rows) {
+    if (
+      !nonempty(row?.fileId) ||
+      !nonempty(row?.contentId) ||
+      !nonempty(row?.name) ||
+      (row.pdfNote !== undefined && typeof row.pdfNote !== 'string') ||
+      !validVisual(row.visual)
+    )
+      continue;
+    const previous = byId.get(row.fileId);
+    if (previous && previous !== row.contentId) invalidIds.add(row.fileId);
+    byId.set(row.fileId, row.contentId);
+    valid.push(restoreChatFile(row));
+  }
+  const accepted = valid.filter((f) => !invalidIds.has(f.fileId));
+  if (new Set(accepted.map((f) => f.contentId)).size > 8)
+    return { files: [] as UploadedFile[], rejected: rows.length };
+  return {
+    files: mergeAttachments([], accepted),
+    rejected: rows.length - accepted.length,
   };
 }
 
@@ -98,35 +152,72 @@ export async function uploadResult(response: Response, selected: File[]) {
     files.some(
       (f) =>
         !f ||
-        typeof f.fileId !== 'string' ||
-        !f.fileId ||
-        typeof f.fileName !== 'string',
+        !nonempty(f.fileId) ||
+        !nonempty(f.contentId) ||
+        !nonempty(f.fileName) ||
+        !nonempty(f.fileExtension) ||
+        !validVisual(f.visual) ||
+        !validSummary(f.pdf),
     )
   )
     throw new Error('未收到有效的附件列表，请重新上传。');
 
-  // Older servers list only successes. A filename can occur more than once.
-  const missing = selected.map((file) => file.name);
+  const remaining = selected.map((file) => file.name);
+  const ids = new Set<string>();
+  const invalid = () => new Error('附件列表与本次上传不一致，请重新上传。');
+  function take(name: string) {
+    const index = remaining.indexOf(name);
+    if (index < 0) throw invalid();
+    remaining.splice(index, 1);
+  }
   for (const file of files) {
-    const index = missing.indexOf(file.fileName);
-    if (index >= 0) missing.splice(index, 1);
+    if (ids.has(file.fileId)) throw invalid();
+    ids.add(file.fileId);
+    take(file.fileName);
   }
+  if (!Array.isArray(data.failures)) throw invalid();
   const failures: string[] = [];
-  if (Array.isArray(data.failures)) {
-    for (const failure of data.failures) {
-      if (
-        !failure?.fileName ||
-        typeof failure.fileName !== 'string' ||
-        typeof failure.message !== 'string'
-      )
-        continue;
-      failures.push(`${failure.fileName}（${failure.message}）`);
-      const index = missing.indexOf(failure.fileName);
-      if (index >= 0) missing.splice(index, 1);
-    }
+  for (const failure of data.failures) {
+    if (
+      typeof failure?.fileName !== 'string' ||
+      typeof failure?.message !== 'string' ||
+      !failure.message.trim()
+    )
+      throw invalid();
+    take(failure.fileName);
+    failures.push(failure.fileName + '（' + failure.message + '）');
   }
-  const unnamed = Math.max(0, selected.length - files.length - failures.length);
-  return { files, failures: failures.concat(missing.slice(0, unnamed)) };
+  if (remaining.length) throw invalid();
+  return { files, failures };
+}
+
+export function attachmentSelection(
+  current: UploadedFile[],
+  added: UploadedFile[],
+) {
+  const unique = new Map<string, UploadedFile>();
+  const seen = new Map<string, string>();
+  for (const file of [...current, ...added]) {
+    if (!nonempty(file.fileId) || !nonempty(file.contentId))
+      throw new Error('附件缺少原件标识，请重新上传。');
+    const prior = seen.get(file.fileId);
+    if (prior && prior !== file.contentId)
+      throw new Error('同一附件标识对应多个版本，请重新上传。');
+    seen.set(file.fileId, file.contentId);
+    if (!unique.has(file.contentId)) unique.set(file.contentId, file);
+  }
+  const files = [...unique.values()];
+  return { files, excess: Math.max(0, files.length - 8) };
+}
+
+export function mergeAttachments(
+  current: UploadedFile[],
+  added: UploadedFile[],
+) {
+  const selection = attachmentSelection(current, added);
+  if (selection.excess)
+    throw new Error('每次研究最多选择 8 个不同附件，请先移除部分附件。');
+  return selection.files;
 }
 
 export function visualNotice(visual?: UploadedFile['visual']) {

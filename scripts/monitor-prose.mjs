@@ -2,12 +2,16 @@
 import { readdir, readFile } from 'node:fs/promises';
 import { basename, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { inspectResearch, incompleteProgress } from './inspect-research.mjs';
+import {
+  inspectResearch,
+  incompleteProgress,
+  pipelineSummary,
+} from './inspect-research.mjs';
+import { counterSummary, logicSummary } from './research-depth.mjs';
 
 const labels = {
   verified: '通过',
   failed: '未通过',
-  legacy: '旧版未核验',
   unavailable: '材料不足',
   incomplete: '运行未完成',
 };
@@ -70,7 +74,7 @@ async function inspect(dir, index) {
       !sources.length
     )
       return row;
-    const { prose, issues, pipeline, grounding } = await inspectResearch(
+    const { prose, issues, pipeline, grounding, depth, requested } = await inspectResearch(
       dir,
       prompt,
       answer,
@@ -78,6 +82,13 @@ async function inspect(dir, index) {
     );
     // Never print error messages, prompts, prose, section titles or source text.
     row.pipeline = pipeline;
+    const { status, required, units, pairs, isolated } = depth.logic;
+    row.logic = { status, required, units, pairs, isolated };
+    if (status === 'failed') row.status = 'failed';
+    row.counterCoverage = depth.counter;
+    if (depth.counterReview) row.counterReview = depth.counterReview;
+    if (row.counterReview?.status === 'failed') row.status = 'failed';
+    if (requested) row.requested = requested;
     if (grounding)
       row.grounding = {
         status: grounding.status,
@@ -86,10 +97,9 @@ async function inspect(dir, index) {
         problems: grounding.problems.length,
       };
     row.reviewIssues = issues.length;
-    if (!prose) return { ...row, status: 'legacy' };
+    if (!prose) return row;
     row.proseIssues = prose.issues.length;
     row.warnings = prose.warnings.length;
-    if (prose.status === 'legacy') return { ...row, status: 'legacy' };
     const { chapters, analyzed, gaps } = prose;
     if (
       !['verified', 'failed'].includes(prose.status) ||
@@ -128,7 +138,6 @@ export function summarize(runs) {
     runs: runs.length,
     verified: 0,
     failed: 0,
-    legacy: 0,
     unavailable: 0,
     incomplete: 0,
     chapters: 0,
@@ -176,16 +185,22 @@ function print({ runs, totals }) {
     } = row;
     const parts = [startedAt ?? '时间未知', id, labels[status]];
     const p = row.pipeline;
+    if (row.logic) {
+      const c = row.counterCoverage;
+      parts.push(
+        c ? `反证处置定位 ${c.passed}/${c.total}` : '反证处置定位未评分',
+      );
+      parts.push(logicSummary(row.logic));
+      if (row.counterReview) parts.push(counterSummary(row.counterReview));
+    }
     if (row.grounding)
       parts.push(
-        row.grounding.status === 'legacy'
-          ? '逐来源核对未记录'
-          : '引文核对 ' +
-              row.grounding.targets +
-              ' 处，问题 ' +
-              row.grounding.problems +
-              '，正文待核项 ' +
-              row.grounding.numericIssues,
+        '引文核对 ' +
+          row.grounding.targets +
+          ' 处，问题 ' +
+          row.grounding.problems +
+          '，正文待核项 ' +
+          row.grounding.numericIssues,
       );
     if (p) {
       if (status === 'incomplete') parts.push(`最后记录阶段为${p.stage}`);
@@ -196,9 +211,7 @@ function print({ runs, totals }) {
       parts.push(
         `查询 ${p.queries} 条，重复 ${p.duplicateQueries} 条，压缩摘录 ${p.compressed ?? '未记录'}，未读全 PDF ${p.partialDocuments ?? '未记录'}`,
       );
-      parts.push(
-        `写作响应 ${p.draftResponses} 次，触及长度上限 ${p.lengthStops} 次，续写去重 ${p.continuationOverlaps} 次，改写 ${p.rewrites} 组，已保存 ${p.groupsSaved} 组，模型重试 ${p.modelRetries} 次`,
-      );
+      parts.push(...pipelineSummary(p));
     }
     if (chapters)
       parts.push(

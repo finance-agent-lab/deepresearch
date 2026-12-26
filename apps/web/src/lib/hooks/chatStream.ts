@@ -1,3 +1,6 @@
+import { chatStreamHeaders } from '../chatProtocol.ts';
+import { invalidReport } from '../utils/reportIntegrity.ts';
+import { publicAnswerText } from '../utils/answerMarkdown.ts';
 import { applyPatch } from 'rfc6902';
 import type { Message } from '@/components/ChatWindow';
 import type { Block } from '@/lib/types';
@@ -25,13 +28,16 @@ export function completedTurnHistory(query: string, blocks: Block[]) {
       block.type === 'source' &&
       block.data.some(
         ({ metadata }) =>
-          metadata?.fileId ||
-          metadata?.url === 'File' ||
-          /^file_id:\/\//i.test(metadata?.url),
+          metadata?.fileId || !/^https?:\/\//i.test(metadata?.url),
       ),
   );
-  const history: [string, string][] = [['human', query]];
-  if (!usesUploads) history.push(['assistant', text]);
+  const history: [string, string][] = [['user', query]];
+  if (!usesUploads) {
+    // Exclude private spans and UI-only diagnostics. Legacy text blocks
+    // can open a code fence or a thought in one block and close it in another.
+    const visible = publicAnswerText(text, true);
+    if (visible.trim()) history.push(['assistant', visible]);
+  }
   return history;
 }
 
@@ -41,6 +47,50 @@ export function completedHistory(messages: Message[]) {
       ? completedTurnHistory(message.query, message.responseBlocks)
       : [],
   );
+}
+
+const localMessage = (message: Message) =>
+  message.backendId.startsWith('local-');
+
+// The server may accept a question and then fail during research. Retain that
+// user's wording and source constraints for follow-ups, never partial answers,
+// errors or evidence blocks. Media and suggestion requests remain limited to
+// completed turns. Build the sequence from the same prefix after a reconnect.
+export function requestHistory(messages: Message[]): [string, string][] {
+  const history: [string, string][] = [];
+  for (const message of messages) {
+    if (message.status === 'completed') {
+      const turn = completedTurnHistory(message.query, message.responseBlocks);
+      if (turn.length) history.push(...turn);
+      else history.push(['user', message.query]);
+    } else if (
+      message.status === 'error' &&
+      message.backendId &&
+      !localMessage(message)
+    )
+      history.push(['user', message.query]);
+  }
+  return history;
+}
+
+// A local request rejected before the server assigned it a session has no
+// corresponding row to overwrite. Retry it after the saved conversation.
+export function retryPlan(messages: Message[], index: number) {
+  const target = messages[index];
+  const tail = messages.findLast((m) => !localMessage(m));
+  const stored = target && !localMessage(target) && tail;
+  return {
+    prefix: stored
+      ? messages.slice(0, index)
+      : messages.filter((_, i) => i !== index),
+    replace: stored
+      ? { target: target.backendId, tail: tail.backendId }
+      : undefined,
+    rollback: stored ? messages : undefined,
+    preserveOnFailure:
+      !!stored &&
+      (target.status === 'completed' || target.backendId !== tail?.backendId),
+  };
 }
 
 // /api/chat and /api/reconnect both carry UTF-8, newline-delimited JSON.
@@ -60,13 +110,15 @@ async function* chatFrames(response: Response) {
         : '无法接收回答，请检查服务和模型配置。',
     );
   const reader = response.body.getReader();
-  const decoder = new TextDecoder();
+  const decoder = new TextDecoder('utf-8', { fatal: true });
   let pending = '';
   try {
     while (true) {
       const { value, done } = await reader.read();
-      pending += decoder.decode(value, { stream: !done });
-      const lines = pending.split('\n');
+      // A snapshot can span many reads. Only scan newly decoded text for
+      // delimiters instead of splitting the entire unfinished frame each time.
+      const lines = decoder.decode(value, { stream: !done }).split('\n');
+      lines[0] = pending + lines[0];
       pending = done ? '' : lines.pop()!;
       for (const line of lines) {
         if (!line.trim()) continue;
@@ -99,7 +151,11 @@ async function* chatEvents(response: Response, signal?: AbortSignal) {
   }
   if (canReconnect && !signal.aborted)
     yield* chatFrames(
-      await fetch('/api/reconnect/' + id, { method: 'POST', signal }),
+      await fetch('/api/reconnect/' + id, {
+        method: 'POST',
+        headers: chatStreamHeaders,
+        signal,
+      }),
     );
 }
 
@@ -111,8 +167,10 @@ export async function readChatStream(
   onResearchComplete: () => void,
   onReportProgress?: (progress: ReportStep, history: ReportStep[]) => void,
   signal?: AbortSignal,
+  mode?: Message['optimizationMode'],
 ) {
   let blocks = initial;
+  let appended = false;
   // Progress is local to this connection. Never turn it into answer blocks.
   let reportHistory: ReportStep[] = [];
   let researchEnded = false;
@@ -120,8 +178,25 @@ export async function readChatStream(
     if (event.type === 'error')
       throw new Error(event.data || '生成失败，请重试。');
     if (event.type === 'messageEnd') {
+      // The next offset detects missing or duplicated middle chunks. The
+      // terminal lengths catch a lost tail, even for ordinary unreviewed text.
+      const expected = event.textLengths;
+      if (appended || expected !== undefined) {
+        const texts = blocks.filter((b) => b.type === 'text');
+        if (
+          !Array.isArray(expected) ||
+          expected.length !== texts.length ||
+          texts.some(
+            (b, i) =>
+              b.id !== expected[i]?.id || b.data.length !== expected[i]?.length,
+          )
+        )
+          throw new Error('回答正文长度不符，请刷新后重试。');
+      }
       if (!answerText(blocks).trim())
         throw new Error('未收到回答正文，请重试。');
+      if (invalidReport(blocks, mode))
+        throw new Error('报告正文、来源或审稿意见与终审版本不符。');
       return blocks;
     }
     if (event.type === 'researchComplete') {
@@ -130,18 +205,21 @@ export async function readChatStream(
       continue;
     }
     if (event.type === 'progress') {
-      const { stage, group, total } = event.data;
+      const { stage, group, total, block, blocks: partCount } = event.data;
       const previous = reportHistory.at(-1);
       if (
         previous &&
         previous.stage === stage &&
         previous.group === group &&
+        previous.block === block &&
+        previous.blocks === partCount &&
         previous.total === total
       )
         continue;
       const step = {
         stage,
         ...(group !== undefined && { group }),
+        ...(block && partCount && { block, blocks: partCount }),
         total,
         ...(Number.isFinite(event.elapsedMs) && {
           elapsedMs: event.elapsedMs,
@@ -155,6 +233,20 @@ export async function readChatStream(
       const index = blocks.findIndex((b) => b.id === event.block.id);
       blocks = blocks.slice();
       blocks[index === -1 ? blocks.length : index] = event.block;
+    } else if (event.type === 'appendText') {
+      const index = blocks.findIndex((b) => b.id === event.blockId);
+      const previous = blocks[index];
+      if (
+        previous?.type !== 'text' ||
+        typeof previous.data !== 'string' ||
+        previous.data.length !== event.offset ||
+        typeof event.data !== 'string' ||
+        !event.data
+      )
+        throw new Error('回答片段缺失或顺序不符，请刷新后重试。');
+      blocks = blocks.slice();
+      blocks[index] = { ...previous, data: previous.data + event.data };
+      appended = true;
     } else if (event.type === 'updateBlock') {
       const index = blocks.findIndex((b) => b.id === event.blockId);
       if (index === -1) throw new Error('回答片段缺失，请刷新后重试。');

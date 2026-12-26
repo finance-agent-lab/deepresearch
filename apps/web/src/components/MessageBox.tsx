@@ -38,8 +38,7 @@ export default function MessageBox({
     researchEnded,
     sources: enabled,
   } = useChat();
-  const { message, parsedTextBlocks, thinkingEnded, widgets, suggestions } =
-    section;
+  const { message, parsedTextBlocks, widgets, suggestions } = section;
   const { query, messageId, responseBlocks, status } = message;
   const sources = useMemo(
     () =>
@@ -48,9 +47,11 @@ export default function MessageBox({
       ),
     [responseBlocks],
   );
-  const review = responseBlocks.find(
+  const reviewBlock = responseBlocks.find(
     (block) => block.type === 'reportReview',
-  )?.data;
+  );
+  const review =
+    reviewBlock?.digest?.length === 64 ? reviewBlock.data : undefined;
   const failed = status === 'error';
   const completed = status === 'completed';
   const { speechStatus, start, stop } = useSpeech({
@@ -66,7 +67,8 @@ export default function MessageBox({
   const retry = () => {
     if (
       isLast ||
-      window.confirm('重新生成会移除这条消息之后的对话，是否继续？')
+      message.backendId.startsWith('local-') ||
+      window.confirm('重新生成成功后，会移除这条消息之后的对话。是否继续？')
     )
       rewrite(messageId);
   };
@@ -110,11 +112,7 @@ export default function MessageBox({
           </div>
         ) : (
           parsedTextBlocks.length > 0 && (
-            <Answer
-              sources={sources}
-              thinkingEnded={thinkingEnded}
-              canExport={completed}
-            >
+            <Answer sources={sources} canExport={completed}>
               {parsedTextBlocks.join('\n\n')}
             </Answer>
           )

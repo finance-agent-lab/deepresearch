@@ -11,9 +11,8 @@ import { imageType } from './vision/image.ts';
 import { failedPdfSummary, pdfVisionFailure } from './vision/pdf.ts';
 import { extractPdfText, pdfErrorReason, type PdfSummary } from '@vane/pdf';
 import { JSDOM, VirtualConsole } from 'jsdom';
-import { Readability } from '@mozilla/readability';
 import { Semaphore } from 'async-mutex';
-import { joinAnnualHeaders } from './agents/search/financialHeaders.ts';
+import { setTimeout as delay } from 'node:timers/promises';
 
 const reads = new Semaphore(4);
 const renderers = new Semaphore(2);
@@ -36,14 +35,108 @@ function decode(source: DownloadedSource) {
   return new TextDecoder(charset || 'utf-8').decode(source.bytes);
 }
 
-// textContent alone concatenates adjacent cells, turning "12 | 34" into "1234".
+// A form can wrap an entire publication. Remove controls before inspecting
+// metadata, images, pending content or table text. Form-associated controls
+// can also live outside that wrapper. Separate adjacent runs across a field.
+function removeFormControls(doc: Document) {
+  const controls = [
+    'input,button,textarea,select,option,optgroup,datalist,output,keygen',
+    'form object,object[form]',
+    '[contenteditable]:not([contenteditable="false" i])',
+    '[role~="textbox" i],[role~="searchbox" i],[role~="spinbutton" i]',
+    '[role~="combobox" i],[role~="listbox" i],[role~="option" i]',
+  ];
+  const controlTables = new WeakSet<HTMLTableElement>();
+  for (const control of doc.querySelectorAll(controls.join(','))) {
+    const table = control.closest('table');
+    if (table) controlTables.add(table);
+    control.replaceWith(' ');
+  }
+  return controlTables;
+}
+
+function prose(text: string) {
+  return text
+    .split('\n')
+    .map((line) => line.trim().replace(/\s+/g, ' '))
+    .filter(Boolean)
+    .join('\n');
+}
+
+// Preserve preformatted columns, including empty fields at both ends of a
+// row. Normalizing all whitespace would destroy tab-separated observations.
+function articleBlocks(root: Element) {
+  if (!root.querySelector('pre') && root.querySelectorAll('table').length < 2)
+    return prose(root.textContent || '');
+  const doc = root.ownerDocument;
+  const walker = doc.createTreeWalker(
+    root,
+    doc.defaultView!.NodeFilter.SHOW_TEXT,
+  );
+  const blocks: string[] = [];
+  const runs: string[] = [];
+  let formatted = false;
+  let table: Element | null = null;
+  let previousTable: Element | null = null;
+  const flush = () => {
+    const text = runs.join('');
+    if (text.trim()) {
+      // Preserve a real separator between independent tables even when
+      // they share a layout cell. A wrapper and its nested rows can still
+      // belong to one publication with a unit or caption above the rows.
+      if (
+        previousTable &&
+        table &&
+        !previousTable.contains(table) &&
+        !table.contains(previousTable)
+      )
+        blocks.push('');
+      blocks.push(formatted ? text : prose(text));
+      previousTable = table;
+    }
+    runs.length = 0;
+  };
+  let parent: Element | null = null;
+  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+    if (node.parentElement !== parent) {
+      parent = node.parentElement;
+      const preserve = !!parent?.closest('pre');
+      const owner = parent?.closest('table') ?? null;
+      if (preserve !== formatted || owner !== table) flush();
+      formatted = preserve;
+      table = owner;
+    }
+    runs.push(node.nodeValue ?? '');
+  }
+  flush();
+  return blocks.join('\n');
+}
+
+// Establish boundaries inside cells before replacing whole rows. A line
+// break between 12 and 34 must not produce a new measured value of 1234.
 function articleText(root: Element) {
-  joinAnnualHeaders(root);
+  for (const br of root.querySelectorAll('br')) br.replaceWith('\n');
+  for (const node of root.querySelectorAll(
+    'p,div,li,section,article,aside,footer,h1,h2,h3,h4,h5,h6,caption,table,form,fieldset,legend,pre,dl,dt,dd,blockquote,header,main,figure,figcaption,details,summary,hr',
+  )) {
+    node.before('\n');
+    node.after('\n');
+  }
+  // Preserve a lone pair of cells as a table row. Once flattened, a
+  // single unframed pipe is indistinguishable from punctuation in prose.
+  // Snapshot before replacing nodes, since table.rows is a live collection.
+  const pairs = new Set<HTMLTableRowElement>();
+  for (const table of root.querySelectorAll('table')) {
+    const rows = Array.from(table.rows).filter((row) => row.textContent?.trim());
+    if (rows.length === 1 && rows[0].cells.length === 2) pairs.add(rows[0]);
+  }
   for (const row of root.querySelectorAll('tr')) {
     // Some disclosure portals put the entire article in one layout cell.
-    // Flattening the parent first discards *all* nested row boundaries.
-    // Leave its descendants in the tree for the data-row and block passes.
-    if (row.querySelector('table')) {
+    // Keep the descendants for nested rows and preformatted observations.
+    if (
+      row.querySelector('table') ||
+      (row.cells.length === 1 && row.querySelector('pre'))
+    ) {
       for (const cell of Array.from(row.cells)) {
         cell.before('\n');
         cell.after('\n');
@@ -54,147 +147,227 @@ function articleText(root: Element) {
       row.cells,
       (cell) => cell.textContent?.replace(/\s+/g, ' ').trim() ?? '',
     );
+    if (!values.some(Boolean)) {
+      row.remove();
+      continue;
+    }
     // A literal double pipe inside a cell cannot stand in for two checked
     // header levels. Retain the complete text within outer row delimiters.
     const line = values.join(' | ');
     const conflict =
       line.includes(' || ') && /^(?:项目|指标(?:名称)?) \| /.test(line);
-    row.replaceWith(conflict ? '\n| ' + line + ' |\n' : '\n' + line + '\n');
+    row.replaceWith(conflict || pairs.has(row) ? '\n| ' + line + ' |\n' : '\n' + line + '\n');
   }
-  for (const node of root.querySelectorAll(
-    'p,div,li,section,h1,h2,h3,h4,h5,h6,br,caption,table',
-  )) {
-    node.before('\n');
-    node.after('\n');
-  }
-  return (root.textContent || '')
-    .split('\n')
-    .map((line) => line.trim().replace(/\s+/g, ' '))
-    .filter(Boolean)
-    .join('\n');
+  return articleBlocks(root);
 }
 
-// On some journal pages a long bibliography wins Readability's scoring
-// over the study itself. Preserve only a unique, visible, labelled abstract
-// in the document body. Metadata and summaries of related articles are not
-// substitutes for an abstract printed on this page.
-function visibleAbstract(root: Element) {
-  const sections = Array.from(
-    root.querySelectorAll('section, [role="doc-abstract"], [id="abstract" i]'),
-  ).filter((section) => {
+// An article footer may contain corrections. A referenced note may be an
+// aside outside the article, including one associated with a table cell.
+function removeSidebars(doc: Document) {
+  const asides = doc.querySelectorAll('aside');
+  if (!asides.length) return;
+  const references = new Set<string>();
+  const address = doc.URL.split('#')[0];
+  for (const link of doc.querySelectorAll<HTMLAnchorElement>('a[href*="#"]')) {
+    if (!link.hash || link.href.split('#')[0] !== address) continue;
+    const fragment = link.hash.slice(1);
+    references.add(fragment);
+    try {
+      references.add(decodeURIComponent(fragment));
+    } catch {
+      // A literal percent sign in an HTML identifier need not be an escape.
+    }
+  }
+  for (const link of doc.querySelectorAll('[aria-describedby],[aria-details]'))
+    for (const name of ['aria-describedby', 'aria-details'])
+      for (const ref of link.getAttribute(name)?.split(/\s+/) ?? [])
+        if (ref) references.add(ref);
+  const notes =
+    '[role="doc-footnote"],[role="doc-endnote"],[role="doc-endnotes"],[role="note"],[itemprop="correction"],.footnote,.footnotes,.endnote,.endnotes,#footnotes,#endnotes';
+  for (const aside of asides) {
+    if (aside.closest(notes) || aside.querySelector(notes)) continue;
+    if (aside.id && references.has(aside.id)) continue;
     if (
-      section.closest(
-        'aside, [style*="display:none" i], [style*="display: none" i]',
+      Array.from(aside.querySelectorAll('[id]')).some((n) =>
+        references.has(n.id),
       )
     )
-      return false;
-    const heading = section.querySelector('h1,h2,h3,h4,[role="heading"]');
-    return (
-      !!heading &&
-      /^(?:abstract|摘要)$/i.test(heading.textContent?.trim() ?? '') &&
-      !!section.querySelector('p')
-    );
-  });
-  const outer = sections.filter(
-    (section) =>
-      !sections.some((other) => other !== section && other.contains(section)),
-  );
-  if (outer.length !== 1) return;
-  const text = articleText(outer[0].cloneNode(true) as Element);
-  if (
-    text.length < 80 ||
-    text.length > 6000 ||
-    !/^(?:abstract|摘要)\n/i.test(text)
-  )
-    return;
-  return text;
+      continue;
+    aside.remove();
+  }
 }
 
-export function extractHtmlSource(
-  html: string,
-  url: string,
-  retainArticle = false,
+function renderSignal(
+  scripts: HTMLScriptElement[],
+  pending: string | undefined,
+  dataSource: Element | null,
 ) {
+  if (!scripts.length) return;
+  if (pending) return pending;
+  if (dataSource) return 'data';
+  // Inline DOM updates can append after a complete-looking introduction.
+  // A tracker, JSON-LD block or a generic external script alone is insufficient.
+  for (const script of scripts) {
+    const code = script.text;
+    const readsData =
+      /\bawait\s+(?:window\.)?fetch\s*\(|\bXMLHttpRequest\b/.test(code) ||
+      (/\bfetch\s*\(/.test(code) && /\.then\s*\(/.test(code));
+    const writesDom =
+      /\.(?:append|appendChild|insertAdjacentHTML|insertAdjacentText|replaceChildren|replaceWith|insertRow|write)\s*\(|\.(?:innerHTML|textContent|innerText)\s*\+?=(?!=)/.test(
+        code,
+      );
+    if (
+      readsData ||
+      (writesDom &&
+        /\b(?:setTimeout|requestAnimationFrame|querySelector|getElementById|document\.write)\s*\(/.test(
+          code,
+        ))
+    )
+      return 'script';
+  }
+}
+
+export function inspectHtmlSource(html: string, url: string) {
   const dom = new JSDOM(html, { url, virtualConsole: new VirtualConsole() });
   try {
     const doc = dom.window.document;
+    const controlTables = removeFormControls(doc);
     const title = doc.title.trim();
     const published = doc
       .querySelector(
         'meta[property="article:published_time"],meta[name="pubdate" i],meta[itemprop="datePublished" i]',
       )
       ?.getAttribute('content');
+    const scripts = Array.from(doc.scripts).filter((script) => {
+      const type = script.type.split(';')[0].trim().toLowerCase();
+      return (
+        !type ||
+        type === 'module' ||
+        /^(text|application)\/(java|ecma)script$/.test(type)
+      );
+    });
     doc
       .querySelectorAll(
-        'nav,aside,footer,noscript,form,iframe,style,svg,[hidden],[aria-hidden="true"]',
+        'nav,noscript,iframe,style,svg,[hidden],[aria-hidden="true" i]',
       )
       .forEach((el) => el.remove());
-    if (retainArticle) {
-      // Readability can drop study limitations, appendices and table notes
-      // by CSS class alone. Keep the delimited article, excluding hidden text.
-      for (const node of doc.querySelectorAll<HTMLElement>('[style]'))
-        if (
-          node.style?.display === 'none' ||
-          node.style?.visibility === 'hidden'
-        )
-          node.remove();
-    }
-    const main =
-      doc.querySelector('main,[role="main"]') ??
-      (doc.querySelectorAll('article').length === 1
-        ? doc.querySelector('article')
-        : null) ??
-      doc.body;
-    // Readability may drop short statistical bulletins or tables. Preserve a
-    // script-free text fallback before its destructive document traversal.
+    for (const node of doc.querySelectorAll<HTMLElement>('[style]'))
+      if (node.style?.display === 'none' || node.style?.visibility === 'hidden')
+        node.remove();
+    const main = doc.body;
+    removeSidebars(doc);
     const figures = figureUrls(main, url);
-    const fallback = main.cloneNode(true) as Element;
-    fallback.querySelectorAll('script').forEach((el) => el.remove());
-    const hasTable = !!fallback.querySelector('tr');
-    const keepBody = hasTable || (retainArticle && main !== doc.body);
-    const abstract = keepBody ? undefined : visibleAbstract(fallback);
-    const parsed = new Readability(doc, {
-      maxElemsToParse: 60000,
-      serializer: (node) => articleText(node as Element),
-    }).parse();
-    let content =
-      keepBody || !parsed?.content?.trim()
-        ? articleText(fallback)
-        : parsed.content;
-    if (abstract && parsed?.content?.trim()) {
-      const compact = (s: string) => s.replace(/\s+/g, '');
-      const body = compact(abstract.slice(abstract.indexOf('\n') + 1));
-      if (!compact(content).includes(body)) {
-        // Avoid mixing partial duplicates. Preserve the visible original
-        // ordering if the parser retained only a portion of the abstract.
-        content = compact(content).includes(body.slice(0, 60))
-          ? articleText(fallback)
-          : abstract + '\n\n' + content;
-      }
-    }
+    main.querySelectorAll('script').forEach((el) => el.remove());
+    // Inspect markup before flattening tables. An article can already have
+    // thousands of characters while its results table is still empty.
+    const busy = main.querySelector(
+      '[aria-busy="true"],[data-loading="true"],[data-state="loading"],[role="progressbar"]:not([aria-valuenow])',
+    );
+    const emptyTable = Array.from(main.querySelectorAll('table')).some(
+      (table) => {
+        // Removing a login or filter widget can leave its layout table
+        // empty. Waiting for those controls to become text never succeeds.
+        if (!table.textContent?.trim())
+          return !controlTables.has(table) || !table.rows.length;
+        return (
+          Array.from(table.tBodies).some((body) => !body.rows.length) ||
+          (!table.tBodies.length && !!table.tHead) ||
+          (table.rows.length === 1 &&
+            !!table.querySelector('th') &&
+            !table.querySelector('td'))
+        );
+      },
+    );
+    const emptyRoot = Array.from(
+      main.querySelectorAll('main,article,[role="main"],#root,#app,#__next'),
+    ).some((node) => !node.textContent?.trim() && !node.querySelector('img'));
+    const dataSource = main.querySelector(
+      'table[data-url],table[data-src],tbody[data-url],[hx-get][hx-trigger="load"]',
+    );
+    const content = articleText(main);
     if (
       /^(?:just a moment|access denied|captcha|安全验证|访问验证|请输入验证码|登录[ -])/i.test(
         title,
       )
     )
       throw new Error('Source requires verification');
+    const placeholder =
+      /^(?:loading|正在加载|加载中)[.…\s]*$/im.test(content) ||
+      /^(?:please enable javascript|javascript is required|请启用\s*javascript)[^\n]*$/i.test(
+        content,
+      );
+    let pending: string | undefined;
+    if (busy || placeholder) pending = 'loading';
+    else if (emptyTable) pending = 'table';
+    else if (emptyRoot || (!content && !figures.length)) pending = 'shell';
     return {
-      figures,
-      content,
-      title: parsed?.title?.trim() || title,
-      publishedDate: published || parsed?.publishedTime || undefined,
+      page: {
+        figures,
+        content,
+        title,
+        publishedDate: published || undefined,
+        method: 'native' as const,
+      },
+      pending,
+      signal: renderSignal(scripts, pending, dataSource),
     };
   } finally {
     dom.window.close();
   }
 }
 
-// Rendering is a last resort for JS-only pages. Serve the original download
-// locally and proxy a bounded set of same-origin GETs through downloadSource.
+export function extractHtmlSource(html: string, url: string) {
+  return inspectHtmlSource(html, url).page;
+}
+
+type HtmlSnapshot = ReturnType<typeof inspectHtmlSource>;
+
+// A fetch starting and finishing between two DOM reads also restarts the
+// quiet window. Compare text itself, including equal-length corrections.
+export function renderReadiness(initial: HtmlSnapshot) {
+  let previous: HtmlSnapshot['page'] | undefined;
+  let generation = -1;
+  let since = 0;
+  let updated = initial.signal !== 'script' && initial.signal !== 'data';
+  return (
+    snapshot: HtmlSnapshot,
+    now: number,
+    requests: number,
+    active: number,
+  ) => {
+    const { page, pending } = snapshot;
+    if (
+      !updated &&
+      (initial.page.content !== page.content ||
+        initial.page.figures.join('\n') !== page.figures.join('\n'))
+    )
+      updated = true;
+    if (!updated || pending || active) {
+      previous = undefined;
+      return false;
+    }
+    if (
+      !previous ||
+      generation !== requests ||
+      previous.content !== page.content ||
+      previous.title !== page.title ||
+      previous.publishedDate !== page.publishedDate ||
+      previous.figures.join('\n') !== page.figures.join('\n')
+    ) {
+      previous = page;
+      generation = requests;
+      since = now;
+      return false;
+    }
+    return now - since >= 1200;
+  };
+}
+
+// Serve the original download locally and proxy only bounded same-origin GETs.
 async function render(
   source: DownloadedSource,
   timeoutMs: number,
-  retainArticle: boolean,
+  initial: HtmlSnapshot,
 ) {
   const { chromium } = await import('playwright');
   // Launch, navigation, proxied resources and DOM readiness share one budget.
@@ -222,22 +395,35 @@ async function render(
     });
     let navigation = true;
     let requests = 0;
+    let active = 0;
+    let incomplete = false;
     await context.routeWebSocket(/.*/, (socket) => socket.close());
     await context.route(/.*/, async (route) => {
       const request = route.request();
       const target = new URL(request.url());
+      const type = request.resourceType();
+      let tracked = false;
       try {
-        if (target.origin !== source.url.origin || request.method() !== 'GET')
+        if (target.origin !== source.url.origin || request.method() !== 'GET') {
+          // A stable first page can be waiting for the rest of a data set.
+          // Record denied reads before aborting, even between two DOM polls.
+          // An absent image or font makes no claim about missing article text.
+          if (type === 'fetch' || type === 'xhr') incomplete = true;
           return await route.abort();
+        }
         let resource = source;
-        if (navigation && request.resourceType() === 'document') {
+        if (navigation && type === 'document') {
           navigation = false;
         } else {
-          if (
-            !['script', 'xhr', 'fetch'].includes(request.resourceType()) ||
-            ++requests > 8
-          )
+          if (!['script', 'xhr', 'fetch'].includes(type))
             return await route.abort();
+          if (requests >= 8) {
+            incomplete = true;
+            return await route.abort();
+          }
+          requests++;
+          active++;
+          tracked = true;
           resource = await downloadSource(
             target,
             signal,
@@ -250,7 +436,10 @@ async function render(
           contentType: resource.contentType || 'text/html',
         });
       } catch {
+        if (tracked) incomplete = true;
         await route.abort().catch(() => undefined);
+      } finally {
+        if (tracked) active--;
       }
     });
     const page = await context.newPage();
@@ -258,21 +447,23 @@ async function render(
       waitUntil: 'domcontentloaded',
       timeout: remaining(),
     });
-    await page
-      .waitForFunction(
-        () => document.body.innerText.trim().length >= 120,
-        undefined,
-        { timeout: Math.min(remaining(), Math.ceil(timeoutMs / 4)) },
-      )
-      .catch((error) => {
-        // Short articles can be complete without meeting the length heuristic.
-        if (!(error instanceof Error && error.name === 'TimeoutError'))
-          throw error;
-      });
-    const html = await page.content();
-    deadline.throwIfAborted();
-    if (html.length > maxHtmlBytes) throw new Error('Rendered page too large');
-    return extractHtmlSource(html, source.url.href, retainArticle);
+    const ready = renderReadiness(initial);
+    let lastHtml: string | undefined;
+    let snapshot: HtmlSnapshot | undefined;
+    while (true) {
+      deadline.throwIfAborted();
+      const html = await page.content();
+      if (Buffer.byteLength(html) > maxHtmlBytes)
+        throw new Error('Rendered page too large');
+      if (!snapshot || html !== lastHtml) {
+        snapshot = inspectHtmlSource(html, source.url.href);
+        lastHtml = html;
+      }
+      deadline.throwIfAborted();
+      if (incomplete) throw new Error('Page data request failed');
+      if (ready(snapshot, Date.now(), requests, active)) return snapshot.page;
+      await delay(200, undefined, { signal });
+    }
   } catch (error) {
     deadline.throwIfAborted();
     throw error;
@@ -287,7 +478,7 @@ async function render(
 function failureReason(error: unknown) {
   if (!(error instanceof Error)) return 'unknown';
   if (
-    /^(?:Source HTTP \d{3}|Private destination|Invalid source URL or redirect|Source too large|Page too large|Source requires verification|Unsupported source type|Page could not be rendered|Rendered page too large|PDF has no readable text layer \(OCR required\))$/.test(
+    /^(?:Source HTTP \d{3}|Private destination|Invalid source URL or redirect|Source too large|Page too large|Source requires verification|Unsupported source type|Page could not be rendered|Page data request failed|Rendered page too large|PDF has no readable text layer \(OCR required\))$/.test(
       error.message,
     )
   )
@@ -299,7 +490,7 @@ function failureReason(error: unknown) {
 }
 
 export default class Scraper {
-  static async scrape(url: string, session?: object, longDocument = false) {
+  static async scrape(url: string, session?: object) {
     const vision = webVision(session);
     const limits = timeouts();
     const started = Date.now();
@@ -325,7 +516,10 @@ export default class Scraper {
           const pdf = await extractPdfText(source.bytes, {
             vision,
             ocr: false,
-            ...(longDocument && { maxChars: 2_500_000 }),
+            nativeOnly: true,
+            // Continue an interrupted native scan on these same checked
+            // bytes before caching or handing any pages to the reviewer.
+            resumeNativeTimeout: true,
             timeoutMs: limits.webPdf,
             visionTimeoutMs: limits.vision,
           });
@@ -344,6 +538,7 @@ export default class Scraper {
           return {
             title: source.url.pathname.split('/').pop() || source.url.hostname,
             content,
+            method: 'vision' as const,
           };
         }
         stage = 'decode';
@@ -351,28 +546,34 @@ export default class Scraper {
           throw new Error('Page too large');
         const mime = source.contentType.split(';')[0].trim().toLowerCase();
         if (mime === 'text/plain' || mime === 'text/csv') {
-          return { title: '', content: decode(source).trim() };
+          return {
+            title: '',
+            content: decode(source),
+            method: 'native' as const,
+            ...(mime === 'text/csv' && { tableFormat: 'csv' as const }),
+          };
         }
         if (mime && mime !== 'text/html' && mime !== 'application/xhtml+xml')
           throw new Error('Unsupported source type');
         const html = decode(source);
         stage = 'html';
-        const page = extractHtmlSource(html, source.url.href, longDocument);
-        if (
-          page.content.length >= 120 ||
-          !/<script\b/i.test(html) ||
-          (vision && page.figures.length)
-        )
+        const initial = inspectHtmlSource(html, source.url.href);
+        const { page, signal, pending } = initial;
+        if (!signal) {
+          if (pending === 'loading')
+            throw new Error('Page could not be rendered');
           return withFigures(page, source.url.origin, vision);
+        }
         stage = 'render';
         const renderStarted = Date.now();
         traceEvent('scrape.render.start', {
           readId,
           finalUrl,
           characters: page.content.length,
+          signal,
         });
         const rendered = await renderers
-          .runExclusive(() => render(source, limits.render, longDocument))
+          .runExclusive(() => render(source, limits.render, initial))
           .catch((error) => {
             traceEvent('scrape.render.error', {
               readId,
@@ -382,22 +583,7 @@ export default class Scraper {
             });
             throw error;
           });
-        if (rendered && rendered.content.length > page.content.length)
-          return withFigures(rendered, source.url.origin, vision);
-        if (rendered)
-          traceEvent('scrape.render.discarded', {
-            readId,
-            finalUrl,
-            durationMs: Date.now() - renderStarted,
-            characters: rendered.content.length,
-          });
-        if (
-          page.content.length < 30 ||
-          /enable javascript|loading\.{3}|正在加载/i.test(page.content)
-        )
-          throw new Error('Page could not be rendered');
-        stage = 'html_static';
-        return withFigures(page, source.url.origin, vision);
+        return withFigures(rendered, source.url.origin, vision);
       });
       traceEvent('scrape.document', {
         readId,

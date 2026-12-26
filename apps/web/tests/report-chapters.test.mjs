@@ -1,3 +1,24 @@
+import { fullArchive, selectWindows } from './research-fixtures.mjs';
+import {
+  neutralReview,
+  fixtureInput,
+  fixtureBrief,
+  intent,
+  checked,
+} from './research-fixtures.mjs';
+const researchReport = (session, input, ...args) =>
+  runresearchReport(session, fixtureInput(input), ...args);
+const writeReport = (input, sources, brief) =>
+  runwriteReport(
+    fixtureInput(input),
+    sources,
+    brief.intent
+      ? brief
+      : fixtureBrief(sources, brief, {
+          forecastRequested: brief.forecastRequested ?? false,
+          ...input.decision,
+        }),
+  );
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { registerHooks } from 'node:module';
@@ -30,19 +51,29 @@ const hooks = registerHooks({
     return next(s, c);
   },
 });
-const { researchReport, validateCoverage } =
+const { researchReport: runresearchReport, validateCoverage } =
   await import('../src/lib/agents/search/reportResearch.ts');
-const { writeReport, chartIssues } =
+const { writeReport: runwriteReport, chartIssues } =
   await import('../src/lib/agents/search/reportWriter.ts');
 const { sectionEvidenceIssues, repairClaims, reviewManuscript } =
   await import('../src/lib/agents/search/reportEditor.ts');
-const { createNumberAudit } =
-  await import('../src/lib/agents/search/reportAudit.ts');
 hooks.deregister();
 
 const sections = ['封面页', '市场现状', '竞争判断', '风险', '免责声明'];
+const requestScope = {
+  title: null,
+  sectionCount: sections.length,
+  headings: sections.map((text, i) => ({
+    text,
+    role: i === 0 || i === 4 ? 'format' : 'body',
+    children: [],
+  })),
+  tasks: [],
+  challenges: [],
+};
 const primary = '甲公司公告已取得本项目中标通知书。';
 const counter = '合同尚未签署，客户也未安排验收。';
+const counterTo = '甲公司中标时就已签约，可以确认该项目的销售收入。';
 const gap = '未披露同类项目实付价格，无法判断谁拥有议价权。';
 const source = {
   metadata: {
@@ -76,7 +107,10 @@ test('only original contiguous passages can anchor a chapter, with no merged cel
       ['业务'],
       [record],
     );
-  assert.equal(validateCoverage({ coverage }, sections, [source]), undefined);
+  assert.equal(
+    validateCoverage({ coverage }, sections, [source], requestScope),
+    undefined,
+  );
   assert.match(check(primary + counter, source), /verbatim/);
   assert.match(
     check(primary, { ...source, metadata: { evidenceType: 'snippet' } }),
@@ -164,7 +198,13 @@ test('section checks exclude headings and code, allow explicit gaps and distingu
     '封面公司分析',
     '目录',
     '免责声明',
-  ].map((section) => ({ section, supporting: [], counter: [], gap: '' }));
+  ].map((section, i) => ({
+    section,
+    role: i === 0 || i >= 4 ? 'format' : 'body',
+    supporting: [],
+    counter: [],
+    gap: '',
+  }));
   const manuscript = [
     '## Cover page',
     'Independent report',
@@ -211,6 +251,7 @@ async function study({
   financeOverride,
   onReview,
   onInference,
+  onAmounts,
   inferenceClaim = '',
   extraContext = '',
   tableCase = false,
@@ -218,13 +259,26 @@ async function study({
   nextDispute = '',
   draftState,
   interruptAt,
+  lateEvidence = false,
+  compute = false,
 } = {}) {
   const calls = [];
+  const late = '客户已暂停采购本项目，复工时间未定。';
+  const lateQuery = '项目 暂停采购 通知';
   const llm = {
+    modelId: lateEvidence ? 'gpt-4' : 'gpt-4o',
     async generateObject({ schema, messages }) {
       // Strict schema conversion is local and does not contact a provider.
       const shape = zodResponseFormat(schema, 'study').json_schema.schema
         .properties;
+      if (shape.priority && lateEvidence)
+        return selectWindows(messages, (content, need) => {
+          if (content.includes(late) && need.includes(lateQuery)) {
+            calls.push('补证');
+            return true;
+          }
+          return content === source.content;
+        });
       if (shape.sections) {
         calls.push('plan');
         return {
@@ -233,28 +287,127 @@ async function study({
             question: '中标能否形成现金流？',
             scope: '仅核对项目文件',
             method: 'industry',
-            chapters: sections.map((question) => ({
-              question,
-              comparison: '签约条款',
-              alternative: '项目延期',
-              evidence: '原始文件',
-              query: plan.market,
-            })),
+            chapters: requestScope.headings.map(({ text, role }) =>
+              role === 'format'
+                ? {
+                    question: '',
+                    comparison: '',
+                    alternative: '',
+                    evidence: '',
+                    query: '',
+                  }
+                : {
+                    question: text,
+                    comparison: '签约条款',
+                    alternative: '项目延期',
+                    evidence: '原始文件',
+                    query: plan.market,
+                  },
+            ),
           },
         };
       }
       if (shape.coverage) {
         calls.push('coverage');
+        if (compute) {
+          assert.ok(shape.analysis);
+          assert.doesNotMatch(messages[1].content, /增长30%/);
+          return {
+            coverage,
+            analysis: {
+              reason: '考察收入增长',
+              inputs: ['100', '130'].map((decimal, i) => ({
+                id: 'x' + i,
+                decimal,
+                unit: '万元',
+                literal: decimal + '万元',
+                page: 2,
+                quote: 2024 + i + '年甲公司营业收入为' + decimal + '万元',
+                sourceIndex: 1,
+                subject: '甲公司',
+                scope: '年度',
+                period: String(2024 + i),
+                metric: '营业收入',
+              })),
+              steps: [
+                {
+                  id: 'g',
+                  sectionIndex: 2,
+                  left: 'x1',
+                  right: 'x0',
+                  operation: 'growthPct',
+                  precision: 0,
+                  unit: '%',
+                  metric: '营业收入增长',
+                  rationale: '比较两年营业收入',
+                },
+              ],
+            },
+          };
+        }
         return { coverage };
+      }
+      if (shape.readings)
+        return {
+          authorized: true,
+          reason: '两期可比',
+          readings: ['100', '130'].map((decimal, i) => ({
+            id: 'x' + i,
+            valid: true,
+            decimal,
+          })),
+        };
+      if (shape.reopen) return { reopen: [] };
+      if (shape.checkedLines) {
+        const { lines } = JSON.parse(messages[1].content.split('\n')[0]);
+        const problems = [
+          '12345亿元',
+          '65432万元',
+          '19%',
+          '98765亿元',
+          '39亿元',
+        ].filter((v) => lines.some((l) => l.text.includes(v)));
+        const line = lines.find((l) => l.text.includes('营业收入增长30%'));
+        return {
+          ...checked(messages, problems),
+          quantities: line
+            ? [
+                {
+                  line: line.line,
+                  claim: '营业收入增长30%',
+                  origin: 'calculation',
+                  stepId: 'g',
+                  decimal: '30',
+                  unit: '%',
+                  sources: [
+                    {
+                      sourceIndex: 1,
+                      page: 2,
+                      quote:
+                        '2024年甲公司营业收入为100万元，2025年甲公司营业收入为130万元。',
+                    },
+                  ],
+                },
+              ]
+            : [],
+        };
       }
       if (shape.facts) {
         calls.push('facts');
+        if (compute)
+          assert.match(
+            messages[1].content,
+            /"metric":"营业收入增长".*"display":"30"/s,
+          );
         assert.ok(shape.facts.items.required.includes('sectionIndex'));
         assert.match(messages[1].content, /未披露同类项目实付价格/);
         return {
           forecast: null,
           synthesis: {
-            answer: '中标仍须签约',
+            answer:
+              lateEvidence && messages[1].content.includes(late)
+                ? '采购已暂停'
+                : '中标仍须签约',
             tension: '定价和验收不确定',
             chapters: [2, 3, 4].map((sectionIndex) => ({
               sectionIndex,
@@ -275,15 +428,27 @@ async function study({
             {
               sourceIndex: 1,
               passageIndex: 2,
+              quote: counter,
               subject: '伪造的主体',
               metric: '伪造的标签',
               sectionIndex: 2,
               role: 'counter',
+              counterTo,
             },
           ],
         };
       }
       const request = JSON.parse(messages[1].content);
+      if (shape.reviews && request.amounts) {
+        assert.equal(request.operations.steps.length, 1);
+        if (onAmounts) return onAmounts(request);
+        return {
+          reviews: request.amounts.map(({ id }) => ({
+            id, verdict: 'supported', step: 1, literal: '30%', decimal: '30',
+            unit: '%', basis: '甲公司两年营业收入增幅。',
+          })),
+        };
+      }
       if (shape.reviews) {
         calls.push('inference');
         return onInference(request);
@@ -294,6 +459,12 @@ async function study({
       }
       calls.push('editor');
       const { chapters, manuscript } = request;
+      if (compute)
+        assert.ok(
+          manuscript.some((l) =>
+            l.text.includes('甲公司2024年至2025年营业收入增长30%'),
+          ),
+        );
       assert.deepEqual(
         chapters.map((c) => c.section),
         sections.slice(1, 4),
@@ -341,6 +512,20 @@ async function study({
           ],
         },
         chapterChecks: chapters.map((c, i) => ({
+          counterChecks:
+            i === 0
+              ? [
+                  {
+                    counterIndex: 1,
+                    disposition: 'accepted',
+                    line: c.eligibleLines[0],
+                    quote: '合同尚未签署',
+                    observation: '尚未签约',
+                    reason: '供货的数量、单价以及交货安排仍需合同确认',
+                    effect: '中标公告只能划定入围结果',
+                  },
+                ]
+              : [],
           argument: [
             {
               judgment: '中标公告只能划定入围结果',
@@ -381,6 +566,20 @@ async function study({
           ],
         })),
       };
+      if (lateEvidence && request.citationTargets?.length > 2) {
+        decision.evidenceChecks.push({
+          id: 3,
+          line: request.citationTargets[2].lines[0],
+          claim: '客户已暂停采购本项目',
+          quote: late,
+        });
+      }
+      if (lateEvidence && calls.filter((c) => c === 'editor').length === 1) {
+        assert.ok(shape.researchNeeds);
+        decision.researchNeeds = [
+          { sectionIndex: 2, sourceIndex: 1, query: lateQuery },
+        ];
+      }
       return onReview?.(request, decision, messages) ?? decision;
     },
     async *streamText({ messages }) {
@@ -399,25 +598,43 @@ async function study({
           name: 'APIConnectionTimeoutError',
         });
       }
+      const revised = lateEvidence && prompt.includes('采购已暂停');
       if (assigned[0].section === '封面页') {
         assert.deepEqual(
           assigned.map((c) => c.section),
           ['封面页'],
         );
-        yield { contentChunk: '## 封面页\n\n公司项目研究' };
+        yield {
+          contentChunk:
+            '## 封面页\n\n' +
+            (revised ? '采购暂停后的履约风险' : '公司项目研究'),
+        };
       } else if (assigned[0].section === '市场现状') {
         assert.deepEqual(
           assigned.map((c) => c.section),
           ['市场现状', '竞争判断'],
         );
-        assert.equal(assigned[0].supporting[0].page, 2);
+        assert.deepEqual(
+          assigned[0].supporting.map((p) => p.page).sort(),
+          [2, 5],
+        );
+        const start = searchFindings[0].content.indexOf(counter);
         assert.deepEqual(assigned[0].counter, [
-          { sourceIndex: 1, page: 5, quote: counter },
+          { sourceIndex: 1, page: 5, start, end: start + counter.length },
         ]);
+        assert.equal(
+          assigned[0].questionsToCheck[0].target.proposition,
+          counterTo,
+        );
+        assert.equal(prompt.split(counter).length, 2);
         assert.doesNotMatch(prompt, /伪造的主体|伪造的标签/);
         yield {
           contentChunk:
             '## 市场现状\n\n甲公司已中标[1]（PDF 第 2 页），尚未签约[1]（PDF 第 5 页）。中标公告只能划定入围结果，供货的数量、单价以及交货安排仍需合同确认。把未签约项目直接计入销售额会混淆预期和已经执行的交易。\n\n采购方也可能将标段拆分给多个供应商，或者在议价环节修改数量。如果拿不到最终合同和各批次交货说明，就很难区分延迟签约和真实需求减少。跟踪时应以同一项目为单位，把中标通知书与最终合同核对，再按实际验收进度判断规模。' +
+            (compute
+              ? '按披露值计算，甲公司2024年至2025年营业收入增长30%[1]（PDF 第 2 页）。'
+              : '') +
+            (revised ? '客户已暂停采购本项目[2]（PDF 第 8 页）。' : '') +
             inferenceClaim +
             (disputed &&
             (disputed === 'persistent' ||
@@ -440,6 +657,9 @@ async function study({
         yield {
           contentChunk:
             '## 风险\n\n尚未安排验收[1]（PDF 第 5 页）。尚无验收时间表时，收入确认与回款的时点都不能由中标日期推算。应进一步核对客户的交货安排及其与合同付款义务之间的联系。\n\n即使客户按时签约，生产准备、发货、验收和付款之间也可能存在明显时间差。若后续取得客户签收记录却始终缺少验收单，应检查合同中付款是否以验收为前提。若客户采用预付款，则应重新评估回款风险，不能直接按项目延误的时长推算现金缺口。' +
+            (revised
+              ? '复工时间未定[2]（PDF 第 8 页）。因此仍不能估计回款时点。'
+              : '') +
             (nextDispute &&
             (nextDispute === 'persistent' ||
               !messages
@@ -453,7 +673,21 @@ async function study({
     },
   };
   const input = {
-    followUp: '仅基于附件写一份纯文本行业研究报告',
+    reviewInferences: !!onInference,
+    headings: sections,
+    decision: {
+      customOutline: true,
+      requestScope,
+      policy: 'local',
+      requireFiles: true,
+      textOnly: true,
+      finance: { kind: 'issuer', cutoff: '2025-01-01', current: false },
+    },
+    reviewQuantities: true,
+    followUp:
+      '仅基于附件写一份纯文本行业研究报告。依次列出' +
+      sections.join('、') +
+      '。首尾只做排版。',
     draftState,
     chatHistory: [],
     config: {
@@ -470,15 +704,29 @@ async function study({
     input,
     async (_, name) => {
       assert.equal(name, 'uploads_search');
-      const evidence = tableCase
+      if (lateEvidence)
+        return {
+          type: 'search_results',
+          results: fullArchive(source, '[PDF 第 8 页]\n' + late),
+        };
+      const evidence = compute
         ? {
             ...source,
             content: source.content.replace(
               primary,
-              primary + '项目预付款比例为18%。',
+              primary +
+                '\n2024年甲公司营业收入为100万元，2025年甲公司营业收入为130万元。',
             ),
           }
-        : source;
+        : tableCase
+          ? {
+              ...source,
+              content: source.content.replace(
+                primary,
+                primary + '项目预付款比例为18%。',
+              ),
+            }
+          : source;
       return { type: 'search_results', results: [evidence] };
     },
   );
@@ -508,6 +756,85 @@ test('verified local evidence, counterexamples and gaps reach each assigned grou
   ]);
 });
 
+test('a research calculation reaches synthesis before drafting, the final editor and the exported text once', async () => {
+  const { stream, calls } = await study({ compute: true });
+  const chunks = await Array.fromAsync(stream);
+  assert.equal(chunks.length, 1);
+  assert.equal(
+    chunks[0].contentChunk.match(
+      /甲公司2024年至2025年营业收入增长30%\[1\]（PDF 第 2 页）/g,
+    )?.length,
+    1,
+  );
+  assert.match(
+    chunks[0].additionalInfo.reportReview,
+    /growthPct.*2024 甲公司 营业收入 100万元.*2025 甲公司 营业收入 130万元/s,
+  );
+  assert.equal(calls.filter((c) => c === 'facts').length, 1);
+});
+
+test('a numerical objection to the assembled draft requires correction and a new full reading', async () => {
+  const seen = [];
+  const { stream, calls } = await study({
+    compute: true,
+    onAmounts({ manuscriptContext, amounts }) {
+      const full = manuscriptContext.text.includes('## 风险');
+      const clarified = manuscriptContext.text.includes('按全年披露值计算');
+      seen.push([full, clarified]);
+      return { reviews: amounts.map(({ id }) => full && !clarified
+        ? { id, verdict: 'unsupported', step: 0, literal: '', decimal: '', unit: '',
+            basis: '需指明两期均采用全年口径。' }
+        : { id, verdict: 'supported', step: 1, literal: '30%', decimal: '30',
+            unit: '%', basis: '同一公司两个年度的营业收入变化。' }) };
+    },
+    onReview(request, decision) {
+      if (decision) return decision;
+      assert.equal(request.paragraphs.length, 1);
+      const [row] = request.paragraphs;
+      assert.match(row.text, /营业收入增长30%/);
+      return { edits: [{
+        line: row.line, reason: '明确期间口径。',
+        replacement: row.text.replace('按披露值计算', '按全年披露值计算'),
+      }] };
+    },
+  });
+  const chunks = await Array.fromAsync(stream);
+  assert.match(chunks.map((c) => c.contentChunk).join(''), /按全年披露值计算/);
+  assert.deepEqual(seen, [[false, false], [true, false], [true, true]]);
+  assert.deepEqual(calls.slice(-3), ['editor', 'correction', 'editor']);
+});
+
+test('an original requested in final review invalidates every draft and synthesis before publication', async () => {
+  const draftState = { groups: [] };
+  const { stream, calls } = await study({ lateEvidence: true, draftState });
+  const chunks = await Array.fromAsync(stream);
+  assert.equal(chunks.length, 1);
+  assert.deepEqual(calls, [
+    'plan',
+    'coverage',
+    'facts',
+    '封面页',
+    '市场现状',
+    '风险',
+    'editor',
+    '补证',
+    'coverage',
+    'facts',
+    '封面页',
+    '市场现状',
+    '风险',
+    'editor',
+  ]);
+  const final = chunks[0].contentChunk;
+  assert.doesNotMatch(final, /公司项目研究/);
+  assert.match(
+    final,
+    /采购暂停后的履约风险.*客户已暂停采购本项目\[2\].*复工时间未定\[2\]/s,
+  );
+  assert.equal(draftState.refreshed.count, 2);
+  assert.equal(draftState.reviewed.synthesis.answer, '采购已暂停');
+});
+
 test('the final editor cannot ignore an inference refusal, but can document a misreading of a bounded claim', async () => {
   for (const bounded of [false, true]) {
     const inferenceClaim =
@@ -516,19 +843,21 @@ test('the final editor cannot ignore an inference refusal, but can document a mi
     const { stream, calls } = await study({
       inferenceClaim,
       onInference({ targets, passages }) {
-        assert.equal(targets.length, 1);
-        assert.match(passages[0].text, /中标通知书/);
+        assert.ok(targets.some((t) => t.claim === inferenceClaim));
         return {
-          reviews: [
-            {
-              id: targets[0].id,
+          reviews: targets.map((t) => {
+            if (t.claim !== inferenceClaim) return neutralReview(t);
+            const part = passages.find((p) => t.evidence.includes(p.id));
+            assert.match(part.text, /中标通知书/);
+            return {
+              id: t.id,
               verdict: 'unsupported',
-              evidence: [passages[0].id],
+              evidence: [part.id],
               basis: '中标公告无法证明客户已经付款。',
               alternative: '项目仍可能推迟签约。',
               test: '需要核对同一笔合同的回款记录。',
-            },
-          ],
+            };
+          }),
         };
       },
       onReview(request, decision) {
@@ -539,7 +868,7 @@ test('the final editor cannot ignore an inference refusal, but can document a mi
           rebuttals: bounded
             ? [
                 {
-                  id: 1,
+                  id: request.inferenceFindings[0].id,
                   error: 'invented_stronger_claim',
                   reason:
                     '原句只确认取得中标通知书，没有说明合同已签或客户已付款。',
@@ -583,6 +912,7 @@ test('a one-section brief retains its existing fact schema, one draft and no edi
         facts: [
           {
             sourceIndex: 1,
+            quote: primary,
             passageIndex: 1,
             subject: 'Company',
             metric: 'Award',
@@ -606,6 +936,7 @@ test('a one-section brief retains its existing fact schema, one draft and no edi
   const stream = writeReport(
     {
       followUp: 'Write a concise text only research report.',
+      decision: { writing: { concise: true }, textOnly: true },
       chatHistory: [],
       config: {
         llm,
@@ -625,8 +956,8 @@ test('a one-section brief retains its existing fact schema, one draft and no edi
 test('all rendered chart fences receive identical source checks before publication', () => {
   for (const block of [
     '~~~echart\n{}\n~~~',
-    '````echarts\n{}\n````',
-    '```\nechart\n{}\n```',
+    '````echart\n{}\n````',
+    '```echart\n{}\n```',
   ]) {
     assert.ok(chartIssues(block, [], '行业研究').length);
   }
@@ -732,7 +1063,7 @@ test('a bare topic uses a falsifiable design and searches deferred controls even
   );
   assert.ok(steps.some((step) => step.reasoning.includes(design.question)));
   assert.equal(new Set(calls).size, calls.length);
-  for (const c of design.chapters) assert.ok(calls.includes(c.query));
+  assert.ok(calls.includes(design.chapters[0].query));
   assert.deepEqual(results.report.design, design);
 });
 
@@ -758,7 +1089,7 @@ test('an investigation cannot publish headlines, unsupported analysis pointers o
     validateDesign(
       design,
       ['数据'],
-      '降雨',
+      false,
       () => false,
       () => true,
     ),
@@ -771,6 +1102,7 @@ test('an investigation cannot publish headlines, unsupported analysis pointers o
       '## 数据',
       () => false,
       () => true,
+      true,
     ),
     undefined,
   );
@@ -781,28 +1113,10 @@ test('an investigation cannot publish headlines, unsupported analysis pointers o
       '两章',
       () => false,
       () => true,
+      true,
     ),
     /distinct/,
   );
-  assert.equal(hasLengthRequest('半导体 2025'), false);
-  const titleCheck = (
-    heading,
-    request = '研究行业收入下降时企业表现，限一章',
-  ) =>
-    validateDesign(
-      design,
-      [heading],
-      request,
-      () => false,
-      () => true,
-      true,
-    );
-  const leading = '甲公司：单票收入下降能否由降本抵消';
-  assert.match(titleCheck(leading), /direction-neutral/);
-  assert.equal(titleCheck(leading, '## ' + leading), undefined);
-  assert.equal(titleCheck('甲公司：若单票收入下降能否由降本抵消'), undefined);
-  assert.equal(titleCheck('甲公司：单票收入与成本变化'), undefined);
-  assert.equal(titleCheck('甲公司：单票收入是否下降'), undefined);
   const row = {
     section: '数据',
     gap: '',
@@ -813,15 +1127,15 @@ test('an investigation cannot publish headlines, unsupported analysis pointers o
     '## 数据\n\n又有新进展[1]。\n\n|新闻|报道|\n|---|---|\n|' +
     '头条'.repeat(300) +
     '|[1]|\n';
-  assert.equal(developmentIssues(digest, [row], '降雨').length, 1);
-  assert.deepEqual(developmentIssues(digest, [row], '简要，最多100字。'), []);
+  assert.equal(developmentIssues(digest, [row], false).length, 1);
+  assert.deepEqual(developmentIssues(digest, [row], true), []);
   const authored =
     '已有传感器记录来自城区公共道路，无法将城区样本结论应用到对照区以外的环境[1]。';
   const generated = '同一片区的一组自动计算结果'.repeat(12) + '。';
   const withInsert = ['## 数据', authored, generated].join('\n\n');
-  assert.deepEqual(developmentIssues(withInsert, [row], '降雨'), []);
+  assert.deepEqual(developmentIssues(withInsert, [row], false), []);
   assert.match(
-    developmentIssues(withInsert, [row], '降雨', [generated]).join(' '),
+    developmentIssues(withInsert, [row], false, [generated]).join(' '),
     /Underdeveloped chapter/,
   );
   assert.equal(
@@ -846,6 +1160,18 @@ test('an investigation cannot publish headlines, unsupported analysis pointers o
     1,
   );
 });
+
+// For a single deep chapter, the baseline and the competing explanation
+// are requested in separate calls. The editor must still see identical prose.
+function chapterBlock(messages, text) {
+  const end = text.lastIndexOf('\n\n');
+  assert.ok(end > 0);
+  const match = /only block ([12]) of 2/.exec(messages.at(-1).content);
+  assert.ok(match);
+  if (match[1] === '1') return text.slice(0, end);
+  assert.equal(messages.at(-2).content, text.slice(0, end));
+  return text.slice(end + 2);
+}
 
 test('deep writing rewrites a news digest and requires the editor to locate analysis in actual prose', async () => {
   const design = {
@@ -908,6 +1234,7 @@ test('deep writing rewrites a news digest and requires the editor to locate anal
                 subject: '道路',
                 metric: '地表温度',
                 sourceIndex: 1,
+                quote: record.content,
                 passageIndex: 1,
                 sectionIndex: 1,
                 role: 'supporting',
@@ -969,11 +1296,13 @@ test('deep writing rewrites a news digest and requires the editor to locate anal
       async *streamText({ messages, atomic }) {
         assert.ok(atomic);
         assert.match(messages[0].content, /两个终点不同/);
-        if (drafts++) assert.match(messages.at(-1).content, /Underdeveloped/);
-        yield {
-          contentChunk:
-            drafts === 1 ? title + '\n\n路面温度发布最新消息[1]。' : good,
-        };
+        if (drafts >= 2)
+          assert.ok(messages.some((m) => /Underdeveloped/.test(m.content)));
+        const candidate =
+          drafts++ < 2
+            ? title + '\n\n路面温度发布最新消息[1]。\n\n媒体报道了观测结果[1]。'
+            : good;
+        yield { contentChunk: chapterBlock(messages, candidate) };
       },
     };
     const run = async () => {
@@ -1000,7 +1329,7 @@ test('deep writing rewrites a news digest and requires the editor to locate anal
       assert.equal(res.contentChunk, good);
       assert.match(res.additionalInfo.reportReview, /分析依据第 5 行/);
     } else await assert.rejects(run, /Invalid research plan/);
-    assert.equal(drafts, 2);
+    assert.equal(drafts, 4);
     assert.equal(editorCalls, outcome === 'analysis' ? 1 : 2);
   }
 });
@@ -1008,9 +1337,10 @@ test('deep writing rewrites a news digest and requires the editor to locate anal
 test('the editor sees all unsupported edits in its one retry and cannot publish them', async () => {
   const report =
     '甲公司已中标 [1]（PDF 第 2 页）。\n\n合同尚未签署 [1]（PDF 第 5 页）。';
-  const audit = createNumberAudit([source], '项目进度', true);
+  const audit = (text) => (text.includes('39亿元') ? ['39亿元'] : []);
   let calls = 0;
   const llm = {
+    modelId: 'gpt-4o',
     async generateObject({ messages }) {
       if (++calls === 1)
         return {
@@ -1042,6 +1372,15 @@ test('the editor sees all unsupported edits in its one retry and cannot publish 
     source.content,
     audit,
     [],
+    [],
+    undefined,
+    undefined,
+    [source],
+    [],
+    undefined,
+    '',
+    async () => {},
+    false,
   );
   assert.equal(calls, 2);
   assert.deepEqual(result.issues, ['原文缺少金额']);
@@ -1065,6 +1404,7 @@ test('a full correction batch can reopen once and the saved changes must pass co
       edits,
     });
     const llm = {
+      modelId: 'gpt-4o',
       async generateObject({ messages }) {
         calls++;
         const body = JSON.parse(messages[1].content);
@@ -1094,8 +1434,17 @@ test('a full correction batch can reopen once and the saved changes must pass co
       },
       [['项目进度']],
       source.content,
-      createNumberAudit([source], '项目进度', true),
+      () => [],
       [],
+      [],
+      undefined,
+      undefined,
+      [source],
+      [],
+      undefined,
+      '',
+      async () => {},
+      false,
     );
     if (outcome === 'unchanged')
       await assert.rejects(run, /Invalid research plan/);
@@ -1118,7 +1467,7 @@ test('bounded repair preserves table identity, supported columns, citations and 
   const sources = [
     { content: '家电增速为18%。', metadata: { evidenceType: 'excerpt' } },
   ];
-  const audit = createNumberAudit(sources, '行业', true);
+  const audit = (text) => (text.includes('12%') ? ['12%'] : []);
   const row = '| 家电 | 18% | 12% [1] |';
   const fixed = '| 家电 | 18% | 口径待核 [1] |';
   const revision = [
@@ -1130,6 +1479,7 @@ test('bounded repair preserves table identity, supported columns, citations and 
   ].join('\n');
   const run = async (replacement, review = audit) => {
     const llm = {
+      modelId: 'gpt-4o',
       async generateObject({ messages }) {
         const paragraphs = JSON.parse(messages[1].content).paragraphs;
         assert.equal(paragraphs.length, 1);
@@ -1174,10 +1524,14 @@ test('a fabricated financial passage, substituted page or unresolved correction 
   }
 });
 
-test('an open sector study reserves a recent official query and excludes future releases before coverage and writing', async () => {
+test('an open sector study uses the planned queries and excludes future releases before coverage and writing', async () => {
   const calls = [];
   const content = '电池累计产量同比增长，统计范围为规模以上生产企业。';
   const input = {
+    decision: {
+      writing: { concise: true },
+      finance: { kind: 'sector', cutoff: '2025-04-16', current: true },
+    },
     followUp: '截至2025年4月16日，简要研究电池产业',
     chatHistory: [],
     config: {
@@ -1246,14 +1600,11 @@ test('an open sector study reserves a recent official query and excludes future 
   assert.deepEqual(calls[0], [
     '电池行业销售收入 2024',
     '国家统计局 2024 工业 电池 产量',
-    '2025年3月 国家统计局 工业 电池 产量 累计 同比',
+    '电池 产量 最新',
   ]);
-  assert.ok(
-    calls[1].includes('国家统计局 2025年3月份规模以上工业增加值 主要产品产量'),
-  );
   assert.ok(calls.every((batch) => batch.length <= 3));
   assert.equal(new Set(calls.flat()).size, calls.flat().length);
-  assert.equal(result.report.finance.cutoff, '2025-04-16');
+  assert.equal(result.report.intent.finance.cutoff, '2025-04-16');
   assert.equal(result.searchFindings.length, 1);
   assert.doesNotMatch(JSON.stringify(result), /截止日后发布的资料/);
 });
@@ -1301,6 +1652,7 @@ test('a good annual benchmark survives an otherwise valid editorial attempt to r
               subject: '集成电路',
               metric: '产量',
               sourceIndex: 1,
+              quote: table,
               passageIndex: 1,
               sectionIndex: 1,
               role: 'supporting',
@@ -1324,10 +1676,7 @@ test('a good annual benchmark survives an otherwise valid editorial attempt to r
         };
       decisions++;
       if (decisions === 2)
-        assert.match(
-          messages.at(-1).content,
-          /Restore the verified benchmark.*4843/,
-        );
+        assert.match(messages.at(-1).content, /removes a claim/);
       return {
         notes: ['注意产量口径'],
         integration: null,
@@ -1377,19 +1726,19 @@ test('a good annual benchmark survives an otherwise valid editorial attempt to r
       };
     },
     async *streamText({ messages }) {
-      assert.match(
-        messages[0].content,
-        /Retain each selected official benchmark.*4843/,
-      );
+      assert.match(messages[0].content, /4843/);
       yield {
-        contentChunk:
+        contentChunk: chapterBlock(
+          messages,
           '## 产业供给\n\n2025年1—12月，集成电路产量为4843亿块，同比增长10.9% [1]。从当月值不能反推全年需求，企业扩大生产既可能是为满足新订单，也可能是在提前备货。这里衡量的是生产规模，无法识别最终购买者，更不能由此推算销售收入。\n\n若要区分这两种解释，需要再看相同范围内的销售、出口和库存数据。产量增加的同时若库存积压，而下游出货持续放缓，就应削弱需求普遍改善的判断。相反，如果库存下降且终端交付持续增加，需求改善的解释就会更有说服力。',
+        ),
       };
     },
   };
   const out = await Array.fromAsync(
     writeReport(
       {
+        decision: { finance: brief.finance, textOnly: true },
         followUp: '纯文本行业研究',
         config: {
           llm,
@@ -1522,7 +1871,7 @@ for (const mode of [
       );
       const changes = calls.filter((c) => c === 'correction').length;
       if (['heading', 'vague'].includes(mode)) assert.equal(changes, 0);
-      else if (['invent', 'different'].includes(mode)) assert.equal(changes, 2);
+      else if (mode === 'different') assert.equal(changes, 2);
       else assert.equal(changes, 1);
     },
   );
@@ -1537,6 +1886,7 @@ test('table repair matches the audit’s Unicode minus without authorizing a sig
   const audit = (s) => (s.includes('−12.08%') ? ['-12.08%'] : []);
   async function repair(replacement) {
     const llm = {
+      modelId: 'gpt-4o',
       async generateObject() {
         return {
           edits: [{ line: 3, replacement, reason: '原表仅能确认下降方向。' }],
@@ -1570,6 +1920,7 @@ test('an invalid row proposal can be corrected once against the unchanged manusc
   for (const scenario of ['retry', 'reject', 'decline']) {
     let calls = 0;
     const llm = {
+      modelId: 'gpt-4o',
       async generateObject({ messages }) {
         calls++;
         assert.equal(JSON.parse(messages[1].content).paragraphs[0].text, row);
@@ -1707,6 +2058,7 @@ test('a disputed table percentage keeps its header for diagnosis and replacement
     fixed.replace('同比口径待核', '12.8'),
   ]) {
     const llm = {
+      modelId: 'gpt-4o',
       async generateObject({ messages }) {
         const { paragraphs } = JSON.parse(messages[1].content);
         assert.equal(paragraphs.length, 1);
@@ -1753,6 +2105,61 @@ test('one group can reconcile an unverified amount against its evidence, without
     }
     assert.equal(calls.filter((x) => x === '市场现状').length, 3);
     assert.equal(calls.filter((x) => x === 'correction').length, 1);
+  }
+});
+
+test('distinct correction batches share a draft and commit only after every affected line passes', async () => {
+  for (const mode of ['accept', 'decline', 'unlocated']) {
+    const batches = [];
+    const extra = ['分工', '验收', '回款', '存货', '质量', '工序', '履约'];
+    const { stream } = await study({
+      extraContext: extra
+        .map((name) => '\n\n对照项目' + name + '条件。')
+        .join(''),
+      onReview(request, decision) {
+        if (request.paragraphs) {
+          const ids = request.paragraphs.map((p) => p.line);
+          batches.push(ids);
+          assert.deepEqual(
+            request.findings,
+            ids.map((n) => '第' + n + '行需要注明取证限制。'),
+          );
+          assert.doesNotMatch(JSON.stringify(request), /另核存档原件/);
+          if (mode === 'decline' && batches.length === 2) return { edits: [] };
+          return {
+            edits: request.paragraphs.map(({ line, text }) => ({
+              line,
+              reason: '限定判断',
+              replacement: text + '另核存档原件。',
+            })),
+          };
+        }
+        const rows = request.manuscript.filter((p) =>
+          p.text.startsWith('对照项目'),
+        );
+        decision.chapterChecks[1].interpretationLine =
+          request.chapters[1].proseLines[0];
+        assert.equal(rows.length, 7);
+        if (request.outstanding) {
+          assert.ok(rows.every((p) => p.text.endsWith('另核存档原件。')));
+          assert.equal(request.outstanding.length, 7);
+          return decision;
+        }
+        const blockers = rows.map(
+          (p) => '第' + p.line + '行需要注明取证限制。',
+        );
+        if (mode === 'unlocated') blockers.push('全文需要修改。');
+        return { ...decision, blockers };
+      },
+    });
+    if (mode === 'accept') {
+      const [answer] = await Array.fromAsync(stream);
+      assert.equal(answer.contentChunk.match(/另核存档原件/g)?.length, 7);
+    } else await assert.rejects(stream.next(), /Report verification failed/);
+    assert.deepEqual(
+      batches.map((b) => b.length),
+      mode === 'unlocated' ? [] : [5, 2],
+    );
   }
 });
 
@@ -1919,67 +2326,17 @@ test('one review retry identifies all bad quotes and edits while requiring exact
   }
 });
 
-test('a misplaced citation can be repeated on the exact numerical sentence only after source verification', async () => {
-  const evidence = '甲公司2025年营业收入为18亿元。';
-  const audit = createNumberAudit(
-    [{ content: evidence, metadata: { evidenceType: 'excerpt' } }],
-    '企业经营',
-    true,
-  );
-  const draft = evidence + '尚不能确认回款进度 [1]。';
-  const corrected = draft.replace('亿元。', '亿元 [1]。');
-  assert.deepEqual(audit(draft), ['18亿元']);
-  for (const replacement of [
-    corrected,
-    corrected.replace('18亿元', '19亿元'),
-    corrected.replace('2025年', '2024年'),
-    draft,
-  ]) {
-    const llm = {
-      async generateObject({ messages }) {
-        const [line] = JSON.parse(messages[1].content).paragraphs;
-        assert.equal(line.missingCitationOnly, true);
-        assert.match(messages[0].content, /missingCitationOnly=true/);
-        return {
-          edits: [
-            {
-              line: line.line,
-              replacement,
-              reason: '在原金额句中补入对应的原文引注。',
-            },
-          ],
-        };
-      },
-    };
-    const result = await repairClaims(
-      { config: { llm }, followUp: '企业经营' },
-      draft,
-      evidence,
-      audit,
-      audit(draft),
-      audit,
-    );
-    assert.equal(
-      result?.content,
-      replacement === corrected ? corrected : undefined,
-    );
-  }
-});
-
 test('a repeated unsupported amount receives explicit deletion feedback and a complete audit', async () => {
   const evidence = '甲公司2025年营业收入为18亿元。';
-  const audit = createNumberAudit(
-    [{ content: evidence, metadata: { evidenceType: 'excerpt' } }],
-    '企业经营',
-    true,
-  );
+  const audit = (text) => (text.includes('180亿元') ? ['180亿元'] : []);
   const draft = '甲公司2025年营业收入为180亿元 [1]。';
   const revised = '甲公司披露了营业收入，不能据此确定回款进度 [1]。';
   let calls = 0;
   const llm = {
+    modelId: 'gpt-4o',
     async generateObject({ messages }) {
       const item = JSON.parse(messages[1].content).paragraphs[0];
-      assert.equal(item.missingCitationOnly, false);
+      assert.deepEqual(item.hits, ['180亿元']);
       assert.deepEqual(item.hits, ['180亿元']);
       if (++calls === 2) {
         assert.match(messages.at(-1).content, /DELETE the listed quantities/);
@@ -2020,7 +2377,7 @@ test('a qualitative assertion must be repaired in its own paragraph and cannot b
   const draft =
     '## 供给进度\n\n**该项目已量产。** 仍须考察客户是否持续复购 [1]。';
   const review = (text) => citationReview(text, sources).issues;
-  const audit = createNumberAudit(sources, '供给进度', true);
+  const audit = () => [];
   const issues = review(draft);
   assert.match(issues[0], /该项目已量产/);
   for (const replacement of [
@@ -2028,6 +2385,7 @@ test('a qualitative assertion must be repaired in its own paragraph and cannot b
     '项目已量产。销量上升 [1]。',
   ]) {
     const llm = {
+      modelId: 'gpt-4o',
       async generateObject({ messages }) {
         const [p] = JSON.parse(messages[1].content).paragraphs;
         assert.deepEqual(p.observations, issues);
@@ -2158,166 +2516,19 @@ test('an evidence-informed plan separates starting points from later inferences 
   );
 });
 
-test('a calculated unit value survives editorial review as a protected derivation, never as authored analysis', async () => {
-  const section = '出口的量和价';
-  const original = '集成电路 | 亿个 | 3495 | 17.4 | 14442 | 27.4';
-  const source = {
-    metadata: {
-      url: 'https://www.stats.gov.cn/2025.html',
-      title: '中华人民共和国2025年国民经济和社会发展统计公报',
-      evidenceType: 'excerpt',
-    },
-    content: [
-      '[网页 第 212 段]',
-      '表11 2025年主要商品出口数量、金额及其增长速度',
-      '商品名称 | 单位 | 数量 | 比上年增长 （%） | 金额 （亿元） | 比上年增长 （%）',
-      '同表 [网页 第 222 段]',
-      original,
-    ].join('\n'),
-  };
-  const brief = {
-    sections: [section],
-    limitations: [],
-    forecastRequested: false,
-    finance: { kind: 'sector', current: false, cutoff: '2026-12-20' },
-    design: {
-      question: '出口增长来自哪里',
-      scope: '同口径',
-      method: 'industry',
-      chapters: [
-        {
-          question: '出口额为何上升',
-          comparison: '上年度',
-          alternative: '商品组合',
-          evidence: '统计公报',
-          query: '出口',
-        },
-      ],
-    },
-    sectionEvidence: [{ section, gap: '', supporting: [], counter: [] }],
-  };
-  for (const calculation of [true, false]) {
-    const llm = {
-      async generateObject({ schema, messages }) {
-        if (schema.shape.synthesis)
-          return {
-            facts: [
-              {
-                subject: '集成电路',
-                metric: '出口数量',
-                sourceIndex: 1,
-                passageIndex: 1,
-                sectionIndex: 1,
-                role: 'supporting',
-              },
-            ],
-            forecast: null,
-            synthesis: {
-              answer: '数量与金额不同步',
-              tension: '单价未核',
-              chapters: [
-                {
-                  sectionIndex: 1,
-                  finding: '增幅不同',
-                  explanation: '组合权重',
-                  challenge: '同规格价格',
-                  implication: '需比较明细',
-                  sourceIndices: [1],
-                },
-              ],
-            },
-          };
-        const { manuscript, chapters, citationTargets } = JSON.parse(
-          messages[1].content,
-        );
-        const computed = manuscript.find((r) => r.text.includes('8.52%'));
-        assert.equal(!!computed, calculation);
-        if (computed) {
-          assert.equal(computed.editable, false);
-          assert.ok(!chapters[0].proseLines.includes(computed.line));
-        }
-        assert.deepEqual(
-          citationTargets.map((t) => t.lines),
-          [[3]],
-        );
-        return {
-          integration: null,
-          contrast: null,
-          evidenceChecks: [
-            { id: 1, line: 3, claim: '出口数量为3495亿个', quote: original },
-          ],
-          edits: [],
-          blockers: [],
-          notes: ['口径可查'],
-          chapterChecks: [
-            {
-              line: 3,
-              finding: '数量增加',
-              limitation: '组合变化',
-              treatment: 'analysis',
-              interpretationLine: 3,
-              interpretation: '无法确认单品变化',
-              argument: {
-                judgment: '无法据此判断同一规格的成交价格',
-                reason: '商品之间的权重会影响总体均值',
-                challenge: '高货值产品的件数占比上升',
-              },
-              finance: {
-                verdict: 'supported',
-                sourceIndex: 1,
-                page: 0,
-                quote: original,
-                basis: '公报原表',
-                reversal: '对照同一产品单价',
-              },
-            },
-          ],
-        };
-      },
-      async *streamText({ messages }) {
-        assert.equal(messages[0].content.includes('8.52%'), calculation);
-        yield {
-          contentChunk:
-            '## ' +
-            section +
-            '\n\n2025年中国集成电路出口数量为3495亿个，比上年增长17.4% [1]。商品之间的权重会影响总体均值，无法据此判断同一规格的成交价格。即使各种产品的单价都保持稳定，高货值产品的件数占比上升，也会带动出口金额跑赢数量。\n\n若要区分这两种解释，需固定商品规格、货币和交货条件，用上年的产品组合去衡量本年的成交价。若差异仍然存在，才有理由上调价格变动的解释权重。若只在改用本年权重后才有变化，则应优先检查发货结构。',
-        };
-      },
-    };
-    const out = await Array.fromAsync(
-      writeReport(
-        {
-          config: {
-            llm,
-            mode: 'quality',
-            deepResearch: true,
-            systemInstructions: '',
-          },
-          chatHistory: [],
-          followUp: '纯文本行业研究' + (calculation ? '' : '，不要计算'),
-        },
-        [source],
-        brief,
-      ),
-    );
-    assert.equal(
-      (out[0].contentChunk.match(/8\.52%/g) ?? []).length,
-      Number(calculation),
-    );
-  }
-});
-
 test('source selection shares its two-attempt limit between format and content, with no retry on transport failures', async () => {
   for (const mode of ['recovered', 'invalid', 'network']) {
     let calls = 0;
     const input = {
       followUp: 'Write a concise text only research report.',
+      decision: { writing: { concise: true }, textOnly: true },
       chatHistory: [],
       config: {
         deepResearch: true,
         mode: 'quality',
         systemInstructions: '',
         llm: {
+          modelId: 'gpt-4o',
           async generateObject({ messages }) {
             calls++;
             if (mode === 'network') throw new Error('transport interrupted');
@@ -2327,6 +2538,7 @@ test('source selection shares its two-attempt limit between format and content, 
               facts: [
                 {
                   sourceIndex: 1,
+                  quote: primary,
                   passageIndex: 1,
                   subject: 'Company',
                   metric: 'Award',

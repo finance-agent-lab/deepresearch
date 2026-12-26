@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
-import { saveChat } from '../src/lib/db/saveChat.ts';
+import { chatFiles, saveChat as persist } from '../src/lib/db/saveChat.ts';
 import { chats } from '../src/lib/db/schema.ts';
 import {
   restoreChatFile,
@@ -23,12 +23,13 @@ test('follow-ups persist the current file selection without storage details or d
       ...chat,
       title: '原题',
       createdAt: 'initial',
-      files: [{ fileId: 'old', name: '旧文件.txt' }],
+      files: [{ fileId: 'old', name: '旧文件.txt', contentId: 'old-reading' }],
     })
     .run();
   assert.equal(restoreChatFile(read().files[0]).fileName, '旧文件.txt');
   const pdf = {
     name: '/tmp/图表.pdf',
+    contentId: 'new-reading',
     filePath: 'private',
     contentPath: 'private',
     pdf: {
@@ -44,8 +45,12 @@ test('follow-ups persist the current file selection without storage details or d
     },
     visual: { recognized: 1, skipped: 1, internal: 'private' },
   };
-  saveChat(db, { ...chat, fileIds: ['old', 'new', 'new'] }, (id) =>
-    id === 'new' ? pdf : { name: '旧文件.txt' },
+  saveChat(db, { ...chat, fileIds: ['old', 'new', 'new', 'copy'] }, (id) =>
+    id === 'copy'
+      ? { ...pdf, name: '同一份.pdf' }
+      : id === 'new'
+        ? pdf
+        : { name: '旧文件.txt', contentId: 'old-reading' },
   );
   const { files, title, createdAt } = read();
   assert.equal(title, '原题');
@@ -70,3 +75,7 @@ test('follow-ups persist the current file selection without storage details or d
   );
   assert.deepEqual(read().files, []);
 });
+
+function saveChat(db, { fileIds, ...chat }, read) {
+  persist(db, { ...chat, files: chatFiles(fileIds, read) });
+}

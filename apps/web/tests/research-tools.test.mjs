@@ -34,6 +34,7 @@ test('Responses research history preserves function and output IDs, validates ar
       async create(body) {
         assert.equal(body.model, model);
         assert.equal(body.store, false);
+        assert.deepEqual(body.reasoning, { effort: 'high' });
         assert.equal(body.tools[0].strict, true);
         assert.deepEqual(body.input.slice(2), [
           { ...item, call_id: call.id },

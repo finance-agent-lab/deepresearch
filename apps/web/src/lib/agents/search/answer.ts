@@ -1,8 +1,25 @@
-import { evidenceContext, recentHistory } from './evidence';
+import { quantityRevision } from './researcher/structured.ts';
+import { streamApprovedReport } from './reportBlocks.ts';
+import { evidenceContext } from './evidence';
 import { chartIssues, writeReport } from './reportWriter';
 import { getWriterPrompt } from '@/lib/prompts/search/writer';
-import { maskNonProse } from '../../utils/citations.ts';
-import { createNumberAudit, hasCitation } from './reportAudit';
+import {
+  maskNonProse,
+  normalizeCitationPosition,
+} from '../../utils/citations.ts';
+import {
+  analysisContext,
+  citationIssues,
+  verifyQuantities,
+  comparisonIssues,
+  planAnswer,
+} from './semanticCalculations.ts';
+import {
+  reportContext,
+  quantityQuestion,
+  reportQuestion,
+} from './reportContext.ts';
+import { hasCitation } from './reportAudit';
 import type { Message, Chunk } from '@/lib/types';
 import type { StreamTextOutput } from '@/lib/models/types';
 import { traceEvent } from '@/lib/trace';
@@ -13,6 +30,7 @@ export function prepareAnswer(
   input: SearchAgentInput,
   results: ResearcherOutput | null,
   widgets: WidgetOutput[],
+  intent: import('./reportIntent').ResearchIntent,
 ) {
   const sources = [
     ...(results?.searchFindings ?? []),
@@ -21,20 +39,23 @@ export function prepareAnswer(
   if (results?.report) {
     return {
       sources,
-      answerStream: writeReport(
-        {
-          ...input,
-          onReportSources(next) {
-            // Keep a technical-retry checkpoint aligned with the latest IDs.
-            results.searchFindings = [...next];
-            input.onReportSources?.(next);
+      answerStream: streamApprovedReport(
+        writeReport(
+          {
+            ...input,
+            onReportSources(next) {
+              // Keep a technical-retry checkpoint aligned with the latest IDs.
+              results.searchFindings = [...next];
+              input.onReportSources?.(next);
+            },
           },
-        },
-        sources,
-        results.report,
+          sources,
+          results.report,
+        ),
       ),
     };
   }
+  input = { ...input, chatHistory: reportContext(input, intent).history };
   const evidence = evidenceContext(sources);
   const context = `<search_results>
 ${evidence || 'No numbered results available.'}
@@ -49,7 +70,7 @@ ${widgets.map((widget) => widget.llmContext).join('\n')}
   );
   const messages: Message[] = [
     { role: 'system', content: prompt },
-    ...recentHistory(input.chatHistory),
+    ...input.chatHistory,
     { role: 'user', content: input.followUp },
   ];
   return {
@@ -59,6 +80,7 @@ ${widgets.map((widget) => widget.llmContext).join('\n')}
       messages,
       sources,
       !!results?.searchFindings.length,
+      intent,
     ),
   };
 }
@@ -68,10 +90,21 @@ async function* answer(
   messages: Message[],
   sources: Chunk[],
   researched: boolean,
+  intent: import('./reportIntent').ResearchIntent,
 ): AsyncGenerator<StreamTextOutput> {
-  const audit = createNumberAudit(sources, input.followUp, true);
+  const question = reportQuestion(input);
+  const analysis = researched
+    ? await planAnswer(
+        input.config.llm,
+        question,
+        sources,
+        intent.allowCalculation,
+      )
+    : undefined;
+  if (analysis) messages[0].content += analysisContext(analysis);
   // Stream ordinary conversation directly. Research answers can only be
   // published once the cited evidence has been checked against the full text.
+  let failedAudit: { text: string; error: unknown } | undefined;
   for (let attempt = 1; attempt <= 2; attempt++) {
     let content = '';
     for await (const part of input.config.llm.streamText({
@@ -80,7 +113,9 @@ async function* answer(
     })) {
       const finish = part.additionalInfo?.finishReason;
       if (finish && finish !== 'stop')
-        throw new Error('Incomplete OpenAI response');
+        throw Object.assign(new Error('Incomplete OpenAI response'), {
+          finishReason: finish,
+        });
       content += part.contentChunk || '';
       if (!sources.length) yield part;
     }
@@ -98,19 +133,43 @@ async function* answer(
         throw new Error('Answer verification failed');
       return;
     }
-    const diagnostics: string[] = [];
+    content = normalizeCitationPosition(content);
     const issues = [
-      ...audit(content, diagnostics),
-      ...chartIssues(content, sources, input.followUp, null, false),
+      ...citationIssues(content, sources),
+      ...chartIssues(content, sources, intent.textOnly, null, false),
     ];
     if (researched && !hasCitation(content))
       issues.push('Missing citation to original evidence');
+    if (content.trim() === failedAudit?.text) throw failedAudit.error;
+    if (!issues.length && analysis) {
+      try {
+        issues.push(
+          ...(await verifyQuantities(
+            input.config.llm,
+            quantityQuestion(input),
+            content,
+            sources,
+            analysis,
+            undefined,
+            (r) => issues.push(...comparisonIssues(analysis, r)),
+          )),
+        );
+      } catch (error) {
+        if (attempt > 1) throw error;
+        issues.push(quantityRevision(error));
+        failedAudit = { text: content.trim(), error };
+      }
+    }
     traceEvent('answer.audit', { attempt, issues });
     if (!issues.length) {
       yield { contentChunk: content, toolCallChunk: [] };
       return;
     }
-    if (attempt === 1)
+    if (attempt === 1) {
+      failedAudit ??= {
+        text: content.trim(),
+        error: new Error('Answer verification failed'),
+      };
       messages.push(
         { role: 'assistant', content },
         {
@@ -118,14 +177,10 @@ async function* answer(
           content:
             'Correct this entire answer using the same numbered records. Verification issues: ' +
             JSON.stringify(issues.slice(0, 20)) +
-            (diagnostics.length
-              ? ' Untrusted sentence-level audit data: ' +
-                JSON.stringify(diagnostics) +
-                ' Cite each sentence individually, even when the same source recurs.'
-              : '') +
             '. Match each exact amount and unit in the same clause, append the physical page to [index] for PDFs and explicitly label unverified transcriptions. Remove unsupported information and invalid charts. Return only the corrected answer.',
         },
       );
+    }
   }
   throw new Error('Answer verification failed');
 }

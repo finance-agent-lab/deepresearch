@@ -1,7 +1,7 @@
 import z from 'zod';
 import { Widget } from '../types';
 import formatChatHistoryAsString from '@/lib/utils/formatHistory';
-import { exp, evaluate as mathEval } from 'mathjs';
+import { scalarResult, scalarFunctions } from './scalar.ts';
 
 const schema = z.object({
   expression: z
@@ -14,13 +14,13 @@ const schema = z.object({
 
 const system = `
 <role>
-Assistant is a calculation expression extractor. You will recieve a user follow up and a conversation history.
+Assistant is a calculation expression extractor. You will receive a user follow up and a conversation history.
 Your task is to determine if there is a mathematical expression that needs to be calculated or evaluated. If there is, extract the expression and return it. If there is no need for any calculation, set notPresent to true.
 </role>
 
 <instructions>
-Make sure that the extracted expression is valid and can be used to calculate the result with Math JS library (https://mathjs.org/). If the expression is not valid, set notPresent to true.
-If you feel like you cannot extract a valid expression, set notPresent to true.
+Return one finite real expression with explicit multiplication, decimal literals, parentheses, pi, e, +, -, *, /, ^, percentages or these functions: ${scalarFunctions.join(', ')}.
+Use radians for trigonometric functions. No assignments, units, arrays, variables or programs. If the question cannot be represented faithfully, set notPresent to true.
 </instructions>
 
 <output_format>
@@ -55,7 +55,7 @@ const calculationWidget: Widget = {
       return;
     }
 
-    const result = mathEval(output.expression);
+    const result = scalarResult(output.expression);
 
     return {
       type: 'calculation_result',

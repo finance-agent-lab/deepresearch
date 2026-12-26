@@ -213,6 +213,13 @@ export function createReportWorkspace(groups: readonly Lines[]) {
     id,
     readReport,
     readGroup,
+    invalidate() {
+      check(status === 'running' && pending === 'draft');
+      parts.length = 0;
+      write('report.md', '');
+      note('## 补查取得新原文，旧稿及其计算已撤回，重新审核全部章节。');
+      checkpoint();
+    },
     readReview: () => finalReview ?? read('review.md'),
     record(
       group: number,

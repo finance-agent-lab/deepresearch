@@ -7,6 +7,8 @@ import { useChat } from '@/lib/hooks/useChat';
 import {
   acceptedFiles,
   inspectBatch,
+  attachmentSelection,
+  type UploadedFile,
   uploadForm,
   uploadPdfNote,
   uploadResult,
@@ -43,6 +45,8 @@ function AttachmentDialog({ close }: { close: () => void }) {
   const request = useRef<AbortController | null>(null);
   const [available, setAvailable] = useState<boolean | null>(null);
   const [selected, setSelected] = useState<File[]>([]);
+  const [pending, setPending] = useState<UploadedFile[]>([]);
+  const pendingSelection = attachmentSelection(files, pending);
   const [consent, setConsent] = useState(false);
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState('');
@@ -71,6 +75,26 @@ function AttachmentDialog({ close }: { close: () => void }) {
     setResult('');
   };
 
+  const include = (batch: UploadedFile[]) => {
+    const { files: merged, excess } = attachmentSelection(files, batch);
+    if (excess) {
+      // A successful vision result must remain usable without a second
+      // upload and another model call while the user frees a slot.
+      setPending(batch);
+      return;
+    }
+    const added = merged.length - files.length;
+    const repeated = batch.length - added;
+    setFiles(merged);
+    setPending([]);
+    setResult(
+      '已添加 ' +
+        added +
+        ' 个附件。' +
+        (repeated ? '已合并 ' + repeated + ' 个重复附件。' : ''),
+    );
+  };
+
   const upload = async () => {
     if (request.current) return;
     const controller = new AbortController();
@@ -86,9 +110,8 @@ function AttachmentDialog({ close }: { close: () => void }) {
       });
       const batch = await uploadResult(response, selected);
       if (controller.signal.aborted) return;
-      setFiles([...files, ...batch.files]);
+      include(batch.files);
       setSelected([]);
-      setResult(`已添加 ${batch.files.length} 个附件。`);
       if (batch.failures.length)
         setFailure(`以下文件未添加。
 ${batch.failures.join('\n')}`);
@@ -125,9 +148,9 @@ ${batch.failures.join('\n')}`);
           <p className="mt-1 text-xs leading-5 text-black/60 dark:text-white/60">
             PDF、DOCX、TXT、PNG、JPEG、WebP
             <br />
-            每批最多 8 个，共 64 MiB。单张图片最多 12 MiB。
+            每次研究最多 8 个不同附件。每批共 64 MiB，单张图片最多 12 MiB。
             <br />
-            研究时，系统会把与问题相关的附件原文片段发送给 OpenAI 核对。
+            研究时，所选附件的完整正文和识别结果可能分批发送给 OpenAI。
           </p>
           <input
             ref={picker}
@@ -144,7 +167,7 @@ ${batch.failures.join('\n')}`);
           />
           <button
             type="button"
-            disabled={busy}
+            disabled={busy || !!pending.length}
             onClick={() => picker.current?.click()}
             className="mt-4 flex w-full items-center justify-center gap-1 rounded-xl border border-dashed border-sky-500/60 py-3 text-sky-700 dark:text-sky-400 disabled:opacity-50"
           >
@@ -178,7 +201,43 @@ ${batch.failures.join('\n')}`);
               ))}
             </ul>
           )}
-          {(!selected.length || supportsVision) && (
+          {pending.length > 0 && (
+            <div className="mt-3">
+              <p role="status" className="text-sm">
+                {pendingSelection.excess
+                  ? '本批已上传，请移除 ' +
+                    pendingSelection.excess +
+                    ' 个附件后加入对话。'
+                  : '本批已上传，可加入对话。'}
+              </p>
+              <ul
+                aria-label="已上传，待加入对话"
+                className="mt-2 max-h-36 overflow-y-auto"
+              >
+                {pending.map((file, i) => (
+                  <li key={file.fileId} className="flex items-center gap-2">
+                    <span
+                      className="min-w-0 flex-1 truncate"
+                      title={file.fileName}
+                    >
+                      {file.fileName}
+                    </span>
+                    <button
+                      type="button"
+                      className="p-2"
+                      aria-label={'移除待加入文件 ' + file.fileName}
+                      onClick={() =>
+                        setPending(pending.filter((_, index) => index !== i))
+                      }
+                    >
+                      <X size={14} />
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+          {!pending.length && (!selected.length || supportsVision) && (
             <label className="mt-4 flex gap-2 rounded-xl bg-light-secondary dark:bg-dark-secondary p-3">
               <input
                 type="checkbox"
@@ -267,19 +326,36 @@ ${batch.failures.join('\n')}`);
             </div>
           )}
           <div className="mt-4 flex justify-end gap-3">
-            {selected.length > 0 && (
+            {(selected.length > 0 || pending.length > 0) && (
               <button type="button" className="px-2" onClick={close}>
-                {busy ? '停止等待' : '取消'}
+                {busy ? '停止等待' : pending.length ? '放弃本批' : '取消'}
               </button>
             )}
             <button
               type="button"
               className="flex items-center gap-2 rounded-lg bg-sky-600 px-4 py-2 text-white disabled:opacity-50"
-              disabled={busy || !!error || (hasImages && !vision)}
-              onClick={selected.length ? upload : close}
+              disabled={
+                busy ||
+                !!error ||
+                (hasImages && !vision) ||
+                !!pendingSelection.excess
+              }
+              onClick={
+                pending.length
+                  ? () => include(pending)
+                  : selected.length
+                    ? upload
+                    : close
+              }
             >
               {busy && <LoaderCircle size={16} className="animate-spin" />}
-              {!selected.length ? '完成' : vision ? '上传并识别' : '上传'}
+              {pending.length
+                ? '加入对话'
+                : !selected.length
+                  ? '完成'
+                  : vision
+                    ? '上传并识别'
+                    : '上传'}
             </button>
           </div>
         </DialogPanel>

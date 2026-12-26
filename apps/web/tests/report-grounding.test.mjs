@@ -299,7 +299,10 @@ test('a second material observation on one page needs its own matching claim and
     );
   }
   const same = '甲公司已完成交付[1]。';
-  assert.equal(citationReview(same + same, records).targets.length, 1);
+  assert.deepEqual(
+    citationReview(same + same, records).targets.map((t) => t.focus.sentence),
+    [1, 2],
+  );
   const local = citationReview('甲公司已完成交付[1]，甲公司已通过验收[2]。', [
     excerpt(delivery),
     excerpt(acceptance),
@@ -335,5 +338,8 @@ test('focus follows each research observation, without spending a target on an i
     quote: '西区的观测未完成。',
   };
   assert.deepEqual(audit.verify([check, second]), []);
-  assert.ok(audit.verify([check, { ...check, id: 2 }]).length);
+  assert.match(
+    audit.verify([check, { ...check, id: 2 }]).join(' '),
+    /sentence 2 only.*@c/,
+  );
 });

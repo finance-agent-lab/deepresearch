@@ -228,6 +228,11 @@ export async function withTrace(
     const finish = (error?: unknown) => {
       if (run.closed) return;
       const blocks = session.getAllBlocks();
+      // Batched patches replace the original source block. Resolve the final
+      // citations from the same snapshot as the saved text, including sources
+      // added by later chapters. /api/search sends searchResults directly.
+      const sourceBlocks = blocks.filter((b) => b.type === 'source');
+      if (sourceBlocks.length) sources = sourceBlocks.flatMap((b) => b.data);
       const text =
         blocks
           .flatMap((b) => (b.type === 'text' ? [b.data] : []))

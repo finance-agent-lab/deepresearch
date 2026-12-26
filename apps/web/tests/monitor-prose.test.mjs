@@ -126,14 +126,14 @@ test('compare measured runs by date, excluding missing and older protocols from 
   assert.equal(summarize([]).ok, false);
   const result = summarize([
     last,
-    { id: 'old', status: 'legacy', startedAt: '2026-01-02' },
+    { id: 'old', status: 'unavailable', startedAt: '2026-01-02' },
     first,
     { id: 'unknown', status: 'unavailable' },
   ]);
   assert.equal(result.ok, false);
   assert.equal(result.totals.chapters, 6);
   assert.equal(result.totals.analyzed, 3);
-  assert.equal(result.totals.legacy, 1);
+  assert.equal(result.totals.unavailable, 2);
   assert.deepEqual(result.runs[2].change, {
     from: 'a',
     analyzed: -1,

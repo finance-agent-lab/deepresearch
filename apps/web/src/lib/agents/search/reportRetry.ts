@@ -50,6 +50,7 @@ export function rememberInterrupted(
   // A content rejection needs fresh research. Only a technical failure
   // before publication may reuse the unchanged, private writing inputs.
   if (
+    !('status' in error && error.status === 524) &&
     !['APIConnectionError', 'APIConnectionTimeoutError'].some(
       (name) => error.name === name || error.constructor.name === name,
     )

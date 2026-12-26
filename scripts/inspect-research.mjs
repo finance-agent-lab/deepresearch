@@ -1,4 +1,33 @@
-import { causalFindings } from '../apps/web/src/lib/agents/search/reportCausality.ts';
+import { reportLength } from '../apps/web/src/lib/agents/search/reportBlocks.ts';
+import {
+  intentSchema,
+  intentIssue,
+} from '../apps/web/src/lib/agents/search/reportIntent.ts';
+import {
+  replayAnalysis,
+  quantityDigest,
+  quantityIssue,
+  citationIssues,
+  comparisonCoverage,
+  comparisonIssues,
+} from '../apps/web/src/lib/agents/search/semanticCalculations.ts';
+import { replayComparisons } from '../apps/web/src/lib/agents/search/reportComparisonReview.ts';
+import { addObjection } from '../apps/web/src/lib/agents/search/reportQuestions.ts';
+import { replayCounters } from '../apps/web/src/lib/agents/search/reportCounterScope.ts';
+import {
+  depthIndicators,
+  located,
+  locatedCounter,
+  resolvedQuestions,
+} from './research-depth.mjs';
+import { sectionRole } from '../apps/web/src/lib/agents/search/requestScope.ts';
+import {
+  assignedTasks,
+  taskAnswerIssue,
+  taskRecordIssue,
+} from '../apps/web/src/lib/agents/search/reportTasks.ts';
+import { challengeEvidencePlan } from '../apps/web/src/lib/agents/search/reportChallengeEvidence.ts';
+import { replayChallenges, verifyLogic } from '../apps/web/src/lib/agents/search/reportLogicScope.ts';
 import { verifyInferences } from '../apps/web/src/lib/agents/search/reportInferenceScope.ts';
 import {
   auditProse,
@@ -12,15 +41,6 @@ import {
   evidenceChecks,
 } from '../apps/web/src/lib/agents/search/reportGrounding.ts';
 import {
-  financialResearch,
-  currentSeries,
-} from '../apps/web/src/lib/agents/search/financialResearch.ts';
-import {
-  cashComparisons,
-  cashReversals,
-  missingComparison,
-  sectorBases,
-  baselineIssues,
   checkFinancialLine,
   financialCheck,
   invalidSource,
@@ -38,10 +58,10 @@ import {
   replaceCitations,
 } from '../apps/web/src/lib/utils/citations.ts';
 import { reportMarkdown } from '../apps/web/src/lib/utils/reportMarkdown.ts';
+import { reportDigest } from '../apps/web/src/lib/utils/reportIntegrity.ts';
 import { sourceReference } from '../apps/web/src/lib/utils/answerMarkdown.ts';
 import { evidencePassages } from '../apps/web/src/lib/utils/pdfEvidence.ts';
 import {
-  createNumberAudit,
   outlineIssues,
   titleKey,
 } from '../apps/web/src/lib/agents/search/reportAudit.ts';
@@ -102,8 +122,17 @@ const searchSummary = ({ round, name, results }) => ({
 const stages = new Map([
   ['report.research.start', '规划'],
   ['report.plan', '规划'],
+  ['report.agenda', '研究范围复核'],
   ['report.search.start', '检索'],
+  ['report.windows.batch', '原文分块阅读'],
+  ['report.windows.split', '原文拆批'],
+  ['report.windows.capacity', '关键原文容量检查'],
+  ['report.logic.counters', '反证处置独立复核'],
+  ['report.logic.targets', '质疑对象复核'],
   ['report.gaps.start', '证据覆盖'],
+  ['report.observations', '引文与问题逐项核对'],
+  ['report.comparison.read', '正文数值归属复核'],
+  ['report.citations.read', '逐项引文复核'],
   ['report.review.start', '写前分析'],
   ['report.figures.start', '图表'],
   ['report.group.start', '分组写作'],
@@ -114,6 +143,65 @@ const stages = new Map([
   ['report.final_review', '终审'],
   ['report.writer.end', '发布'],
 ]);
+
+// Structured checks can fail after a normal provider stop. Never put arbitrary
+// stage names, validation feedback or provider errors in monitor output.
+const checkStages = new Map([
+  ['classification', '分类'],
+  ['research.intent', '意图识别'],
+  ['answer.analysis', '回答分析'],
+  ['report.plan', '规划'],
+  ['report.agenda', '研究范围复核'],
+  ['report.readWindows', '证据选段'],
+  ['report.gaps', '证据覆盖'],
+  ['report.observations', '引文与问题逐项核对'],
+  ['report.comparison.read', '正文数值归属复核'],
+  ['report.citations.read', '逐项引文复核'],
+  ['report.gaps.quote', '引文核对'],
+  ['report.reassess', '证据复核'],
+  ['report.confirmReadings', '原始数据复核'],
+  ['report.reconsider', '计算复核'],
+  ['report.forecastBase', '预测基数'],
+  ['report.review', '写前分析'],
+  ['report.figures', '图表'],
+  ['report.figureReadings', '图表复核'],
+  ['report.quantities', '数量核验'],
+  ['report.inference', '推论核验'],
+  ['report.logic.read', '逐句提取命题'],
+  ['report.logic.test', '独立判断证据方向'],
+  ['report.logic.isolate', '隔离复核命题'],
+  ['report.logic.counters', '反证处置独立复核'],
+  ['report.logic.targets', '质疑对象复核'],
+  ['report.editor', '全文审稿'],
+  ['report.editor.corrections', '局部修订'],
+]);
+const isCount = (n) => Number.isSafeInteger(n) && n >= 0;
+
+function recordModelResult(model, name, { response, usage }) {
+  const reason =
+    response?.finishReason ?? response?.additionalInfo?.finishReason;
+  if (name === 'model.error') model.errors++;
+  if (reason === 'length' || reason === 'max_output_tokens') model.length++;
+  else if (!nonempty(reason)) model.missing++;
+  else if (name === 'model.response' && reason === 'stop') model.stop++;
+  else if (name === 'model.response' && reason === 'tool_calls')
+    model.toolCalls++;
+  else model.other++;
+
+  // The largest prompt and completion need not belong to the same call.
+  const input = usage?.prompt_tokens;
+  const output = usage?.completion_tokens;
+  const peak = (field, n) => {
+    if (isCount(n)) model[field] = Math.max(model[field] ?? 0, n);
+  };
+  peak('maxPromptTokens', input);
+  peak('maxCompletionTokens', output);
+  peak(
+    'maxTotalTokens',
+    usage?.total_tokens ??
+      (isCount(input) && isCount(output) ? input + output : undefined),
+  );
+}
 
 function pipelineCounters() {
   const queries = new Set();
@@ -131,7 +219,18 @@ function pipelineCounters() {
     groupsSaved: 0,
     modelRetries: 0,
   };
-  let stage, budget, partial;
+  let stage, budget, partial, capacity, omittedWindows, previousLimit;
+  const pending = new Set();
+  const model = {
+    stop: 0,
+    toolCalls: 0,
+    length: 0,
+    missing: 0,
+    other: 0,
+    errors: 0,
+  };
+  const invalidOutputs = {};
+  const outputLimits = {};
   const reads = {
     attempts: 0,
     cached: 0,
@@ -145,13 +244,39 @@ function pipelineCounters() {
   return {
     record(name, data) {
       stage = stages.get(name) ?? stage;
+      const limit = previousLimit;
+      previousLimit = undefined;
+      // Vision uses its own status protocol and never reports a finish reason.
       if (
+        name === 'model.request' &&
+        data.kind !== 'vision' &&
+        isCount(data.callId)
+      )
+        pending.add(data.callId);
+      else if (
+        (name === 'model.response' || name === 'model.error') &&
+        data.kind !== 'vision'
+      ) {
+        pending.delete(data.callId);
+        recordModelResult(model, name, data);
+      } else if (
+        name === 'research.invalid_output' ||
+        name === 'research.output_limit'
+      ) {
+        const key = checkStages.has(data.stage) ? data.stage : 'other';
+        stage = checkStages.get(key) ?? stage ?? '其他核验';
+        // The same failed attempt can emit both events in sequence.
+        if (name === 'research.output_limit') {
+          previousLimit = { key, attempt: data.attempt };
+          outputLimits[key] = (outputLimits[key] ?? 0) + 1;
+        } else if (limit?.key !== key || limit?.attempt !== data.attempt)
+          invalidOutputs[key] = (invalidOutputs[key] ?? 0) + 1;
+      } else if (
         name === 'report.plan' &&
         Array.isArray(data.plan?.design?.chapters)
       ) {
-        planned = data.plan.design.chapters.flatMap((chapter, i) =>
-          nonempty(chapter?.query) &&
-          !isFormatSection(data.plan.sections?.[i] ?? '')
+        planned = data.plan.design.chapters.flatMap((chapter) =>
+          nonempty(chapter?.query)
             ? [keyOf(chapter.query)]
             : [],
         );
@@ -177,9 +302,12 @@ function pipelineCounters() {
         if (data.storageLimit) reads.notRetained++;
       } else if (name === 'search.reread') reads.reread++;
       else if (name === 'report.followup.unavailable') reads.unavailable++;
-      else if (name === 'report.followup' && Array.isArray(data.selected))
+      else if (name === 'report.followup' && Array.isArray(data.selected)) {
         reads.added += data.selected.length;
-      else if (
+        if (data.reason === 'source_context')
+          counts.writerRestoredContext =
+            (counts.writerRestoredContext ?? 0) + data.selected.length;
+      } else if (
         name === 'report.context' &&
         ['draft', 'editor', 'correction'].includes(data.stage) &&
         Number.isSafeInteger(data.full) &&
@@ -191,28 +319,170 @@ function pipelineCounters() {
         row.calls++;
         row.full += data.full;
         row.used += data.used;
+      } else if (
+        name === 'report.context.budget' &&
+        Number.isSafeInteger(data.windowTokens)
+      ) {
+        capacity = { windowTokens: data.windowTokens };
+        for (const field of [
+          'maxOutput',
+          'promptTokens',
+          'outputReserve',
+          'reviewReserve',
+          'evidenceTokens',
+          'totalEvidenceTokens',
+        ]) {
+          if (Number.isSafeInteger(data[field])) capacity[field] = data[field];
+        }
+      } else if (name === 'report.windows.split') {
+        if (data.reason === 'input' || data.reason === 'output') {
+          counts.windowSplits = (counts.windowSplits ?? 0) + 1;
+          if (data.axis === 'needs') counts.needSplits = (counts.needSplits ?? 0) + 1;
+        }
+      } else if (name === 'report.windows' && isCount(data.carriedDecisive)) {
+        counts.carriedDecisive = data.carriedDecisive;
+        if (isCount(data.decisiveContext)) counts.decisiveContext = data.decisiveContext;
+        else delete counts.decisiveContext;
+      } else if (name === 'report.review.batch' && data.cached === false &&
+          isCount(data.sourceContext?.passages) && isCount(data.sourceContext?.neighbors) &&
+          isCount(data.sourceContext?.open) && data.sourceContext.open <= data.sourceContext.passages) {
+        counts.linkedBatches = (counts.linkedBatches ?? 0) + 1;
+        counts.linkedNeighbors = (counts.linkedNeighbors ?? 0) + data.sourceContext.neighbors;
+        counts.openBoundaries = (counts.openBoundaries ?? 0) + data.sourceContext.open;
+      } else if (name === 'report.observations' && isCount(data.mismatches)) {
+        counts.observationMismatches = (counts.observationMismatches ?? 0) + data.mismatches;
+      } else if (name === 'report.gaps' || name === 'report.writer.start') {
+        const current = name === 'report.gaps' ? data : data.brief;
+        if (name === 'report.writer.start') delete counts.incompleteWriterContext;
+        if (Array.isArray(current?.taskEvidence)) {
+          counts.requestedTasks = current.taskEvidence.length;
+          counts.taskGaps = current.taskEvidence.filter((row) => nonempty(row?.gap)).length;
+        }
+        if (Array.isArray(current?.challengeEvidence)) {
+          counts.requestedChallenges = current.challengeEvidence.length;
+          counts.challengeGaps = current.challengeEvidence.filter((row) => nonempty(row?.gap)).length;
+        }
       } else if (name === 'report.evidence.budget') {
+        for (const field of ['originalCharacters', 'retainedCharacters', 'reservedCharacters'])
+          if (isCount(data[field])) counts[field] = data[field];
+        if (capacity && Number.isSafeInteger(data.estimatedTokens))
+          capacity.selectedTokens = data.estimatedTokens;
         // Each round replaces the last selection, never add them together.
         if (Array.isArray(data.reduced)) budget = data.reduced.length;
+        omittedWindows = isCount(data.omittedWindows)
+          ? data.omittedWindows
+          : undefined;
       } else if (name === 'report.evidence' && Array.isArray(data.selected)) {
         partial = data.selected.filter(
           (s) => s.metadata?.pdfPartial === true,
         ).length;
+        const pdf = new Map();
+        for (const { metadata: m } of data.selected) {
+          if (!m?.pdfCoverage) continue;
+          pdf.set(m.fileId ?? m.url ?? m.revision ?? pdf.size, m.pdfCoverage);
+        }
+        if (pdf.size) {
+          // No file names, URLs or verbatim observations in progress output.
+          counts.incompletePdfs = pdf.size;
+          counts.partialPages = [...pdf.values()].filter((p) =>
+            isCount(p.partialPage),
+          ).length;
+          counts.unscannedPages = [...pdf.values()].reduce((n, p) =>
+            n + (isCount(p.totalPages) && isCount(p.scannedPages)
+              ? Math.max(0, p.totalPages - p.scannedPages)
+              : 0), 0);
+        }
+      } else if (name === 'report.revisit' && Array.isArray(data.missingContext)) {
+        counts.missingContext = data.missingContext.length;
+        counts.restoredContext = isCount(data.restored) ? data.restored : 0;
+        if (isCount(data.remaining)) counts.windowsAfterRevisit = data.remaining;
+      } else if (name === 'report.context.unresolved' && Array.isArray(data.missing)) {
+        counts.unresolvedContext = data.missing.length;
+      } else if (name === 'report.context.resolved') {
+        counts.unresolvedContext = 0;
+      } else if (
+        name === 'report.writer.incomplete_context' &&
+        isCount(data.affectedFacts) &&
+        isCount(data.affectedPoints) &&
+        typeof data.incompleteBase === 'boolean'
+      ) {
+        counts.incompleteWriterContext = {
+          facts: data.affectedFacts,
+          points: data.affectedPoints,
+          forecast: data.incompleteBase,
+        };
+      } else if (
+        name === 'report.calculations.incomplete_context' &&
+        isCount(data.affectedInputs) &&
+        isCount(data.affectedResults) &&
+        isCount(data.retainedSteps)
+      ) {
+        counts.incompleteCalculationRounds =
+          (counts.incompleteCalculationRounds ?? 0) + 1;
+        counts.lastIncompleteCalculation = {
+          inputs: data.affectedInputs,
+          results: data.affectedResults,
+          remaining: data.retainedSteps,
+        };
       } else if (name === 'report.draft.end') {
         counts.draftResponses++;
         if (data.truncated === true) counts.lengthStops++;
+        if (data.unfinished)
+          counts.unfinishedCuts = (counts.unfinishedCuts ?? 0) + 1;
+        if (isCount(data.attempt) && data.attempt > 0) {
+          counts.continuations ??= 0;
+          if (data.attempt > 1) counts.continuations++;
+        }
         if (data.overlap > 0) counts.continuationOverlaps++;
+      } else if (name === 'report.draft.invalid_join') {
+        counts.invalidJoins = (counts.invalidJoins ?? 0) + 1;
+      } else if (name === 'report.citations.positioned') {
+        counts.citationsPositioned = (counts.citationsPositioned ?? 0) + 1;
+      } else if (name === 'report.draft.context_exhausted') {
+        counts.contextExhausted = (counts.contextExhausted ?? 0) + 1;
+      } else if (
+        name === 'report.draft.incomplete' ||
+        name === 'report.draft.error'
+      ) {
+        counts.draftFailures = (counts.draftFailures ?? 0) + 1;
+      } else if (name === 'report.writing.schedule' &&
+        Array.isArray(data.blocks) && data.blocks.every(isCount)) {
+        counts.plannedBlocks = data.blocks.reduce((total, n) => total + n, 0);
+      } else if (name === 'report.publish' && isCount(data.characters) && isCount(data.blocks)) {
+        counts.publishedCharacters = data.characters;
+        counts.publishedBlocks = data.blocks;
+        if (data.version === 1) {
+          counts.consumedBlocks = 0;
+          counts.consumedCharacters = 0;
+          counts.publicationEnded = false;
+        }
+      } else if (name === 'report.publish.block' && counts.consumedBlocks !== undefined) {
+        if (data.block === counts.consumedBlocks + 1 && data.start === counts.consumedCharacters &&
+            isCount(data.end) && data.end > data.start && data.end <= counts.publishedCharacters) {
+          counts.consumedBlocks++;
+          counts.consumedCharacters = data.end;
+        }
+      } else if (name === 'report.publish.end' && counts.consumedBlocks !== undefined) {
+        counts.publicationEnded = counts.consumedBlocks === counts.publishedBlocks &&
+          counts.consumedCharacters === counts.publishedCharacters &&
+          data.blocks === counts.consumedBlocks && data.characters === counts.consumedCharacters;
       } else if (name === 'report.group.end') counts.groupsSaved++;
       else if (name === 'report.audit' && data.rewrite) counts.rewrites++;
       else if (name === 'model.retry') counts.modelRetries++;
     },
     result() {
-      return stage
+      const tracked = pending.size || Object.values(model).some(Boolean);
+      return stage || tracked
         ? {
-            stage,
+            stage: stage ?? '模型调用',
             ...counts,
+            ...(tracked && { model: { ...model, unanswered: pending.size } }),
+            ...(Object.keys(invalidOutputs).length && { invalidOutputs }),
+            ...(Object.keys(outputLimits).length && { outputLimits }),
+            ...(omittedWindows !== undefined && { omittedWindows }),
             ...(Object.values(reads).some(Boolean) && { reads }),
             ...(Object.keys(context).length && { context }),
+            ...(capacity && { capacity }),
             compressed: budget,
             partialDocuments: partial,
             ...(dispatched.size && planned.length
@@ -228,6 +498,98 @@ function pipelineCounters() {
   };
 }
 
+export function pipelineSummary(p) {
+  if (!p) return [];
+  const lines = [];
+  const m = p.model;
+  if (m) {
+    lines.push(
+      `模型正常停止 ${m.stop} 次，工具调用 ${m.toolCalls} 次，触及输出上限 ${m.length} 次，缺少终止原因 ${m.missing} 次，其他结果 ${m.other} 次，尚无结果 ${m.unanswered} 次。其中报错 ${m.errors} 次。`,
+      `单次调用峰值（token）　输入 ${m.maxPromptTokens ?? '未记录'}，输出 ${m.maxCompletionTokens ?? '未记录'}，输入与输出合计 ${m.maxTotalTokens ?? '未记录'}。`,
+    );
+  }
+  for (const [label, rows] of [
+    ['结构化输出达到上限', p.outputLimits],
+    ['结构化核验未通过', p.invalidOutputs],
+  ]) {
+    if (rows)
+      lines.push(
+        label +
+          '　' +
+          Object.entries(rows)
+            .map(([key, n]) => `${checkStages.get(key) ?? '其他'} ${n} 次`)
+            .join('，') +
+          '。',
+      );
+  }
+  if (p.omittedWindows !== undefined)
+    lines.push(`末轮证据初选省略 ${p.omittedWindows} 个窗口。`);
+  if (p.windowSplits)
+    lines.push(`原文阅读因输入或输出上限另行拆批 ${p.windowSplits} 次。`);
+  if (p.decisiveContext)
+    lines.push(`最近一次选材为关键引文保留了 ${p.decisiveContext} 个上下文窗口，涵盖相连的原句、数据行或表头。`);
+  if (p.carriedDecisive)
+    lines.push(`最近一次选材另保留了此前关键证据及相关上下文所在的 ${p.carriedDecisive} 个窗口。`);
+  if (p.linkedBatches)
+    lines.push(`独立审稿有 ${p.linkedBatches} 批记录了原文接缝，共附带 ${p.linkedNeighbors} 条邻文，${p.openBoundaries} 处原文仍有未补齐的边界。按批累计，跨批可能重复，不含缓存复用。`);
+  if (p.requestedTasks)
+    lines.push(`最近一次取证复核逐项检查了 ${p.requestedTasks} 个用户问题，其中 ${p.taskGaps} 项仍有证据缺口。`);
+  if (p.requestedChallenges)
+    lines.push(`用户提出的 ${p.requestedChallenges} 项质疑中，${p.challengeGaps} 项仍有证据缺口。`);
+  if (p.observationMismatches)
+    lines.push(`独立复核累计发现 ${p.observationMismatches} 次引文与问题不匹配，包含重审时发现的情形。`);
+  if (p.needSplits)
+    lines.push(`原文阅读时按完整问题另分了 ${p.needSplits} 次批，以保留限定条件。`);
+  if ([p.originalCharacters, p.retainedCharacters, p.reservedCharacters].every(isCount))
+    lines.push(
+      `末轮初选按 UTF-16 单元计，解析原文 ${p.originalCharacters}，本轮入选 ${p.retainedCharacters}，供后续补查 ${p.reservedCharacters}。`,
+    );
+  if (isCount(p.plannedBlocks))
+    lines.push(`本轮计划写作 ${p.plannedBlocks} 块，正文通过终审后另按 Markdown 边界分块发送。`);
+  if (isCount(p.publishedBlocks))
+    lines.push(`送出前按原序拼回核对了 ${p.publishedBlocks} 块，共 ${p.publishedCharacters} 个 UTF-16 单元。`);
+  if (isCount(p.consumedBlocks))
+    lines.push(`服务端接收程序已按序处理 ${p.consumedBlocks} 块，共 ${p.consumedCharacters} 个 UTF-16 单元。${p.publicationEnded ? '发送循环已结束。' : '尚未记录完整的发送结束事件。'}`);
+  if (p.incompletePdfs)
+    lines.push(
+      `入选的 PDF 中有 ${p.incompletePdfs} 份未完整解析，共 ${p.unscannedPages} 页未扫描，${p.partialPages} 页未读完。`,
+    );
+  if (p.missingContext)
+    lines.push(
+      `发现与引文有关的邻窗或表头缺口 ${p.missingContext} 处，按原文位置补回 ${p.restoredContext} 个窗口。`,
+    );
+  if (p.windowsAfterRevisit !== undefined)
+    lines.push(`复查后仍有 ${p.windowsAfterRevisit} 个窗口未入选。`);
+  if (p.unresolvedContext)
+    lines.push(`末轮证据复核仍有 ${p.unresolvedContext} 处引用上下文未补齐。`);
+  if (p.lastIncompleteCalculation) {
+    const { inputs, results, remaining } = p.lastIncompleteCalculation;
+    lines.push(
+      `有 ${p.incompleteCalculationRounds} 轮计算提案缺少原文上下文。最近一次涉及 ${inputs} 项输入及 ${results} 个依赖步骤，保留 ${remaining} 个步骤送核。补读后会重新提案。`,
+    );
+  }
+  if (p.writerRestoredContext)
+    lines.push(`写作取证另按引文位置补回 ${p.writerRestoredContext} 个窗口。`);
+  if (p.incompleteWriterContext) {
+    const { facts, points, forecast } = p.incompleteWriterContext;
+    lines.push(
+      `写作复核仍有 ${facts} 处引文和 ${points} 个候选图表数据点缺少上下文。` +
+        (forecast ? '预测基期上下文未补齐，未采用该数值预测。' : ''),
+    );
+  }
+  if (p.unfinishedCuts || p.invalidJoins)
+    lines.push(
+      `检测到 ${p.unfinishedCuts ?? 0} 个可能中断结构的切点，合稿检查拒绝了 ${p.invalidJoins ?? 0} 次接续。`,
+    );
+  lines.push(
+    `草稿响应 ${p.draftResponses} 次，触及长度上限 ${p.lengthStops} 次，续写响应 ${p.continuations === undefined ? '未记录' : p.continuations + ' 次'}，续写去重 ${p.continuationOverlaps} 次，记录到引文位置调整 ${p.citationsPositioned ?? 0} 次。改写 ${p.rewrites} 组，已保存 ${p.groupsSaved} 组，模型重试 ${p.modelRetries} 次。`,
+  );
+  if (p.contextExhausted)
+    lines.push(`续写上下文耗尽 ${p.contextExhausted} 次。`);
+  if (p.draftFailures) lines.push(`草稿生成失败 ${p.draftFailures} 次。`);
+  return lines;
+}
+
 export async function incompleteProgress(dir) {
   const pipeline = pipelineCounters();
   const issues = [];
@@ -241,10 +603,11 @@ async function decisions(dir, issues) {
   const pipeline = pipelineCounters();
   const completed = [];
   const searches = [];
-  const inserted = [];
+  let restarts = 0;
   const webQueries = [];
   const resumes = [];
   const reusedGroups = [];
+  const publication = [];
   let start, finish;
   let count = 0;
   let ordered = true;
@@ -254,9 +617,22 @@ async function decisions(dir, issues) {
     if (name === 'run.start' && count === 1) start = data;
     else if (name === 'run.start' || name === 'run.failed') ordered = false;
     else if (name === 'run.completed') finish = data;
+    else if (name === 'report.publish' || name === 'report.publish.block' || name === 'report.publish.end')
+      publication.push({ name, data, afterWriter: last.has('report.writer.end') && !finish });
     else if (name === 'report.resume') resumes.push(data);
-    else if (name === 'report.comparison.insert') inserted.push(data);
-    else if (name === 'report.group.resume') reusedGroups.push(data.group);
+    else if (name === 'report.invalidate') {
+      restarts++;
+      completed.length = 0;
+      for (const stage of [
+        'report.editor',
+        'report.computations',
+        'report.section_evidence',
+        'report.review',
+        'report.inference',
+        'report.final_review',
+      ])
+        last.delete(stage);
+    } else if (name === 'report.group.resume') reusedGroups.push(data.group);
     else if (name === 'report.group.end') {
       completed.push(data.group);
       if (data.unresolved?.length) issues.push('分组仍有未解决项');
@@ -272,6 +648,8 @@ async function decisions(dir, issues) {
         'report.plan',
         'report.research.end',
         'report.writer.start',
+        'report.computations',
+        'report.section_evidence',
         'report.review',
         'report.editor',
         'report.inference',
@@ -286,17 +664,53 @@ async function decisions(dir, issues) {
   return {
     last: (key) => last.get('report.' + key),
     pipeline: pipeline.result(),
-    inserted,
+    restarts,
     completed,
     searches,
     webQueries,
     resumes,
     reusedGroups,
+    publication,
     start,
     finish,
     count,
     ordered,
   };
+}
+
+// Replay the offsets actually consumed, independent of the current Markdown
+// splitter. A different partition in a future release must not invalidate
+// previously delivered text. Older traces only counted prepared blocks.
+export function reviewPublication(answer, writer, events) {
+  if (writer?.publicationVersion === undefined &&
+      events.every((e) => e.name === 'report.publish' && e.data.version === undefined))
+    return { status: 'unavailable' };
+  const failed = (problem) => ({ status: 'failed', problem });
+  if (writer?.publicationVersion !== 1 || writer.characters !== answer.length ||
+      writer.manuscript !== reportDigest(answer, [], ''))
+    return failed('写作终稿与保存的全文不一致。');
+  const start = events[0]?.data;
+  if (events[0]?.name !== 'report.publish' || start.version !== 1 ||
+      !isCount(start.blocks) || !start.blocks || start.characters !== answer.length ||
+      events.some((e) => !e.afterWriter))
+    return failed('缺少与终稿对应的分块发送计划，或发送顺序错误。');
+  let at = 0;
+  for (let i = 1; i <= start.blocks; i++) {
+    const row = events[i];
+    if (row?.name !== 'report.publish.block' || row.data.block !== i ||
+        row.data.start !== at || !isCount(row.data.end) ||
+        row.data.end <= at || row.data.end > answer.length)
+      return failed('发送到第 ' + i + ' 块时记录缺失、重复或位置不连续。');
+    const text = answer.slice(at, row.data.end);
+    if (!text.isWellFormed() || reportDigest(text, [], '') !== row.data.digest)
+      return failed('发送的第 ' + i + ' 块与保存的正文不一致。');
+    at = row.data.end;
+  }
+  const end = events.at(-1);
+  if (events.length !== start.blocks + 2 || end.name !== 'report.publish.end' ||
+      end.data.blocks !== start.blocks || end.data.characters !== at || at !== answer.length)
+    return failed('发送记录没有完整覆盖终稿末尾，或缺少结束事件。');
+  return { status: 'verified', blocks: start.blocks, characters: at };
 }
 
 async function regularTrace(path) {
@@ -358,7 +772,13 @@ async function originalEvidence(dir, run, current, prompt, sources) {
     current.reusedGroups.some((group, i) => group !== i + 1) ||
     resume.sources !== sources.length ||
     writer?.sourceCount !== sources.length ||
-    !same(writer?.brief, resume.report)
+    !(
+      same(writer?.brief, resume.report) ||
+      (writer?.reassessed &&
+        same(writer?.brief?.sections, resume.report?.sections) &&
+        same(writer?.brief?.design, resume.report?.design) &&
+        same(writer?.brief?.intent, resume.report?.intent))
+    )
   )
     return;
 
@@ -537,6 +957,15 @@ async function interruptedResearch(original, prior, resume, request, sources) {
       )
         return;
       research = data;
+    } else if (name === 'report.invalidate') {
+      if (
+        !research ||
+        interrupted ||
+        data.sourceCount !== selected ||
+        data.newRecords < 1
+      )
+        return;
+      saved = 0;
     } else if (name === 'report.group.end') {
       if (!research || interrupted || data.group !== ++saved) return;
     } else if (name === 'report.interrupted') {
@@ -575,6 +1004,34 @@ async function interruptedResearch(original, prior, resume, request, sources) {
   };
 }
 
+// A located objection is not a verdict about its direction. Replay the
+// actual final-pass relations independently of the causal review. Older
+// traces can lack this stage altogether, even when their prose checks pass.
+function replayLogic(answer, sources, protectedText, start, inference, editor) {
+  const required = start?.logicReview === true;
+  const saved = inference?.logic;
+  if (!required && saved == null) return { status: 'unavailable', required };
+  const problem = verifyLogic(answer, sources, protectedText, saved);
+  if (problem) return { status: 'failed', required, problem };
+  if (
+    !Number.isSafeInteger(inference?.pass) ||
+    inference.pass < 1 ||
+    inference.pass !== editor?.pass
+  )
+    return {
+      status: 'failed',
+      required,
+      problem: '命题复核与末轮审稿不匹配。',
+    };
+  return {
+    status: 'verified',
+    required,
+    units: saved.relations.length,
+    pairs: saved.judgments.length,
+    isolated: saved.possibilities.length,
+  };
+}
+
 export async function inspectResearch(dir, prompt, answer, sources) {
   const issues = [];
   const run = JSON.parse((await readOptional(dir, 'run.json')) ?? '{}');
@@ -594,13 +1051,15 @@ export async function inspectResearch(dir, prompt, answer, sources) {
   const { searches, webQueries } = original ?? current;
   const plan = original?.plan ?? last('plan')?.plan;
   const research = original?.research ?? last('research.end');
-  const brief = research?.report ?? last('writer.start')?.brief ?? plan;
+  const brief = last('writer.start')?.brief;
   const sections = brief?.sections ?? [];
-  const design = brief?.design ?? plan?.design;
+  const design = brief?.design;
   const review = last('review');
   const editor = last('editor');
   const final = last('final_review');
   const writer = last('writer.end');
+  const publication = reviewPublication(answer, writer, current.publication);
+  if (publication.problem) issues.push(publication.problem);
   const groups = last('groups')?.groups ?? [];
 
   if (run.status !== 'completed' || run.writeErrors)
@@ -638,100 +1097,135 @@ export async function inspectResearch(dir, prompt, answer, sources) {
   )
     issues.push('缺少 report.md 或导出与正文及编号来源不一致');
 
+  const intent = intentSchema.safeParse(brief?.intent);
+  const scope = intent.data?.requestScope;
   const substantive = sections.flatMap((s, i) =>
-    isFormatSection(s) ? [] : [i + 1],
+    isFormatSection(s, scope) ? [] : [i + 1],
   );
   const checks = editor?.chapterChecks;
   const facts = review?.facts ?? [];
-  // Preserve the original run's as-of date on replay, including legacy traces.
-  const mandate =
-    brief?.finance ??
-    financialResearch(prompt, design, run.startedAt?.slice(0, 10));
-  if (writer?.comparisonCount !== undefined || current.inserted.length) {
-    if (writer?.comparisonCount !== current.inserted.length)
-      issues.push('原表复算记录数量不符');
-    if (current.inserted.length) {
-      const { planComparisons, followupComparisons, comparisonInSection } =
-        await import('../apps/web/src/lib/agents/search/reportComparisons.ts');
-      const scope = mandate ?? {
-        kind: 'observation',
-        cutoff:
-          run.startedAt?.slice(0, 10) ?? new Date().toISOString().slice(0, 10),
-        current: false,
-      };
-      const expected =
-        mandate || design
-          ? research?.sourceCount < sources.length
-            ? [
-                ...new Set(current.inserted.map((item) => item.section)),
-              ].flatMap((title) =>
-                followupComparisons(
-                  sources,
-                  scope,
-                  sections,
-                  facts,
-                  prompt,
-                  research.sourceCount,
-                  title,
-                ),
-              )
-            : planComparisons(sources, scope, sections, facts, prompt)
-          : [];
-      const used = new Set();
-      for (const { group, ...item } of current.inserted) {
+  const mandate = brief?.intent?.finance;
+  const computed = last('computations');
+  const book = brief?.analysis;
+  const request = JSON.parse((await readOptional(dir, 'request.json')) ?? '{}');
+  const previous = Array.isArray(request.history)
+    ? request.history.flatMap((m) =>
+        m?.role === 'user' && typeof m.content === 'string' && m.content.trim()
+          ? [m.content]
+          : [],
+      )
+    : [];
+  if (intent.success && !reportLength(intent.data.writing).valid(answer))
+    issues.push('终稿篇幅超出要求');
+  const compact = intent.success && intent.data.writing.concise;
+  const numericIssues = citationIssues(answer, sources);
+  if (
+    !intent.success ||
+    intentIssue(intent.data, prompt, previous) ||
+    !same(final?.previousUserTurns, intent.data.firstRelevantTurn
+      ? previous.slice(intent.data.firstRelevantTurn - 1)
+      : []) ||
+    !book
+  )
+    numericIssues.push('缺少现行意图或计算底稿，无法核验。');
+  let comparisons = null;
+  let calculationReplay = 'unavailable';
+  const bindingRequired = !!(last('writer.start')?.comparisonReview || final?.comparisonReview);
+  let comparisonReview = {
+    status: bindingRequired && book?.results?.length ? 'failed' : 'unavailable',
+  };
+  try {
+    if (book) {
+      const verified = replayAnalysis(
+        book.plan,
+        book.confirmation,
+        sources,
+        sections,
+        scope,
+      );
+      const reproducible = same(verified, book) &&
+        same(computed?.analysis, verified) &&
+        writer?.comparisonCount === verified.results.length;
+      calculationReplay = reproducible ? 'verified' : 'failed';
+      if (!reproducible)
+        numericIssues.push('计算底稿不能从最终原文复现');
+      if (
+        !intent.data?.allowCalculation &&
+        (verified.results.length || final?.projection)
+      )
+        numericIssues.push('计算超出用户授权');
+      if (
+        final?.projection &&
+        (!intent.data?.forecastRequested || !answer.includes(final.projection))
+      )
+        numericIssues.push('预测与定稿不符');
+      if (final?.digest !== quantityDigest(answer, sources))
+        numericIssues.push('终稿或证据版本不匹配');
+      if (
+        !Array.isArray(final?.previousUserTurns) ||
+        final.previousUserTurns.some((t) => typeof t !== 'string' || !t.trim())
+      )
+        throw new Error('Invalid user turns');
+      const problem = quantityIssue(
+        final.quantityReview,
+        [...final.previousUserTurns, prompt].join('\n'),
+        answer,
+        sources,
+        verified,
+        final?.projection,
+      );
+      if (problem) numericIssues.push(problem);
+      else {
+        const count = final.quantityReview.quantities.filter(
+          (q) => q.origin === 'calculation',
+        ).length;
+        if (count)
+          comparisonReview = { count, status: bindingRequired ? 'failed' : 'unavailable' };
+        if (bindingRequired) {
+          const mismatch = replayComparisons(
+            answer, sources, verified, final.quantityReview, final.comparisonReview,
+          );
+          if (mismatch) numericIssues.push(mismatch);
+        }
+        // Never award a calculation on the strength of a step id in a
+        // rejected review. Preserve a partial score when a peer is absent
+        // or moved to another chapter of an otherwise valid manuscript.
         if (
-          !expected.some((c) => same(c, item)) ||
-          !groups[group - 1]?.includes(item.section) ||
-          !comparisonInSection(answer, sections, item) ||
-          !editor?.protectedLines?.includes(
-            answer.split('\n').indexOf(item.text) + 1,
-          ) ||
-          used.has(item.kind)
-        )
-          issues.push('无法按原始证据重现计算及所在章节 · ' + item.section);
-        used.add(item.kind);
+          reproducible &&
+          intent.data?.allowCalculation &&
+          !numericIssues.length &&
+          !final.quantityReview.problems.length &&
+          !final.quantityReview.findings?.length
+        ) {
+          if (count && bindingRequired) comparisonReview = { count, status: 'verified' };
+          const coverage = comparisonCoverage(verified, final.quantityReview, undefined, {
+            text: answer, sections,
+          });
+          if (coverage.length)
+            comparisons = {
+              passed: coverage.filter((item) => item.reported).length,
+              total: coverage.length,
+            };
+        }
+        numericIssues.push(
+          ...final.quantityReview.problems,
+          ...comparisonIssues(verified, final.quantityReview, undefined, {
+            text: answer,
+            sections,
+          }),
+        );
       }
     }
+  } catch {
+    numericIssues.push('计算复核记录不完整');
   }
+  issues.push(...numericIssues);
   let financial;
   if (mandate) {
-    const bases = sectorBases(sources, facts, mandate);
-    const comparisons = cashComparisons(sources, mandate);
-    const target =
-      webQueries.length &&
-      plan &&
-      currentSeries(mandate, [plan.industry, plan.market].filter(nonempty));
     const checked = (checks ?? []).filter((c) => c.finance).length;
-    const missingReversals = cashReversals(comparisons, facts).filter(
-      (s) => missingComparison(answer, s, sections) !== undefined,
-    );
-    financial = { mandate, bases, comparisons, checked, missingReversals };
-    if (checked !== substantive.length) issues.push('缺少逐章金融原文核对记录');
-    for (const issue of baselineIssues(answer, bases))
-      issues.push(
-        issue.replace(
-          'Restore the verified benchmark on one cited line: ',
-          '正文缺少已选定的同口径基准及引文 · ',
-        ),
-      );
-    if (
-      target &&
-      bases.some(
-        (b) =>
-          !webQueries.some(
-            (q) =>
-              q.includes(target.slice(0, 4)) &&
-              q.includes(b.segment) &&
-              /产量|销量|数量|累计|同比|工业生产/.test(q),
-          ) &&
-          !bases.some(
-            (a) => a.segment === b.segment && a.year === target.slice(0, 4),
-          ),
-      )
-    )
-      issues.push(
-        '未发现面向近期统计序列的检索或对应原表 · ' + target.slice(0, 4) + '年',
-      );
+    financial = { mandate, checked };
+    if (design && checked !== substantive.length)
+      issues.push('缺少逐章金融原文核对记录');
   }
   const normalize = (s) => s.normalize('NFKC').replace(/\s+/g, ' ').trim();
   for (const fact of facts) {
@@ -758,13 +1252,39 @@ export async function inspectResearch(dir, prompt, answer, sources) {
       !nonempty(design.scope)
     )
       issues.push('研究设计与章节不完整');
-    const linked =
-      review?.linked ||
-      review?.synthesis?.chapters?.some?.(
-        (chapter) =>
-          chapter?.buildsOn !== undefined ||
-          chapter?.contribution !== undefined,
-      );
+    const questions = brief.questions;
+    if (
+      !Array.isArray(questions) ||
+      questions.length !== substantive.length ||
+      questions.some((q, i) => {
+        const chapter = design.chapters?.[substantive[i] - 1];
+        return (
+          !q ||
+          q.sectionIndex !== substantive[i] ||
+          q.question !== chapter?.question ||
+          q.alternative !== chapter?.alternative ||
+          !nonempty(q.scope) ||
+          !nonempty(q.impact) ||
+          !Array.isArray(q.counter) ||
+          q.counter.some((c) => !located(c, sources)) ||
+          (q.support && !located(q.support, sources)) ||
+          (q.contrast && !located(q.contrast, sources)) ||
+          (q.comparisonLead && !located(q.comparisonLead, sources)) ||
+          (q.status !== 'verified' &&
+            (!['missing', 'partial', 'conflict', 'incomparable'].includes(
+              q.status,
+            ) ||
+              !nonempty(q.missing)))
+        );
+      })
+    )
+      issues.push('关键问题缺少依据、判断影响或未解决的缺口');
+    else if (
+      resolvedQuestions(questions, sources, brief).length !==
+      questions.filter((q) => q.status === 'verified').length
+    )
+      issues.push('关键问题未能从原件和独立对照复核');
+    const linked = substantive.length > 1;
     const synthesis = (
       linked ? linkedSynthesisSchema : synthesisSchema
     ).safeParse(review?.synthesis);
@@ -786,13 +1306,21 @@ export async function inspectResearch(dir, prompt, answer, sources) {
   if ((design || checks) && checks?.length !== substantive.length)
     issues.push('逐章审稿记录不完整');
   if (sections.length)
-    issues.push(...outlineIssues(answer, sections, sections, prompt));
+    issues.push(
+      ...outlineIssues(
+        answer,
+        sections,
+        sections,
+        scope,
+        intent.data?.citeEachSection,
+      ),
+    );
 
   const lines = maskNonProse(answer).split('\n');
   const raw = answer.split('\n');
   const heads = lines.flatMap((line, i) =>
-    /^ {0,3}#{1,6}[ \t]/.test(line)
-      ? [{ key: titleKey(raw[i].replace(/[ \t]*#*[ \t]*$/, '')), line: i + 1 }]
+    /^ {0,3}##[ \t]/.test(line)
+      ? [{ key: titleKey(raw[i]), line: i + 1 }]
       : [],
   );
   const positions = sections.map((s) =>
@@ -819,7 +1347,8 @@ export async function inspectResearch(dir, prompt, answer, sources) {
     const digest = review?.synthesis?.chapters?.find(
       (c) => c.sectionIndex === id,
     );
-    const gap = brief.sectionEvidence?.[i]?.gap;
+    const gap = last('section_evidence')?.sections?.[i]?.gap ??
+      brief.sectionEvidence?.[i]?.gap;
     const prose = (n) =>
       numbers.includes(n) &&
       !/^\s*[|>]/.test(lines[n - 1]) &&
@@ -890,51 +1419,145 @@ export async function inspectResearch(dir, prompt, answer, sources) {
   const protectedText = (editor?.protectedLines ?? [])
     .filter((n) => Number.isSafeInteger(n) && n > 0 && n <= raw.length)
     .map((n) => raw[n - 1]);
+  const recorded = last('section_evidence')?.sections;
+  const counters = sections.map((section, i) => {
+    const pointers = recorded?.[i]?.counter ?? [];
+    const question = brief.questions?.find?.((q) => q?.sectionIndex === i + 1);
+    // Preserve the proposition when replaying synthesis. One observation
+    // can matter to two different questions on the same physical page.
+    const selectedFacts = facts
+      .filter((f) => f.sectionIndex === i + 1 && f.role === 'counter')
+      .map((f) => nonempty(f.counterTo)
+        ? {
+            ...f,
+            challenge: {
+              question: design?.chapters?.[i]?.question ?? section,
+              scope: question?.scope ?? design?.scope ?? section,
+              proposition: f.counterTo.trim(),
+            },
+          }
+        : f);
+    const selected = [
+      ...(brief.sectionEvidence?.[i]?.counter ?? []),
+      ...selectedFacts,
+    ];
+    const combined = [...pointers];
+    for (const p of selected) addObjection(combined, p);
+    if (combined.some((p) => !locatedCounter(p, sources)))
+      issues.push('反证无法在原始来源定位 · ' + section);
+    return combined;
+  });
   const prose = design
     ? auditProse(
         answer,
         sections.map((section, i) => ({
           section,
-          gap: brief.sectionEvidence?.[i]?.gap ?? '',
-          supporting: [],
-          counter: facts.filter(
-            (f) => f.sectionIndex === i + 1 && f.role === 'counter',
-          ),
+          role: sectionRole(section, scope),
+          gap: recorded?.[i]?.gap ?? brief.sectionEvidence?.[i]?.gap ?? '',
+          supporting: recorded?.[i]?.supporting ?? [],
+          counter: counters[i],
         })),
-        prompt,
+        compact,
         checks,
         editor?.integration,
         protectedText,
       )
     : undefined;
+  const inference = last('inference');
+  const logic = replayLogic(
+    answer,
+    sources,
+    protectedText,
+    last('writer.start'),
+    inference,
+    editor,
+  );
+  if (!design && logic.problem) issues.push(logic.problem);
+  if (!design && scope?.challenges.length)
+    issues.push('用户要求核对质疑，但报告缺少命题与正文的核验记录。');
   let grounding;
+  let requested;
+  if (scope?.tasks.length && !design) {
+    requested = { total: scope.tasks.length, status: 'failed' };
+    issues.push('用户逐项问题缺少分章和终稿核验记录。');
+  }
   if (design) {
     const review = citationReview(answer, sources, protectedText);
-    const required =
-      last('writer.start')?.citationReview ||
-      editor?.evidenceChecks !== undefined;
     const validated = evidenceChecks.safeParse(editor?.evidenceChecks);
-    const problems = required
-      ? review.verify(validated.success ? validated.data : [])
-      : review.issues;
-    // Recheck the exported manuscript with today's rules. A source-page
-    // match on one sentence does not validate another number on that page.
-    // Keep blank lines in place so unrelated table headers cannot carry over.
-    const generated = new Set(editor?.protectedLines ?? []);
-    const numericIssues = required
-      ? createNumberAudit(
-          sources,
-          prompt,
-          true,
-        )(raw.map((s, i) => (generated.has(i + 1) ? '' : s)).join('\n'))
-      : [];
-    if (numericIssues.length)
-      problems.push(
-        '当前规则复核正文数值及单位，仍有 ' + numericIssues.length + ' 项待核',
+    const problems = review.verify(validated.success ? validated.data : []);
+    if (
+      !last('writer.start')?.citationReview ||
+      !last('writer.start')?.inferenceReview
+    )
+      problems.push('缺少终稿核验记录');
+    if (logic.problem) problems.push(logic.problem);
+    if (scope?.tasks.length) {
+      const before = problems.length;
+      if (logic.status === 'unavailable')
+        problems.push('用户逐项问题缺少末轮命题复核记录。');
+      try {
+        const tasks = assignedTasks(scope, sections, brief.taskSections, brief.taskChildren);
+        if (!same(plan?.taskSections, brief.taskSections) ||
+            !same(plan?.taskChildren, brief.taskChildren))
+          problems.push('用户逐项问题的分章与规划记录不符。');
+        if (taskRecordIssue(tasks, brief.taskEvidence, sources, brief.questions))
+          problems.push('用户逐项问题缺少原文、具体缺口或相符的章节复核记录。');
+        if (taskAnswerIssue(answer, sections, tasks, editor?.taskAnswers, protectedText, scope))
+          problems.push('未能在指定章节逐项定位用户要求的答案和依据。');
+      } catch {
+        problems.push('用户逐项问题的分章不完整或指向排版章节。');
+      }
+      const valid = problems.length === before && !editor?.edits?.length &&
+        !editor?.blockers?.length && logic.status === 'verified';
+      requested = {
+        total: scope.tasks.length,
+        status: valid ? 'located' : 'failed',
+        ...(valid && {
+          answered: editor.taskAnswers.filter((a) => a.outcome === 'answered').length,
+          limited: editor.taskAnswers.filter((a) => a.outcome === 'limited').length,
+        }),
+      };
+    }
+    if (scope?.challenges.length) {
+      const required = last('writer.start')?.challengeEvidenceReview ||
+        plan?.challengeSections || brief.challengeSections || brief.challengeEvidence;
+      if (required) {
+        try {
+          const audit = challengeEvidencePlan(
+            scope, sections, brief.challengeSections, brief.challengeChildren,
+          );
+          if (!same(plan?.challengeSections, brief.challengeSections) ||
+              !same(plan?.challengeChildren, brief.challengeChildren) ||
+              audit.recordIssue(brief.challengeEvidence, sources, brief.questions))
+            problems.push('用户质疑的章节、观测或证据缺口与规划和原件不符。');
+          if (audit.placementIssue(answer, editor?.challengeChecks, protectedText))
+            problems.push('质疑的答案未在指定章节或小节内完整定位。');
+        } catch {
+          problems.push('用户质疑未逐项关联到有效的研究章节。');
+        }
+      }
+      const issue = replayChallenges(
+        answer,
+        sources,
+        protectedText,
+        scope.challenges,
+        inference?.logic,
+        editor?.challengeChecks,
       );
-    const inference = last('inference');
-    const causal = causalFindings(answer, sources);
-    for (const f of causal) problems.push('第' + f.line + '行，' + f.reason);
+      if (issue) problems.push(issue);
+    }
+    let counterReview;
+    if (prose?.counterEvidence.length || editor?.counterReview) {
+      const required = last('writer.start')?.counterReview || editor?.counterReview;
+      const problem = required && replayCounters(answer, sources, prose, editor?.counterReview);
+      if (problem) problems.push(problem);
+      counterReview = {
+        count: prose.counterEvidence.length,
+        status: !required ? 'unavailable' : problem || prose.status !== 'verified' ? 'failed' : 'verified',
+      };
+    }
+    if (facts.some((f) => f.role === 'counter' && !nonempty(f.counterTo)))
+      problems.push('候选反证缺少所针对的命题。');
     if (last('writer.start')?.inferenceReview) {
       const issue = verifyInferences(
         answer,
@@ -949,17 +1572,12 @@ export async function inspectResearch(dir, prompt, answer, sources) {
     }
     const chapters = chapterLines(
       answer,
-      sections.map((section) => ({ section })),
+      sections.map((section) => ({ section, role: sectionRole(section, scope) })),
       protectedText,
     );
     const contrast = contrastSchema.safeParse(editor?.contrast);
-    if (required && !validated.success)
-      problems.push('缺少有效的引文原文复核记录');
-    if (
-      required &&
-      narrativeScope(chapters, prompt).bridge &&
-      prose?.analyzed
-    ) {
+    if (!validated.success) problems.push('缺少有效的引文原文复核记录');
+    if (narrativeScope(chapters, compact).bridge && prose?.analyzed) {
       const issue = contrastIssue(
         answer,
         chapters,
@@ -968,11 +1586,10 @@ export async function inspectResearch(dir, prompt, answer, sources) {
       if (issue) problems.push(issue);
     }
     grounding = {
-      status: !required ? 'legacy' : problems.length ? 'failed' : 'verified',
+      status: problems.length || numericIssues.length ? 'failed' : 'verified',
       targets: review.targets,
       checks: validated.success ? validated.data : [],
       numericIssues,
-      causal,
       inference:
         last('writer.start')?.inferenceReview &&
         Array.isArray(inference?.reviews)
@@ -982,10 +1599,10 @@ export async function inspectResearch(dir, prompt, answer, sources) {
             }
           : undefined,
       contrast: contrast.success ? contrast.data : undefined,
+      counterReview,
       problems,
     };
-    if (required) issues.push(...problems);
-    else if (prose) prose.warnings.push(...problems);
+    issues.push(...problems);
   }
   if (prose) issues.push(...prose.issues);
   const locatorIssues = [];
@@ -1003,7 +1620,7 @@ export async function inspectResearch(dir, prompt, answer, sources) {
             ? '页码与摘录不符'
             : !pages.length &&
                 (source.metadata.page ||
-                  /\[PDF 第 \d+ 页\]/.test(source.content))
+                  evidencePassages(source).some((p) => p.page))
               ? '缺少 PDF 页码'
               : '');
       if (problem)
@@ -1018,7 +1635,27 @@ export async function inspectResearch(dir, prompt, answer, sources) {
   return {
     status: run.status,
     pipeline: current.pipeline,
-    computedComparisons: current.inserted,
+    publication,
+    calculationReplay,
+    comparisonReview,
+    requested,
+    computations: computed,
+    questions: brief?.questions,
+    depth: await depthIndicators({
+      sources,
+      answer,
+      prompt,
+      brief,
+      mandate,
+      comparisons,
+      prose,
+      logic,
+      counterReview: grounding?.counterReview,
+      editor,
+      protectedText,
+      run,
+      restarts: current.restarts,
+    }),
     grounding,
     resume: original?.resume,
     prose,

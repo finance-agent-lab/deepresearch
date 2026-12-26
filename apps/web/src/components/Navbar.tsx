@@ -78,7 +78,6 @@ const Navbar = () => {
     (s) => s.message.status === 'completed' && s.parsedTextBlocks.length,
   );
   const latestReport = [...completed].reverse().find(isReportSection);
-  const latestExport = latestReport ?? completed.at(-1);
 
   if (!first)
     return (
@@ -134,34 +133,35 @@ const Navbar = () => {
         <NewConversation className="icon-button lg:hidden">
           <SquarePen size={17} />
         </NewConversation>
-        {latestExport && sections.at(-1)?.message.status === 'completed' && (
-          <Popover className="relative">
-            <PopoverButton
-              aria-label="导出已完成的回答"
-              title="导出已完成的回答"
-              className="icon-button w-auto gap-2 px-2.5 text-[13px]"
-            >
-              <Download size={16} />
-              <span className="hidden sm:inline">导出</span>
-            </PopoverButton>
-            <PopoverPanel className="absolute right-0 z-40 mt-2 w-52 rounded-2xl border border-light-200 bg-light-primary p-1.5 shadow-lg dark:border-dark-200 dark:bg-dark-secondary">
-              {latestReport ? (
-                <ReportMarkdown menu section={latestReport} />
-              ) : (
-                <button
-                  className="flex w-full items-center gap-2 rounded-xl px-3 py-2 text-left text-sm font-medium hover:bg-black/5 dark:hover:bg-white/10"
-                  onClick={() =>
-                    exportAsMarkdown(completed, title.slice(0, 60))
-                  }
-                >
-                  <FileText size={16} />
-                  导出完整对话
-                </button>
-              )}
-              <ReportPDF menu section={latestExport} />
-            </PopoverPanel>
-          </Popover>
-        )}
+        {completed.length > 0 &&
+          sections.at(-1)?.message.status === 'completed' && (
+            <Popover className="relative">
+              <PopoverButton
+                aria-label="导出已完成的回答"
+                title="导出已完成的回答"
+                className="icon-button w-auto gap-2 px-2.5 text-[13px]"
+              >
+                <Download size={16} />
+                <span className="hidden sm:inline">导出</span>
+              </PopoverButton>
+              <PopoverPanel className="absolute right-0 z-40 mt-2 w-52 rounded-2xl border border-light-200 bg-light-primary p-1.5 shadow-lg dark:border-dark-200 dark:bg-dark-secondary">
+                {latestReport ? (
+                  <ReportMarkdown menu section={latestReport} />
+                ) : (
+                  <button
+                    className="flex w-full items-center gap-2 rounded-xl px-3 py-2 text-left text-sm font-medium hover:bg-black/5 dark:hover:bg-white/10"
+                    onClick={() =>
+                      exportAsMarkdown(completed, title.slice(0, 60))
+                    }
+                  >
+                    <FileText size={16} />
+                    导出完整对话
+                  </button>
+                )}
+                <ReportPDF menu section={latestReport} />
+              </PopoverPanel>
+            </Popover>
+          )}
         {chatId && sections.at(-1)?.message.status !== 'answering' && (
           <DeleteChat redirect chatId={chatId} />
         )}

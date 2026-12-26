@@ -179,7 +179,10 @@ export default function MediaSearch({
         body: JSON.stringify({
           query,
           chatHistory: completedHistory(messages.slice(0, sectionIndex)),
-          chatModel: chatModelProvider,
+          chatModel: {
+            providerId: chatModelProvider.providerId,
+            key: chatModelProvider.key,
+          },
         }),
       });
       if (!response.ok) throw new Error();

@@ -1,11 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { registerHooks } from 'node:module';
-import {
-  rankSnippets,
-  selectExcerpt,
-  snippets,
-} from '../src/lib/agents/search/researcher/actions/search/evidence.ts';
 
 const hooks = registerHooks({
   resolve(s, c, next) {
@@ -23,9 +18,13 @@ const hooks = registerHooks({
     return next(s, c);
   },
 });
-const { cleanQueries, researchReport, validateCoverage } =
-  await import('../src/lib/agents/search/reportResearch.ts');
-const { selectEvidence } = await import('../src/lib/agents/search/evidence.ts');
+import { fixtureInput } from './research-fixtures.mjs';
+const researchReport = (s, input, exec) => run(s, fixtureInput(input), exec);
+const {
+  cleanQueries,
+  researchReport: run,
+  validateCoverage,
+} = await import('../src/lib/agents/search/reportResearch.ts');
 hooks.deregister();
 
 test('deferred sources compete with repetitive searches and the gap audit receives requested subtopics', async () => {
@@ -50,11 +49,13 @@ test('deferred sources compete with repetitive searches and the gap audit receiv
     async generateObject({ messages, schema }) {
       if (!schema.shape.coverage) return plan;
       const payload = JSON.parse(messages.at(-1).content.split('\n')[0]);
-      assert.deepEqual(payload.subtopics, [
+      for (const topic of [
         '1.1 设备数与年费',
         '### 复购率',
         qualified,
-      ]);
+        '甲'.repeat(520),
+      ])
+        assert.ok(payload.question.includes(topic));
       assert.doesNotMatch(JSON.stringify(payload), /password=|private.test/);
       return {
         coverage: [{ sectionIndex: 1, sourceIndex: 1, quote, gap: '缺口' }],
@@ -98,10 +99,7 @@ test('deferred sources compete with repetitive searches and the gap audit receiv
     },
   );
   assert.equal(calls.length, 3);
-  assert.match(
-    result.report.limitations.join(' '),
-    /Subheadings omitted.*size: 1/,
-  );
+  assert.doesNotMatch(result.report.limitations.join(' '), /omitted.*size/);
   assert.ok(calls.every((batch) => batch.length <= 3));
   assert.deepEqual(calls[2], [
     '样本服务 复购率',
@@ -110,79 +108,30 @@ test('deferred sources compete with repetitive searches and the gap audit receiv
   ]);
 });
 
-test('a primary filing outranks commentary and preserves segment and cash rows within the same excerpt budget', () => {
-  const q = '样本集团 2025年年度报告 分行业收入 经营现金流';
-  const candidates = snippets(q, [
-    {
-      title: '样本集团 2025年年度报告点评',
-      url: 'https://a.example/commentary',
-    },
-    {
-      title: '样本集团 2025年年度报告摘要',
-      url: 'https://b.example/digest.pdf',
-    },
-    { title: '样本集团 2025年年度报告', url: 'https://b.example/full.pdf' },
-  ]);
-  assert.equal(rankSnippets(candidates, [1, 0.8, 0.7], true)[0], candidates[2]);
-  const header = '样本集团 2025年年度报告';
-  const full = [
-    ...Array.from(
-      { length: 16 },
-      (_, i) =>
-        '[PDF 第 ' +
-        (i + 1) +
-        ' 页]\n' +
-        header +
-        '\n' +
-        q +
-        '。\n' +
-        '其他内容'.repeat(92),
-    ),
-    '[PDF 第 20 页]\n' +
-      header +
-      '\n单位：元\n经营活动产生的现金流量净额   1,238.12   979.00',
-    '[PDF 第 21 页]\n' +
-      header +
-      '\n主营业务分产品\n单位：元\n分产品   营业收入   毛利率（%）\n软件   567.80   11.25',
-  ].join('\n');
-  const excerpt = selectExcerpt(full, q, 1100);
-  assert.ok(excerpt.length <= 1100);
-  assert.match(excerpt, /第 20 页[\s\S]*1,238\.12/);
-  assert.match(excerpt, /第 21 页[\s\S]*毛利率[\s\S]*软件   567.80/);
-});
-
-test('an original table late in the result list keeps its rows without losing coverage or increasing the budget', () => {
-  const sources = Array.from({ length: 31 }, (_, i) => ({
-    content: '文字'.repeat(2000),
-    metadata: {
-      title: '行业消息',
-      url: 'https://example.org/' + i,
-      evidenceType: 'excerpt',
-    },
-  }));
-  const filing = {
-    content: '[PDF 第 8 页]\n' + '其他'.repeat(1700) + '\n营业收入 135.66 万元',
-    metadata: {
-      title: '样本年度报告',
-      url: 'https://example.org/annual.pdf',
-      evidenceType: 'excerpt',
-    },
-  };
-  const selected = selectEvidence([[...sources, filing]], 'quality');
-  assert.equal(selected.length, 32);
-  assert.equal(selected.at(-1).content, filing.content);
-  assert.ok(selected.reduce((n, s) => n + s.content.length, 0) <= 48000);
-});
-
 test('a cover needs no invented evidence or empty-gap correction, while factual sections still require support', () => {
   const quote = '公司年度报告全文披露经营情况。';
   const sources = [{ content: quote, metadata: { evidenceType: 'excerpt' } }];
   const empty = { sectionIndex: 1, sourceIndex: 0, quote: '', gap: '' };
   const supported = { sectionIndex: 2, sourceIndex: 1, quote, gap: '' };
   for (const title of ['封面页', '封面', '扉页', 'Cover page', 'Title page']) {
+    const scope = {
+      title: null,
+      sectionCount: 2,
+      headings: [{ text: title, role: 'format', children: [] }],
+      tasks: [],
+      challenges: [],
+    };
     const check = (a, b) =>
-      validateCoverage({ coverage: [a, b] }, [title, '公司'], sources);
+      validateCoverage({ coverage: [a, b] }, [title, '公司'], sources, scope);
     assert.equal(check(empty, supported), undefined);
+    assert.match(
+      validateCoverage(
+        { coverage: [empty, supported] },
+        [title, '公司'],
+        sources,
+      ),
+      /Section 1/,
+    );
     assert.match(
       check({ ...empty, quote: '表面数据' }, supported),
       /Section 1/,
@@ -199,7 +148,7 @@ test('a cover needs no invented evidence or empty-gap correction, while factual 
   );
 });
 
-test('planned and follow-up searches reject reordered keywords without discarding a different comparison', () => {
+test('only formatting duplicates collapse, with attribution and direction preserved in every language', () => {
   const seen = new Set();
   const first = '样本 甲 2025 销量 原始数据';
   const second = '样本 乙 2025 销量 原始数据';
@@ -207,19 +156,26 @@ test('planned and follow-up searches reject reordered keywords without discardin
   const metric = '样本 甲 2025 收入 原始数据';
   assert.deepEqual(
     cleanQueries(
-      [first, '原始数据 甲 样本 销量 ２０２５', second, period],
+      [first, '样本  甲 ２０２５ 销量 原始数据', second, period],
       seen,
     ),
     [first, second, period],
   );
-  assert.deepEqual(cleanQueries(['乙 2025 原始数据 样本 销量', metric], seen), [
-    metric,
-  ]);
+  assert.deepEqual(cleanQueries([second, metric], seen), [metric]);
   const ordered = [
     'exports from China to Brazil',
     'exports from Brazil to China',
   ];
   assert.deepEqual(cleanQueries(ordered), ordered);
+  for (const pair of [
+    ['甲 收购 乙', '乙 收购 甲'],
+    ['A inhibits B', 'B inhibits A'],
+    ['uno precede dos', 'dos precede uno'],
+  ]) {
+    const used = new Set();
+    assert.deepEqual(cleanQueries([pair[0]], used), [pair[0]]);
+    assert.deepEqual(cleanQueries(pair, used), [pair[1]]);
+  }
 });
 
 test('planned chapter searches survive repeated gap proposals, including later chapters with no source', async () => {
@@ -248,7 +204,7 @@ test('planned chapter searches survive repeated gap proposals, including later c
     market: '气象局 监测站 城市热岛',
     industry: '树冠 遮阴 机制 实验',
     sections: topics,
-    checks: ['气象局 城市热岛 监测站', '城区 绿化率 统计'],
+    checks: ['气象局   监测站 城市热岛', '城区 绿化率 统计'],
     filings: ['夏季 卫星 观测记录'],
     forecastRequested: false,
     design: {
@@ -306,8 +262,10 @@ test('planned chapter searches survive repeated gap proposals, including later c
   );
   assert.ok(!calls.flat().includes(plan.checks[0]));
   assert.ok(calls[2].includes(chapters.at(-1).query));
-  for (const { query } of chapters)
-    assert.ok(calls.flat().includes(query), query);
+  assert.ok(
+    calls.length < 7,
+    'stagnant results must stop before exhausting every possible lead',
+  );
   assert.ok(calls.length <= 7 && calls.every((batch) => batch.length <= 3));
   assert.ok(
     calls.slice(2).every((batch) => batch.some((q) => q.startsWith('风速'))),

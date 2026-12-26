@@ -3,10 +3,7 @@ import { traceEvent } from '@/lib/trace';
 import type { ResearchAction } from '../../types';
 import Scraper from '@/lib/scraper';
 import { readReportEvidence } from './search/originals.ts';
-import {
-  isWebUrl,
-  readEvidence,
-} from '@/lib/agents/search/researcher/actions/search/evidence';
+import { isWebUrl } from '@/lib/agents/search/researcher/actions/search/evidence';
 
 const schema = z.object({
   urls: z.array(z.string()).describe('A list of URLs to scrape content from.'),
@@ -28,31 +25,19 @@ const scrapeURLAction: ResearchAction<typeof schema> = {
       0,
       3,
     );
-    const budget = { speed: 3200, balanced: 5600, quality: 8500 }[config.mode];
     const started = Date.now();
     traceEvent('scrape.explicit', {
       researchBlockId: config.researchBlockId,
       urls,
-      maxChars: budget,
     });
-    const retain = config.report && config.mode === 'quality';
-    const read = (target: string) =>
-      Scraper.scrape(target, config.session, retain);
+    const read = (target: string) => Scraper.scrape(target, config.session);
     const sources = await Promise.all(
       urls.map((url) => {
         const item = {
           content: '',
           metadata: { url, title: new URL(url).hostname },
         };
-        return retain
-          ? readReportEvidence(
-              config.session,
-              item,
-              read,
-              budget,
-              config.question,
-            )
-          : readEvidence(item, read, budget, config.question);
+        return readReportEvidence(config.session, item, read);
       }),
     );
     const results = sources.filter((item) => !!item);

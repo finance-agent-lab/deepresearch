@@ -2,10 +2,7 @@ import { deflateRawSync, inflateRawSync } from 'node:zlib';
 import type { Chunk } from '@/lib/types';
 import type SessionManager from '@/lib/session';
 import { traceEvent } from '../../../../../trace.ts';
-import { evidencePassages } from '../../../../../utils/pdfEvidence.ts';
 import {
-  excerptFromPage,
-  isWebUrl,
   readEvidence,
   sourceKey,
   type OriginalPage,
@@ -16,14 +13,17 @@ import { unusablePage } from './webQuality.ts';
 // Keep extracted text off SessionManager, research steps, snapshots and traces.
 // The byte budget is per live report, in addition to per-download parser limits.
 const maxStoredBytes = 64 * 1024 * 1024;
-type StoredPage = Omit<OriginalPage, 'content'> & { bytes: Buffer };
+type StoredPage = Omit<OriginalPage, 'content'> & {
+  bytes: Buffer;
+  characters: number;
+};
 type Entry = {
   attempts: number;
   pending?: Promise<OriginalPage>;
   page?: StoredPage;
-  released?: boolean;
+  storageLimited?: boolean;
   questions: Set<string>;
-  excerpts: Set<string>;
+  delivered?: boolean;
 };
 type Library = {
   entries: Map<string, Entry>;
@@ -55,43 +55,75 @@ function unpack({ bytes, ...page }: StoredPage): OriginalPage {
   return { ...page, content: inflateRawSync(bytes).toString() };
 }
 
-// A prior reading step is an attempt, not proof that the URL was readable.
-// Allow one retry of an inaccessible original. Never redownload a good one.
+// A failed download and an unselected result that could not fit in the
+// library each get one more attempt. Only accept() records delivery.
+function canRetry(entry: Entry) {
+  return !entry.delivered && entry.attempts < 2;
+}
+
 export function readingStatus(session: object, source: Chunk) {
   const { url, query } = source.metadata;
   const entry = libraries.get(session)?.entries.get(sourceKey(url));
   if (!entry) return 'new';
-  if (entry.page || entry.pending)
-    return entry.questions.has(query) ? 'skip' : 'cached';
-  return !entry.released && entry.attempts < 2 ? 'retry' : 'skip';
+  if (entry.questions.has(query)) return 'skip';
+  if (entry.page || entry.pending) return 'cached';
+  return canRetry(entry) ? 'retry' : 'skip';
 }
 
 export async function readReportEvidence(
   session: SessionManager,
   source: Chunk,
   read: PageReader,
-  limit: number,
-  question = '',
   failed?: (reason: string) => void,
 ) {
+  const candidate = await readReportCandidate(session, source, read, failed);
+  if (!candidate) return;
+  if (candidate.delivered()) {
+    failed?.('unchanged');
+    return;
+  }
+  candidate.accept();
+  return candidate.result;
+}
+
+// A successful download is not a delivery. Ranked searches can reject a
+// preview or a copy after the whole wave finishes. Keep those originals in
+// the library without preventing their later selection in another batch.
+export type ReportCandidate = {
+  result: Chunk;
+  delivered: () => boolean;
+  accept: () => void;
+};
+
+export async function readReportCandidate(
+  session: SessionManager,
+  source: Chunk,
+  read: PageReader,
+  failed?: (reason: string) => void,
+): Promise<ReportCandidate | undefined> {
   const library = libraryFor(session);
   const key = sourceKey(source.metadata.url);
   let entry = library.entries.get(key);
   if (!entry) {
-    entry = { attempts: 0, questions: new Set(), excerpts: new Set() };
+    entry = { attempts: 0, questions: new Set() };
     library.entries.set(key, entry);
   }
   const cached = !!entry.page;
   const shared = !!entry.pending;
   if (!cached && !shared) {
-    if (entry.released || entry.attempts >= 2) return;
+    if (!canRetry(entry)) {
+      failed?.(entry.delivered ? 'unchanged' : 'unavailable');
+      return;
+    }
     entry.attempts++;
+    // A fresh read can be smaller. Share one compression decision among
+    // concurrent callers, without carrying it into the next attempt.
+    delete entry.storageLimited;
     entry.pending = Promise.resolve().then(() => read(source.metadata.url));
   }
   const pending = entry.pending;
   let original: OriginalPage | undefined;
   let excerptCharacters = 0;
-  let reduced = false;
   try {
     const result = await readEvidence(
       source,
@@ -99,12 +131,9 @@ export async function readReportEvidence(
         original = entry.page ? unpack(entry.page) : await pending!;
         return original;
       },
-      limit,
-      question,
       failed,
     );
     excerptCharacters = result?.content.length ?? 0;
-    reduced = !!result?.metadata.excerptReduced;
     const issue = result && unusablePage(result);
     // A placeholder is not the original. Leave this URL eligible for the
     // bounded retry. A topical mismatch, however, can change with the query.
@@ -113,35 +142,46 @@ export async function readReportEvidence(
       return;
     }
     if (result && original && libraries.get(session) === library) {
-      if (!entry.page && !entry.released) {
-        const { title, content, pdf, publishedDate } = original;
+      if (!entry.page && !entry.storageLimited) {
+        const { title, content, pdf, pdfSegments, publishedDate } = original;
         const bytes = deflateRawSync(content, { level: 1 });
-        if (library.bytes + bytes.length <= maxStoredBytes) {
+        const stored = bytes.length + Buffer.byteLength(title, 'utf8') +
+          (pdfSegments ? Buffer.byteLength(JSON.stringify(pdfSegments)) : 0);
+        if (library.bytes + stored <= maxStoredBytes) {
           entry.page = {
-            title: title.slice(0, 300),
+            title,
             bytes,
+            characters: content.length,
+            method: original.method,
+            tableFormat: original.tableFormat,
+            webVisualStart: original.webVisualStart,
+            pdfSegments,
             pdf,
             publishedDate,
           };
-          library.bytes += bytes.length;
+          library.bytes += stored;
         } else {
-          entry.released = true;
+          entry.storageLimited = true;
         }
       }
-      if (source.metadata.query) entry.questions.add(source.metadata.query);
-      if (issue) {
+      const { query } = source.metadata;
+      if (issue && query) {
+        entry.questions.add(query);
         failed?.(issue);
         return;
       }
-      // A search for a different topic can select the very same paragraphs.
-      // The user may still explicitly request that document by URL.
-      if (source.metadata.query && entry.excerpts.has(result.content)) {
-        failed?.('unchanged');
-        return;
-      }
-      entry.excerpts.add(result.content);
+      const record = entry;
+      return {
+        result,
+        // Check at selection time too: a concurrent search sharing this
+        // download may have selected it while other reads were pending.
+        delivered: () => !!query && !!record.delivered,
+        accept() {
+          if (query) record.questions.add(query);
+          record.delivered = true;
+        },
+      };
     }
-    return result;
   } finally {
     if (entry.pending === pending) delete entry.pending;
     traceEvent('search.original', {
@@ -150,58 +190,9 @@ export async function readReportEvidence(
       shared,
       attempts: entry.attempts,
       retained: !!entry.page,
-      storageLimit: entry.released,
+      storageLimit: entry.storageLimited,
       characters: original?.content.length,
-      maxChars: limit,
       excerptCharacters,
-      reduced,
     });
   }
-}
-
-// A writing-time follow-up is strictly local. It cannot trigger a new request,
-// use an uploaded file as a website or silently promote a visual transcription.
-export function rereadEvidence(
-  session: object,
-  source: Chunk,
-  question: string,
-  maxChars = 4000,
-): Chunk | undefined {
-  const m = source.metadata;
-  if (
-    !isWebUrl(m.url) ||
-    m.fileId ||
-    m.unverified ||
-    (m.method && m.method !== 'native') ||
-    m.evidenceType !== 'excerpt' ||
-    !question.trim() ||
-    !Number.isSafeInteger(maxChars) ||
-    maxChars < 1
-  )
-    return;
-  const page = libraries.get(session)?.entries.get(sourceKey(m.url))?.page;
-  if (!page) return;
-  const original = unpack(page);
-  const limit = Math.min(maxChars, 8500);
-  const item = excerptFromPage(source, original, limit, question);
-  if (!item) return;
-  const content = evidencePassages(item)
-    .filter((p) => !p.needsReview)
-    .map((p) => p.content)
-    .join('\n\n');
-  if (!content) return;
-  const metadata = { ...item.metadata };
-  // A new excerpt may refer to a different physical page of this document.
-  delete metadata.page;
-  const result = { content, metadata };
-  if (unusablePage({ content, metadata: { ...metadata, query: question } }))
-    return;
-  traceEvent('search.reread', {
-    url: m.url,
-    characters: original.content.length,
-    maxChars: limit,
-    excerptCharacters: content.length,
-    reduced: !!metadata.excerptReduced,
-  });
-  return result;
 }

@@ -23,10 +23,11 @@ two-period comparison might look like this.
 }
 ```
 
-`sourceIndices` references the one-based positions in `sources`. The chat UI
-compares plotted values against those results when provided. This check does
-not establish that the model chose the correct units, dates or interpretation.
-Charts based entirely on user-provided data can omit this field.
+Each entry in `sourceIndices` is a one-based position in `sources`. For
+charts drawn from research excerpts, the renderer checks the approved chart
+configuration and matches every point to its recorded source, page and quote.
+Daily price charts use the dated market records. These checks cannot establish
+whether the chosen series or units answer the research question.
 
 See the [chart catalog](../../apps/web/src/lib/charts/catalog.ts) for supported combinations,
 selection rules and sample options. The chat renderer accepts `echart` and
@@ -89,7 +90,7 @@ The API accepts a JSON object in the request body, where you define the enabled 
   "sources": ["web"],
   "query": "Urban heat islands",
   "history": [
-    ["human", "Hi, how are you?"],
+    ["user", "Hi, how are you?"],
     ["assistant", "I am doing well, how can I help you today?"]
   ],
   "systemInstructions": "Compare measured outcomes in different climates.",
@@ -97,7 +98,7 @@ The API accepts a JSON object in the request body, where you define the enabled 
 }
 ```
 
-Use the exact `providerId` and chat model key returned by `/api/providers`. Environment-based connections use `env-openai`. The server accepts only official OpenAI connections. Remove the legacy `embeddingModel` field before sending a request. Supplying it returns HTTP 400.
+Use the exact `providerId` and chat model key returned by `/api/providers`. Environment-based connections use `env-openai`. The server accepts only official OpenAI connections. Unknown fields and unsupported history roles return HTTP 400.
 
 ### Request Parameters
 
@@ -107,6 +108,11 @@ Use the exact `providerId` and chat model key returned by `/api/providers`. Envi
 - **`sources`** (array, required): Which search sources to enable. Available values:
 
   - `web`, `academic`, `discussions`.
+
+  Enable `web` and include each requested URL in the current query. The default
+  deep research mode accepts up to 32 requested URLs. With `deepResearch` set
+  to false, the limit is 3. If the request exceeds the limit, split it into
+  batches. Wrap signed URLs in angle brackets to preserve trailing punctuation.
 
 - **`optimizationMode`** only sets the budget when `deepResearch` is false. It then defaults to `speed`. Supported values are
 
@@ -118,18 +124,20 @@ Use the exact `providerId` and chat model key returned by `/api/providers`. Envi
 
 - **`systemInstructions`** (string, optional): Custom instructions provided by the user to guide the AI's response. These instructions are treated as user preferences and have lower priority than the system's core instructions. For example, you can specify a particular writing style, format, or focus area.
 
-- **`history`** (array, optional): An array of message pairs representing the conversation history. Each pair consists of a role (either 'human' or 'assistant') and the message content. This allows the system to use the context of the conversation to refine results. Example:
+- **`history`** (array, optional): An array of message pairs representing the conversation history. Each pair consists of a role (either 'user' or 'assistant') and the message content. This allows the system to use the context of the conversation to refine results. Example:
 
   ```json
   [
-    ["human", "What is Vane?"],
+    ["user", "What is Vane?"],
     ["assistant", "Vane is an AI-powered search engine..."]
   ]
   ```
 
-  Send completed turns before the current query, in order. For a retry, stop before the turn being replaced. An explicit follow-up such as “Expand chapter 3” keeps the original brief and recent edits. The planner and writer can use a compact outline from the previous public answer to identify the chapter. Fact checks and final review receive the relevant user requests and the current evidence. Earlier answers and citation numbers do not count as evidence.
+  Send earlier user questions and completed, shareable answers in order. For a retry, stop before the turn being replaced. An explicit follow-up such as “Expand chapter 3” keeps the original brief and recent edits. The planner and writer can use the relevant public answer to identify the chapter. Fact checks and final review receive the relevant user requests and the current evidence. Earlier answers and citation numbers do not count as evidence.
 
-  Recognized follow-ups retain attachment-only or supplied-link restrictions until the user explicitly changes them. Supply authorized URLs again in the current query. Start a separate topic with “New topic” or an empty history. Language cues are heuristic. For strict isolation, omit private content from history and disable external sources in the request. The chat client excludes answers based on uploads from later history, even if the user has since removed the upload.
+  Recognized follow-ups retain attachment-only or supplied-link restrictions until the user explicitly changes them. Supply authorized URLs again in the current query. Start a separate topic with “New topic” or an empty history. The model interprets the source restrictions in the request. For strict isolation, omit private content from history and disable external sources in the request. The chat client excludes answers based on uploads from later history, even if the user has since removed the upload.
+
+  The chat client keeps the original wording of a question the server accepted even if generation later failed. A follow-up can therefore contain consecutive `user` entries. Failed drafts, rejected submissions and error messages are excluded. Regenerating a stored turn sends only the history before that turn. Requests to the media and suggestion endpoints use completed turns only.
 
 - **`stream`** (boolean, optional): When set to `true`, enables streaming responses. Default is `false`.
 

@@ -27,11 +27,7 @@ export interface Message extends BaseMessage {
   errorMessage?: string | null;
 }
 
-export interface File {
-  fileName: string;
-  fileExtension: string;
-  fileId: string;
-}
+export type File = import('@/lib/hooks/uploadBatch').UploadedFile;
 
 export interface Widget {
   widgetType: string;

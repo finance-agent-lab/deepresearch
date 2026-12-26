@@ -277,7 +277,6 @@ export default function QuickConnect() {
             仅支持 OpenAI 官方接口 <code>{OPENAI_BASE_URL}</code>。也可以通过{' '}
             <code>.env.local</code> 配置密钥和模型。
           </p>
-          <p>旧版第三方连接已停用，原始配置仍保留在本机。</p>
         </div>
       </details>
       <SetupPreview />

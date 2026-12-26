@@ -15,11 +15,12 @@ import Citation from '../Citation';
 import CodeBlock from '../CodeBlock';
 import {
   chartDisclosure,
-  comparison,
+  isTwoPeriodChart,
   parseChart,
   type ChartData,
 } from './parse';
 import type { mountChart } from './engine';
+import { chartTable } from './table';
 
 export function ChartPending() {
   return (
@@ -33,53 +34,7 @@ export function ChartPending() {
 }
 
 function DataTable({ data }: { data: ChartData }) {
-  const first = data.series[0];
-  const names = data.series.map((s, i) => s.name || `Series ${i + 1}`);
-  let columns: string[];
-  let rows: (string | number | null)[][];
-  if (first.type === 'pie') {
-    columns = ['Category', first.name || 'Value'];
-    rows = first.data.map((d) => [d.name, d.value]);
-  } else if (first.type === 'candlestick') {
-    const volume = data.series[1];
-    columns = ['Date', 'Open', 'Close', 'Low', 'High'];
-    if (volume) columns.push(data.secondaryAxis?.name || 'Volume');
-    rows = first.data.map((point, i) => [
-      data.xAxis!.data![i],
-      ...point,
-      ...(volume?.type === 'bar' ? [volume.data[i]] : []),
-    ]);
-  } else if (first.type === 'scatter') {
-    columns = ['Series', data.xAxis?.name || 'X', data.yAxis?.name || 'Y'];
-    rows = data.series.flatMap((s, i) =>
-      s.type === 'scatter'
-        ? s.data.map((p) =>
-            Array.isArray(p) ? [names[i], ...p] : [p.name, ...p.value],
-          )
-        : [],
-    );
-  } else {
-    const [categories, value] = data.xAxis?.data
-      ? [data.xAxis, data.yAxis]
-      : [data.yAxis, data.xAxis];
-    columns = [
-      categories?.name || 'Category',
-      ...names.map((name, i) => {
-        const series = data.series[i];
-        const unit =
-          'yAxisIndex' in series && series.yAxisIndex === 1
-            ? data.secondaryAxis?.name
-            : value?.name;
-        return unit && unit !== name ? `${name} (${unit})` : name;
-      }),
-    ];
-    rows = (categories?.data || []).map((category, i) => [
-      category,
-      ...data.series.map((s) =>
-        s.type === 'line' || s.type === 'bar' ? s.data[i] : null,
-      ),
-    ]);
-  }
+  const { columns, rows } = chartTable(data);
   return (
     <div className="max-h-80 overflow-auto">
       <table className="w-full whitespace-nowrap text-right text-sm tabular-nums">
@@ -182,7 +137,7 @@ function EChart({
     );
   }
 
-  const change = comparison(data);
+  const compact = isTwoPeriodChart(data);
   const title = data.title?.text || data.series[0].name || 'Chart';
   return (
     <figure className="not-prose my-5 min-w-0 overflow-hidden rounded-2xl border border-light-200 dark:border-dark-200 bg-white dark:bg-dark-secondary p-3 sm:p-4 text-slate-900 dark:text-slate-100">
@@ -233,11 +188,6 @@ function EChart({
           )}
         </div>
       </div>
-      {change && (
-        <p className="text-sm font-medium tabular-nums text-teal-700 dark:text-teal-300 mb-2">
-          {change}
-        </p>
-      )}
       {view === 'Chart' && (
         <div className="relative">
           <div
@@ -246,7 +196,7 @@ function EChart({
             aria-label={title}
             className={cn(
               'w-full',
-              change
+              compact
                 ? 'h-32'
                 : data.series[0].type === 'candlestick'
                   ? 'h-[360px] sm:h-[400px]'
@@ -285,9 +235,19 @@ function EChart({
       {data.sourceIndices && (
         <div className="mt-3 flex flex-wrap items-center gap-1.5 border-t border-light-200 dark:border-dark-200 pt-3 text-xs text-slate-500 dark:text-slate-400">
           数据来源
-          {Array.from(new Set(data.sourceIndices)).map((id) => (
-            <Citation key={id} sources={sources} sourceid={String(id)} chart />
-          ))}
+          {Array.from(new Set(data.sourceIndices)).flatMap((id) => {
+            const pages = parsed.pages?.get(id) ?? [undefined];
+            return pages.map((page) => (
+              <Citation
+                key={`${id}-${page}`}
+                sources={sources}
+                sourceid={String(id)}
+                page={page?.toString()}
+                multipage={pages.length > 1}
+                chart
+              />
+            ));
+          })}
         </div>
       )}
     </figure>

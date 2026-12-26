@@ -1,18 +1,17 @@
 import { requestError } from '@/lib/agents/search/errors';
 import handleVideoSearch from '@/lib/agents/media/video';
 import ModelRegistry from '@/lib/models/registry';
-import { ModelWithProvider } from '@/lib/models/types';
-
-interface VideoSearchBody {
-  query: string;
-  chatHistory: any[];
-  chatModel: ModelWithProvider;
-}
+import { mediaRequest } from '@/lib/agents/requests';
 
 export const POST = async (req: Request) => {
   try {
-    const body: VideoSearchBody = await req.json();
-
+    const parsed = mediaRequest.safeParse(await req.json().catch(() => null));
+    if (!parsed.success)
+      return Response.json(
+        { message: 'Invalid request body' },
+        { status: 400 },
+      );
+    const body = parsed.data;
     const registry = new ModelRegistry();
 
     const llm = await registry.loadChatModel(
@@ -22,10 +21,7 @@ export const POST = async (req: Request) => {
 
     const videos = await handleVideoSearch(
       {
-        chatHistory: body.chatHistory.map(([role, content]) => ({
-          role: role === 'human' ? 'user' : 'assistant',
-          content,
-        })),
+        chatHistory: body.chatHistory,
         query: body.query,
       },
       llm,

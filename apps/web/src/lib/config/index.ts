@@ -240,9 +240,10 @@ class ConfigManager {
   public updateModelProvider(id: string, name: string, raw: unknown) {
     const provider = this.stored(id);
     const config = parseOpenAIConfig(raw);
+    if (provider.chatModels.some((model) => model.key === config.chatModel))
+      throw new ModelConfigError('模型 ID 已存在。');
     provider.name = this.name(name);
-    // Existing files may carry retired fields. Keep them on disk only.
-    provider.config = { ...provider.config, ...config };
+    provider.config = config;
     provider.hash = hashObj(provider.config);
     this.saveConfig();
     return provider;

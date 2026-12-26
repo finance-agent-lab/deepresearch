@@ -13,6 +13,13 @@ export const messages = sqliteTable('messages', {
     enum: ['speed', 'balanced', 'quality', 'deepResearch'],
   }),
   errorMessage: text('errorMessage'),
+  replacement: text('replacement', { mode: 'json' }).$type<{
+    selection: import('./saveChat').ChatSelection;
+    backendId: string;
+    query: string;
+    createdAt: string;
+    optimizationMode: import('../hooks/researchMode').ResearchMode;
+  }>(),
   createdAt: text('createdAt').notNull(),
   responseBlocks: text('responseBlocks', { mode: 'json' })
     .$type<Block[]>()
@@ -25,6 +32,7 @@ export const messages = sqliteTable('messages', {
 export interface DBFile {
   name: string;
   fileId: string;
+  contentId: string;
   pdfNote?: string;
   visual?: { recognized: number; skipped: number };
 }

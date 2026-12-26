@@ -102,7 +102,6 @@ export function visionModel() {
   const model =
     process.env.OPENAI_VISION_MODEL?.trim() ||
     process.env.OPENAI_CHAT_MODEL?.trim() ||
-    process.env.OPENAI_MODEL?.trim() ||
     DEFAULT_CHAT_MODEL;
   try {
     return assertChatModel(model);

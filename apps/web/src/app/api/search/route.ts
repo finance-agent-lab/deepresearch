@@ -4,25 +4,12 @@ import { searchError, requestError } from '@/lib/agents/search/errors';
 import ModelRegistry from '@/lib/models/registry';
 import { z } from 'zod';
 import SessionManager from '@/lib/session';
-import type { ChatTurnMessage } from '@/lib/types';
+import { researchQuestion, researchRequest } from '@/lib/agents/requests';
 import APISearchAgent from '@/lib/agents/search/api';
 
-const model = z.object({
-  providerId: z.string().min(1),
-  key: z.string().min(1),
-});
-const searchRequest = z.object({
-  deepResearch: z.boolean().optional(),
-  optimizationMode: z.enum(['speed', 'balanced', 'quality']).optional(),
-  sources: z.array(z.enum(['web', 'academic', 'discussions'])),
-  chatModel: model,
-  embeddingModel: z.never().optional(),
-  query: z.string().trim().min(1),
-  history: z
-    .array(z.tuple([z.enum(['human', 'user', 'assistant']), z.string()]))
-    .default([]),
+const searchRequest = researchRequest.extend({
+  query: researchQuestion,
   stream: z.boolean().default(false),
-  systemInstructions: z.string().nullish(),
 });
 
 export const POST = async (req: Request) => {
@@ -47,18 +34,12 @@ export const POST = async (req: Request) => {
         body.chatModel.providerId,
         body.chatModel.key,
       );
-      const history: ChatTurnMessage[] = body.history.map((msg) => {
-        return msg[0] !== 'assistant'
-          ? { role: 'user', content: msg[1] }
-          : { role: 'assistant', content: msg[1] };
-      });
-
       const agent = new APISearchAgent();
 
       agent
         .searchAsync(session, {
           onReportProgress: (progress) => session.reportProgress(progress),
-          chatHistory: history,
+          chatHistory: body.history,
           config: {
             llm: llm,
             sources: body.sources,

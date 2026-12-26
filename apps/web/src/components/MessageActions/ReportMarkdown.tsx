@@ -1,7 +1,7 @@
 import { FileText } from 'lucide-react';
 import type { Section } from '@/lib/hooks/useChat';
 import { answerText } from '@/lib/hooks/chatStream';
-import { isResearchReport } from '@/lib/prompts/search/report';
+import { publicAnswerText } from '@/lib/utils/answerMarkdown';
 import { illustratedReport } from './illustratedReport';
 import { downloadFile, reportTitle } from './downloadFile';
 
@@ -9,10 +9,12 @@ export function isReportSection({ message, parsedTextBlocks }: Section) {
   return (
     message.status === 'completed' &&
     parsedTextBlocks.length > 0 &&
-    (message.responseBlocks.some((b) => b.type === 'reportReview') ||
-      message.optimizationMode === 'deepResearch' ||
-      isResearchReport(message.query) ||
-      parsedTextBlocks.some((t) => t.includes('执行摘要')))
+    message.responseBlocks.some(
+      (b) =>
+        b.type === 'reportReview' &&
+        b.digest?.length === 64 &&
+        !!b.data?.trim(),
+    )
   );
 }
 
@@ -30,7 +32,7 @@ export default function ReportMarkdown({
     const text = answerText(blocks);
     const sources = blocks.flatMap((b) => (b.type === 'source' ? b.data : []));
     downloadFile(
-      reportTitle(text) + '.md',
+      reportTitle(publicAnswerText(text)) + '.md',
       new Blob([illustratedReport(text, sources)], {
         type: 'text/markdown;charset=utf-8',
       }),

@@ -1,3 +1,7 @@
+import {
+  reportDigest,
+  verifiedReport,
+} from '../src/lib/utils/reportIntegrity.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { registerHooks } from 'node:module';
@@ -18,9 +22,11 @@ const sources = [
     metadata: { title: '未引用', url: 'https://unused.example/' },
   },
   {
-    content: '[PDF 第 2 页] 年报',
+    content: '年报',
     metadata: {
       url: 'file_id://private-key',
+      page: 2,
+      retrievalMethod: 'original',
       fileName: '/hidden/folder/年报.pdf',
     },
   },
@@ -58,10 +64,17 @@ test('Markdown preserves raw chart code and original citation indices, without l
 
 test('review survives replay once, outside message body and follow-up history, only on successful generation', async () => {
   async function* write(broken = false) {
-    yield { contentChunk: article, additionalInfo: { reportReview: review } };
+    yield {
+      contentChunk: article,
+      additionalInfo: {
+        reportReview: review,
+        reportDigest: reportDigest(article, sources, review),
+      },
+    };
     if (broken) throw new Error('interrupted');
   }
   const session = SessionManager.createSession();
+  session.emitBlock({ id: 'refs', type: 'source', data: sources });
   await session.streamText(write());
   session.emit('end', {});
   const replay = [];
@@ -76,18 +89,15 @@ test('review survives replay once, outside message body and follow-up history, o
   );
   assert.deepEqual(
     blocks.map((b) => b.type),
-    ['text', 'reportReview'],
+    ['source', 'text', 'reportReview'],
   );
-  assert.equal(blocks[1].data, review);
+  assert.equal(blocks[2].data, review);
   assert.equal(answerText(blocks), article);
   assert.deepEqual(
     completedHistory([
       { status: 'completed', query: '研究', responseBlocks: blocks },
     ]),
-    [
-      ['human', '研究'],
-      ['assistant', article],
-    ],
+    [['user', '研究']],
   );
   const failed = new SessionManager();
   await assert.rejects(failed.streamText(write(true)), /interrupted/);
@@ -110,7 +120,7 @@ const mocks = {
         }
         yield {
           contentChunk: ${JSON.stringify(article)},
-          additionalInfo: result.report ? { reportReview: ${JSON.stringify(review)} } : {},
+          additionalInfo: result.report ? { reportReview: ${JSON.stringify(review)},reportDigest:${JSON.stringify(reportDigest(article, sources.slice(0, 3), review))} } : {},
         };
         if (input.followUp === 'fail') throw new Error('Report verification failed');
       }
@@ -237,4 +247,50 @@ test('a bare topic without mode flags uses the report writer and exports the rev
   const body = await res.json();
   assert.ok(body.reportMarkdown.includes(article));
   assert.equal(body.reportReview, review);
+});
+
+test('every approved report binds the final review, all source fields and the exact prose in one snapshot', async () => {
+  const approved = [
+    { id: 's', type: 'source', data: sources },
+    { id: 't', type: 'text', data: article },
+    {
+      id: 'r',
+      type: 'reportReview',
+      data: review,
+      digest: reportDigest(article, sources, review),
+    },
+  ];
+  assert.equal(
+    verifiedReport(JSON.parse(JSON.stringify(approved))).text,
+    article,
+  );
+  for (const alter of [
+    (b) => b[0].data.reverse(),
+    (b) => (b[0].data[1].metadata.fileName = '未审阅的另一份.pdf'),
+    (b) => (b[0].data[1].content += '遗漏'),
+    (b) => (b[1].data += '尾注'),
+    (b) => (b[2].data += '通过'),
+    (b) => b.push(b[2]),
+    (b) => b.pop(),
+  ]) {
+    const blocks = structuredClone(approved);
+    alter(blocks);
+    assert.equal(verifiedReport(blocks), undefined);
+  }
+  const session = SessionManager.createSession();
+  session.emitBlock(approved[0]);
+  await assert.rejects(
+    session.streamText([
+      {
+        contentChunk: article,
+        additionalInfo: {
+          reportBlock: 1,
+          reportReview: review,
+          reportDigest: 'a'.repeat(64),
+        },
+      },
+    ]),
+    /verification failed/,
+  );
+  assert.ok(!session.getAllBlocks().some((b) => b.type === 'reportReview'));
 });

@@ -2,8 +2,11 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { reviewQuoteLocations } from '../src/lib/agents/search/reportQuoteLocations.ts';
 import { citationReview } from '../src/lib/agents/search/reportGrounding.ts';
+import {
+  auditProse,
+  chapterLines,
+} from '../src/lib/agents/search/reportProse.ts';
 import { checkFinancialLine } from '../src/lib/agents/search/financialReview.ts';
-import { createNumberAudit } from '../src/lib/agents/search/reportAudit.ts';
 import { evidenceContext } from '../src/lib/agents/search/evidence.ts';
 
 const source = (content, metadata = {}) => ({
@@ -20,6 +23,187 @@ const supported = (sourceIndex, page, quote) => ({
   reversal: '范围改变',
 });
 
+test('two counterpassages in one source row bind distinct source and manuscript phrases before the full audit', () => {
+  const originals = ['试验区同步更换了面层。', '对照区也出现降温。'];
+  const sources = [source(originals.join(''))];
+  const section = {
+    section: '绿化效果',
+    supporting: [],
+    counter: originals.map((quote) => ({ sourceIndex: 1, quote })),
+  };
+  const text = [
+    '## 绿化效果',
+    '',
+    '试验区同时更换铺装[1]。对照区气温同样下降[1]。',
+    '',
+    '铺装本身会影响吸热，因此无法分离种植的贡献。两地可能受相同天气影响，不能排除共同趋势。',
+  ].join('\n');
+  const lines = text.split('\n').map((text, i) => ({ line: i + 1, text }));
+  const grounding = citationReview(text, sources);
+  const sections = [section];
+  const loc = reviewQuoteLocations(
+    evidenceContext(sources),
+    sources,
+    grounding.targets,
+    lines,
+    chapterLines(text, sections),
+  );
+  const [a, b] = loc.chapters[0].counter.map((c) => c.quoteToken);
+  assert.ok(a && b && a !== b);
+  assert.deepEqual(
+    [a, b].map((q) => loc.lookup(q).text),
+    originals,
+  );
+  const token = (phrase) =>
+    Object.entries(
+      Object.assign({}, ...loc.manuscript.map((l) => l.phrases)),
+    ).find(([, value]) => value === phrase)[0];
+  const decision = {
+    chapterChecks: [
+      {
+        line: 3,
+        interpretationLine: 5,
+        treatment: 'analysis',
+        argument: {
+          judgment: token('因此无法分离种植的贡献'),
+          reason: token('铺装本身会影响吸热'),
+          challenge: token('两地可能受相同天气影响'),
+        },
+        counterChecks: [
+          {
+            counterIndex: 1,
+            disposition: 'accepted',
+            line: 3,
+            quote: a,
+            observation: token('试验区同时更换铺装'),
+            reason: token('铺装本身会影响吸热'),
+            effect: token('因此无法分离种植的贡献'),
+          },
+          {
+            counterIndex: 2,
+            disposition: 'accepted',
+            line: 3,
+            quote: b,
+            observation: token('对照区气温同样下降'),
+            reason: token('两地可能受相同天气影响'),
+            effect: token('不能排除共同趋势'),
+          },
+        ],
+      },
+    ],
+    evidenceChecks: [
+      { id: 1, line: 3, claim: token('试验区同时更换铺装'), quote: a },
+    ],
+  };
+  for (const bad of [{ quote: b }, { line: 5 }, { observation: '@m999' }]) {
+    const copy = structuredClone(decision);
+    Object.assign(copy.chapterChecks[0].counterChecks[0], bad);
+    const before = structuredClone(copy);
+    assert.ok(loc.resolve(copy));
+    assert.deepEqual(copy, before);
+  }
+  assert.match(
+    loc.resolve({ edits: [{ replacement: '误用 @m1' }] }),
+    /private/,
+  );
+  assert.equal(loc.resolve(decision), undefined);
+  assert.doesNotMatch(JSON.stringify(decision), /@[mq]\d/);
+  const audit = () =>
+    auditProse(text, sections, true, decision.chapterChecks, null);
+  assert.deepEqual(audit().issues, []);
+  assert.deepEqual(grounding.verify(decision.evidenceChecks), []);
+  const check = decision.chapterChecks[0].counterChecks[0];
+  assert.equal(check.reasonLine, 5);
+  assert.equal(check.effectLine, 5);
+  const repeated = text + '\n\n另一种说法是铺装本身会影响吸热，但没有说明温度差异。';
+  const inspect = () => auditProse(repeated, sections, true, decision.chapterChecks, null);
+  assert.equal(inspect().counterEvidence[0].reasonLine, 5);
+  delete check.reasonLine;
+  assert.match(inspect().issues.join(' '), /reason 未唯一定位/);
+  check.reasonLine = 3;
+  assert.equal(audit().status, 'failed');
+  check.reasonLine = 5;
+  check.effect = check.reason;
+  assert.equal(audit().status, 'failed');
+  check.effect = '审稿人另行给出的解释';
+  assert.equal(audit().status, 'failed');
+});
+
+test('compact review retains all prose and originals, counter addresses and disputed evidence', () => {
+  const quote = '末行勘误明确撤销前列样本。';
+  const sources = [
+    source('首行记录样本范围。\n' + '中间记录完整保留。\n'.repeat(60) + quote),
+    source('另一项调查指出样本来源发生变化。\n尾注说明了变更日期。'),
+  ];
+  const targets = sources.map((_, i) => ({ id: i + 1, sourceIndex: i + 1, page: 0 }));
+  const manuscript = [{ line: 1, text: '尾注指出样本发生了变化[2]。' }];
+  const chapters = [{ proseLines: [1], counter: [{ sourceIndex: 1, quote }] }];
+  const context = evidenceContext(sources);
+  const complete = reviewQuoteLocations(context, sources, targets, manuscript, chapters);
+  const compact = reviewQuoteLocations(context, sources, targets, manuscript, chapters, {
+    rebuttalPages: new Set(['2/0']),
+  });
+  const rows = compact.numberedEvidence.split('\n').map(JSON.parse);
+  assert.deepEqual(rows.map((r) => r.content), sources.map((s) => s.content));
+  assert.deepEqual(compact.manuscript, manuscript);
+  assert.ok(compact.numberedEvidence.length < complete.numberedEvidence.length);
+  assert.equal(compact.lookup(compact.chapters[0].counter[0].quoteToken).text, quote);
+  const texts = (loc) => loc.sourceTokens.map(loc.lookup).filter((r) => r.sourceIndex === 2);
+  assert.ok(texts(complete).length);
+  assert.deepEqual(texts(compact), texts(complete));
+});
+
+test('a long counter gets a bounded address inside the full original without borrowing a nested counter', () => {
+  const short =
+    '上期业务收入同比下降，统计范围相同。\n本期业务收入同比上升，统计范围相同。';
+  const note =
+    '本期业务收入同时包含一笔合同补偿金，双方确认补偿仅限本期，尚未约定下一期的补偿条件。';
+  const long =
+    short +
+    '\n' +
+    note +
+    '\n' +
+    '尚需核实补偿以外的其他收入明细及成本确认时点。';
+  assert.ok(long.length > 100);
+  const sources = [source(long)];
+  const chapters = [
+    { sourceIndex: 1, quote: short },
+    { sourceIndex: 1, quote: long },
+    { sourceIndex: 1, quote: long + '原件不存在的文字。' },
+    { sourceIndex: 1, quote: long, needsReview: true },
+  ].map((p) => ({ proseLines: [1], counter: [p] }));
+  const loc = reviewQuoteLocations(
+    evidenceContext(sources),
+    sources,
+    [{ id: 1, sourceIndex: 1, page: 0 }],
+    [],
+    chapters,
+  );
+  const [first, second, absent, unverified] = loc.chapters.map(
+    (c) => c.counter[0],
+  );
+  assert.equal(loc.lookup(first.quoteToken).text, short);
+  assert.equal(second.quote, long);
+  assert.equal(second.quoteTokenText, note);
+  assert.equal(loc.lookup(second.quoteToken).text, note);
+  assert.equal(absent.quoteToken, undefined);
+  assert.equal(unverified.quoteToken, undefined);
+  const review = {
+    chapterChecks: [
+      {},
+      { counterChecks: [{ counterIndex: 1, quote: first.quoteToken }] },
+    ],
+  };
+  const issue = loc.resolve(review);
+  assert.match(issue, /Chapter 2, counterIndex 1/);
+  assert.ok(issue.includes(second.quoteToken));
+  const entry = review.chapterChecks[1].counterChecks[0];
+  assert.equal(entry.quote, first.quoteToken);
+  entry.quote = second.quoteToken;
+  assert.equal(loc.resolve(review), undefined);
+  assert.equal(entry.quote, note);
+});
+
 test('the missed counter in the two archived monthly reviews is recovered only via an exact source address', () => {
   const monthly =
     '前11个月累计出口3298.4亿个、金额26116.4亿元，同比分别增长3.1%和102.6%；';
@@ -33,9 +217,11 @@ test('the missed counter in the two archived monthly reviews is recovered only v
   const audit = citationReview(line, sources);
   const context = evidenceContext(sources);
   const loc = reviewQuoteLocations(context, sources, audit.targets);
-  const display = JSON.parse(loc.numberedEvidence).content;
-  assert.equal(display.replace(/@q\d+ /g, ''), original);
-  const token = display.match(/(@q\d+) 前11个月累计出口/)[1];
+  const { content, locations } = JSON.parse(loc.numberedEvidence);
+  assert.equal(content, original);
+  const { token } = locations.find(
+    ({ start, end }) => content.slice(start, end) === monthly,
+  );
   for (const quote of [
     monthly.replace('个月', '月').slice(0, -1),
     monthly.replace('个月', '月'),
@@ -48,10 +234,7 @@ test('the missed counter in the two archived monthly reviews is recovered only v
       undefined,
     );
     assert.equal(finance.quote, quote);
-    assert.equal(
-      loc.retry(finance).includes('quote="' + token + '"'),
-      !quote.includes('102.7%'),
-    );
+    assert.equal(loc.retry(finance).includes('quote="' + token + '"'), false);
     assert.match(
       checkFinancialLine(line, finance, sources, mandate),
       /verbatim/,
@@ -209,25 +392,6 @@ test('only material in cited native passages can receive an address', () => {
   );
 });
 
-test('a located source cannot approve a changed number or bypass a reporting cutoff', () => {
-  const sources = [
-    source('本期营业收入达到1234万元。', { publishedDate: '2026-12-23' }),
-  ];
-  const line = '本期营业收入达到9234万元[1]。';
-  const audit = citationReview(line, sources);
-  const loc = reviewQuoteLocations(
-    evidenceContext(sources),
-    sources,
-    audit.targets,
-  );
-  const finance = supported(1, 0, '@q1');
-  assert.equal(loc.resolve({ chapterChecks: [{ finance }] }), undefined);
-  assert.match(checkFinancialLine(line, finance, sources, mandate), /截止/);
-  assert.deepEqual(createNumberAudit(sources, '报告', true)(line), [
-    '9234万元',
-  ]);
-});
-
 test('a full stop added to a verbatim clause is never evidence and cannot change its contents', () => {
   const body =
     '其中11月集成电路进口486亿个，同比增长3.6%，进口金额44424905万元，同比增长62.1%';
@@ -254,8 +418,8 @@ test('a full stop added to a verbatim clause is never evidence and cannot change
       quote: text + '。',
     };
     locations.resolve({ evidenceChecks: [check] });
-    assert.equal(check.quote, text === body ? body : text + '。');
-    assert.equal(audit.verify([check]).length === 0, text === body);
+    assert.equal(check.quote, text + '。');
+    assert.ok(audit.verify([check]).length);
   }
 });
 

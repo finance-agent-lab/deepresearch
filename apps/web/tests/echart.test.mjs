@@ -23,6 +23,14 @@ const line = {
   xAxis: { data: ['Q1', 'Q2'] },
   series: [{ type: 'line', data: [1200.5, 830] }],
 };
+function receipt(data, quote, page = 0) {
+  return {
+    code: JSON.stringify(data),
+    points: data.series[0].data.map((_, i) => ({ index: i + 1, page, quote })),
+  };
+}
+sources[0].metadata.evidenceType = 'excerpt';
+sources[0].metadata.verifiedFigures = [receipt(line, sources[0].content)];
 const parse = (input) => parseChart(JSON.stringify(input), sources);
 
 function blocks(text) {
@@ -52,11 +60,11 @@ test('citations only affect prose, not arrays or ordinary code', () => {
   const ordinary = '```js\nconst list = [1, 2];\n```';
   const json = JSON.stringify(line);
   const raw =
-    'Result[1] and `[1]`\n\n```ECHARTS\n' +
+    'Result[1] and `[1]`\n\n```echart\n' +
     json +
     '\n```\n\n' +
     ordinary +
-    '\n\n```\nechart\n' +
+    '\n\n```echart\n' +
     json +
     '\n```\n\nEnd[1]';
   const { markdown, speech } = prepareAnswerMarkdown(raw, sources, false);
@@ -149,7 +157,27 @@ test('factual figures cannot be sourced to headings, dates, PDF pages, or unrela
       }),
       evidence,
     );
+  assert.ok(check([55, 68]).error);
+  evidence[0].metadata.evidenceType = 'excerpt';
+  evidence[0].metadata.verifiedFigures = [
+    receipt(
+      {
+        sourceIndices: [1],
+        xAxis: { data: ['2023', '2024'] },
+        yAxis: { name: '亿元' },
+        series: [{ type: 'bar', data: [55, 68] }],
+      },
+      '2023年营收为55亿元。2024年营收为68亿元。',
+      12,
+    ),
+  ];
   assert.ok(check([55, 68]).data);
+  const receipts = evidence[0].metadata.verifiedFigures[0];
+  const removed = receipts.points.pop();
+  assert.ok(check([55, 68]).error);
+  receipts.points.push({ ...removed, index: 1 });
+  assert.ok(check([55, 68]).error);
+  receipts.points[1] = removed;
   assert.ok(check([68, 55]).error);
   assert.ok(check([55, 68], '%').error);
   assert.ok(check([55, 68], '万元').error);
@@ -213,7 +241,7 @@ test('validates source ids, numeric tokens, rows, gaps and JSON', () => {
     parse({ ...line, series: [{ type: 'line', data: [1200.5, 83] }] }).error,
   );
   assert.ok(
-    parse({ ...line, series: [{ type: 'line', data: [-14.2, 830] }] }).data,
+    parse({ ...line, series: [{ type: 'line', data: [-14.2, 830] }] }).error,
   );
   assert.ok(parse({ ...line, xAxis: { data: ['a', 'b', 'c'] } }).error);
   assert.ok(parseChart('{bad', []).error);
@@ -224,9 +252,20 @@ test('validates source ids, numeric tokens, rows, gaps and JSON', () => {
     graphic: { type: 'image' },
     title: { text: 'OK', link: 'javascript:bad' },
   });
-  assert.equal(unsafe.data.tooltip, undefined);
-  assert.equal(unsafe.data.graphic, undefined);
-  assert.deepEqual(unsafe.data.title, { text: 'OK' });
+  assert.ok(unsafe.error);
+  const sanitized = parseChart(
+    JSON.stringify({
+      ...line,
+      sourceIndices: undefined,
+      tooltip: { formatter: 'alert(1)' },
+      graphic: { type: 'image' },
+      title: { text: 'OK', link: 'javascript:bad' },
+    }),
+    [],
+  );
+  assert.equal(sanitized.data.tooltip, undefined);
+  assert.equal(sanitized.data.graphic, undefined);
+  assert.deepEqual(sanitized.data.title, { text: 'OK' });
 });
 
 test('rejects impossible candles, negative volume and mismatched axes', () => {
@@ -270,7 +309,7 @@ test('daily stock results preserve exchange dates and ECharts candle order', () 
   assert.ok(parseChart(JSON.stringify(chart), [source]).error);
 });
 
-test('annual scenario estimates render without presenting policy citations as data', () => {
+test('annual scenario tables retain every condition as written', () => {
   const raw = `### 市场规模预测
 单位为**亿元人民币／年**。
 
@@ -281,47 +320,8 @@ test('annual scenario estimates render without presenting policy citations as da
 | 乐观 | 62 | 246 | C |`;
   const { markdown, speech } = prepareAnswerMarkdown(raw, [], false);
   assert.equal(speech, raw);
-  assert.ok(!markdown.includes('| 情景 |'));
-  assert.match(markdown, /基准情景成立条件.*B/);
-  assert.equal(
-    prepareAnswerMarkdown(raw, [], false, '只要纯文字').markdown,
-    raw,
-  );
-  const [[lang, body]] = blocks(markdown);
-  assert.equal(lang, 'echart');
-  const chart = JSON.parse(body);
-  assert.equal(chart.yAxis.name, '亿元人民币／年');
-  assert.deepEqual(
-    chart.series.map((s) => s.data),
-    [
-      [34, 65],
-      [48, 143],
-      [62, 246],
-    ],
-  );
-  const legacy = {
-    ...chart,
-    title: '市场规模情景（分析师测算）',
-    sourceIndices: [1, 8],
-  };
-  assert.equal(parse(legacy).scenario, true);
-  assert.equal(parse(legacy).data.sourceIndices, undefined);
-  assert.ok(parse({ ...legacy, title: '历史实绩' }).error);
-  assert.equal(
-    blocks(prepareAnswerMarkdown(markdown, [], false).markdown).length,
-    1,
-  );
-  assert.equal(blocks(prepareAnswerMarkdown(raw, [], true).markdown).length, 0);
-  for (const text of [
-    raw.replace('143', '—'),
-    raw.replace('基准', '悲观'),
-    raw.replace('2030', '环节'),
-    raw.replace('预测', '实绩'),
-  ])
-    assert.equal(
-      blocks(prepareAnswerMarkdown(text, [], false).markdown).length,
-      0,
-    );
+  assert.equal(markdown, raw);
+  assert.deepEqual(blocks(markdown), []);
 });
 
 test('explicit modeled charts preserve validation of factual sources and shape', () => {
@@ -353,7 +353,7 @@ test('adjacent raw grids fold in either order without swallowing prose or code',
   );
 });
 
-test('multiple forecast tables with different units are converted independently', () => {
+test('multiple forecast tables with different units retain their original units', () => {
   const grid =
     '市场预测，单位：亿元。\n\n| 情景 | 2026 | 2030 |\n|---|---|---|\n| 悲观 | 1 | 2 |\n| 基准 | 2 | 3 |\n| 乐观 | 3 | 4 |';
   const { markdown } = prepareAnswerMarkdown(
@@ -361,13 +361,11 @@ test('multiple forecast tables with different units are converted independently'
     [],
     false,
   );
-  assert.deepEqual(
-    blocks(markdown).map(([, body]) => JSON.parse(body).yAxis.name),
-    ['亿元', '万元'],
-  );
+  assert.equal(markdown, grid + '\n\n' + grid.replace('亿元', '万元'));
+  assert.deepEqual(blocks(markdown), []);
 });
 
-test('segment forecast grids keep intermediate years and explain the largest differences', () => {
+test('segment forecast grids keep intermediate years and never add unstated differences', () => {
   const grid = `市场空间预测，单位：亿元。
 | 情景 | 环节 | 2026 | 2027 | 2028 |
 |---|---|---|---|---|
@@ -379,14 +377,8 @@ test('segment forecast grids keep intermediate years and explain the largest dif
 | 乐观 | 电网 | 3 | 8 | 12 |`;
   const { markdown, speech } = prepareAnswerMarkdown(grid, [], false);
   assert.equal(speech, grid);
-  assert.ok(markdown.includes('<details>'));
-  assert.ok(markdown.includes('| 乐观 | 电网 | 3 | 8 | 12 |'));
-  assert.match(markdown, /发电.*增加 5 亿元/);
-  assert.match(markdown, /电网.*相差 8 亿元/);
-  const panels = blocks(markdown).map(([, body]) => parseChart(body, []).data);
-  assert.equal(panels.length, 2);
-  assert.deepEqual(panels[0].series[1].data, [2, 4, 5]);
-  assert.deepEqual(panels[1].series[2].data, [7, 12]);
+  assert.equal(markdown, grid);
+  assert.deepEqual(blocks(markdown), []);
   for (const broken of [
     grid.replace('电网', '发电'),
     grid.replace('12', '—'),
@@ -415,13 +407,10 @@ test('a single reference point can accompany a scatter series but cannot stand a
 });
 
 test('the research style stays scoped to reports and respects text-only requests', async () => {
-  const { isResearchReport, reportInstructions } =
+  const { reportInstructions } =
     await import('../src/lib/prompts/search/report.ts');
-  assert.ok(isResearchReport('请撰写一份半导体深度研究报告'));
-  assert.ok(!isResearchReport('请总结这份研报'));
-  assert.ok(!isResearchReport('明天天气怎么样？'));
-  assert.doesNotMatch(reportInstructions('行业研报，只要纯文字'), /```echart/);
-  const guide = reportInstructions('行业研报');
+  assert.doesNotMatch(reportInstructions(true, false, false), /```echart/);
+  const guide = reportInstructions(false, false, false);
   assert.match(guide, /sourceIndices/);
   assert.match(guide, /禁止自制模拟数据图/);
   assert.doesNotMatch(guide, /"basis":"estimate"/);
@@ -469,7 +458,14 @@ test('visual values cannot support factual charts or disqualify native values on
   const native = sources[0].content;
   const visual = '[视觉识别 待核]\nRevenue: 550 and 560.';
   const mixed = [
-    { ...sources[0], content: '[PDF 第 8 页]\n' + native + '\n' + visual },
+    {
+      ...sources[0],
+      metadata: {
+        ...sources[0].metadata,
+        verifiedFigures: [receipt(line, native, 8)],
+      },
+      content: '[PDF 第 8 页]\n' + native + '\n' + visual,
+    },
   ];
   const altered = { ...line, series: [{ type: 'bar', data: [1200.5, 560] }] };
   assert.ok(parseChart(JSON.stringify(line), mixed).data);
@@ -491,13 +487,13 @@ test('a visually transcribed grid stays a table and is never converted into comp
     '情景预测，单位：亿元。\n|情景|2025|2026|\n|---|---|---|\n|悲观|1|2|\n|基准|2|3|\n|乐观|3|4|';
   assert.equal(
     blocks(prepareAnswerMarkdown(table, [], false).markdown).length,
-    1,
+    0,
   );
   const source = { metadata: { method: 'vision' }, content: '[视觉识别 待核]' };
   assert.equal(prepareAnswerMarkdown(table, [source], false).markdown, table);
 });
 
-test('electric charts match energy quantities and never substitute power, dates or visual estimates', () => {
+test('energy quantities, dates or visual estimates never authorize a chart without a receipt', () => {
   const rows = 'North | Q1 | 12.5 | TWh\nSouth | Q2 | 14 | TWh';
   const check = (unit, values, content = rows) =>
     parseChart(
@@ -508,14 +504,14 @@ test('electric charts match energy quantities and never substitute power, dates 
       }),
       [{ content, metadata: {} }],
     );
-  assert.ok(check('TWh', [12.5, 14]).data);
-  assert.ok(check('用电量（亿千瓦时）', [125, 140]).data);
+  assert.ok(check('TWh', [12.5, 14]).error);
+  assert.ok(check('用电量（亿千瓦时）', [125, 140]).error);
   assert.ok(check('TW', [12.5, 14]).error);
   assert.ok(check('GWh', [12.5, 14]).error);
   assert.ok(check('TWh', [12.5, 14], '[视觉识别 待核]\n' + rows).error);
   const batch =
     'Batch: A-317 | Date: 2025-06 | Capacity: 48.75 MWh | Change: -3.2%\nCapacity: 50 MWh';
-  assert.ok(check('MWh', [48.75, 50], batch).data);
+  assert.ok(check('MWh', [48.75, 50], batch).error);
   assert.ok(check('MWh', [317, 50], batch).error);
   assert.ok(check('MW', [48.75, 50], batch).error);
 });

@@ -39,9 +39,10 @@ test('literal and indexed source quotes are restricted to the selected web parag
     sources,
     audit.targets,
   );
-  const token = JSON.parse(loc.numberedEvidence).content.match(
-    /(@q\d+) 西区/,
-  )[1];
+  const { content, locations } = JSON.parse(loc.numberedEvidence);
+  const { token } = locations.find((l) =>
+    content.slice(l.start, l.end).startsWith('西区'),
+  );
   for (const quote of [last, token]) {
     const review = {
       chapterChecks: [{ finance: finance(quote) }],

@@ -5,17 +5,16 @@ import type SessionManager from '@/lib/session';
 import type { Chunk, ResearchBlock, ResearchBlockSubStep } from '@/lib/types';
 import type { SearchAgentConfig } from '../../../types';
 import Scraper from '@/lib/scraper';
-import { readingStatus, readReportEvidence } from './originals.ts';
+import { createDispatchFilter, isEmbeddedPreview } from './webQuality.ts';
 import {
-  createDispatchFilter,
-  statisticalReadingQuery,
-  unusablePage,
-} from './webQuality.ts';
+  readingStatus,
+  readReportCandidate,
+  type ReportCandidate,
+} from './originals.ts';
 import {
   isWebUrl,
   mixSources,
   rankSnippets,
-  readEvidence,
   snippets,
   sourceKey,
 } from './evidence';
@@ -73,11 +72,6 @@ export async function executeSearch(input: SearchInput): Promise<Chunk[]> {
   if (!queries.length) throw new Error('Invalid research action');
   const started = Date.now();
   const batchId = crypto.randomUUID();
-  const prior = report
-    ? researchBlock.data.subSteps.flatMap((step) =>
-        step.type === 'searching' ? step.searching : [],
-      )
-    : [];
   traceEvent('search.batch', {
     batchId,
     researchBlockId: researchBlock.id,
@@ -113,20 +107,17 @@ export async function executeSearch(input: SearchInput): Promise<Chunk[]> {
       if (isWebUrl(item.metadata.url)) known.add(sourceKey(item.metadata.url));
     }
   }
-  const retain = report && mode === 'quality';
   const cached = new Set<string>();
-  const eligible = retain
-    ? groups.map((group) =>
-        group.filter((item) => {
-          const status = readingStatus(input.session, item);
-          if (status === 'skip') return false;
-          const key = sourceKey(item.metadata.url);
-          if (status === 'cached') cached.add(key);
-          if (status !== 'new') known.delete(key);
-          return true;
-        }),
-      )
-    : groups;
+  const eligible = groups.map((group) =>
+    group.filter((item) => {
+      const status = readingStatus(input.session, item);
+      if (status === 'skip') return false;
+      const key = sourceKey(item.metadata.url);
+      if (status === 'cached') cached.add(key);
+      if (status !== 'new') known.delete(key);
+      return true;
+    }),
+  );
   // A cached reread costs no download and may yield no new passages. Do not
   // let it crowd out the original number of fallback URL candidates.
   let fresh = 0;
@@ -146,78 +137,75 @@ export async function executeSearch(input: SearchInput): Promise<Chunk[]> {
     readLimit,
     sources: found.map((item) => item.metadata.url),
   });
-  const budget = { speed: 1600, balanced: 2600, quality: 4000 }[mode];
-  const excerpts: Chunk[] = [];
+  const selected: ReportCandidate[] = [];
   const duplicate = createDispatchFilter();
   let cursor = 0;
   // Keep refilling empty report slots within the same bounded candidate pool.
   // A failure in the second wave does not exhaust the remaining candidates.
   for (
     let wave = 1;
-    (retain || wave <= 2) &&
-    cursor < found.length &&
-    excerpts.length < readLimit;
+    cursor < found.length && selected.length < readLimit;
     wave++
   ) {
-    const targets = found.slice(cursor, cursor + readLimit - excerpts.length);
+    const targets = found.slice(cursor, cursor + readLimit - selected.length);
     cursor += targets.length;
     record({ id: crypto.randomUUID(), type: 'reading', reading: targets });
     const reads = await Promise.all(
       targets.map(async (item) => {
         const readStarted = Date.now();
         let reason: string | undefined;
-        const readingQuery = prior.length
-          ? statisticalReadingQuery(item.metadata, prior)
-          : item.metadata.query;
-        const read = (url: string) =>
-          Scraper.scrape(url, input.session, retain);
+        const read = (url: string) => Scraper.scrape(url, input.session);
         const failed = (failure: string) => {
           reason = failure;
         };
-        const result = retain
-          ? await readReportEvidence(
-              input.session,
-              item,
-              read,
-              budget,
-              readingQuery,
-              failed,
-            )
-          : await readEvidence(item, read, budget, readingQuery, failed);
+        const candidate = await readReportCandidate(
+          input.session,
+          item,
+          read,
+          failed,
+        );
         return {
           item,
-          result,
+          candidate,
           reason,
-          readingQuery,
           durationMs: Date.now() - readStarted,
         };
       }),
     );
     // Decide in ranked order, not download order. A wrapper or a syndicated
     // copy leaves its slot open for another candidate in the next wave.
-    for (const { item, result, reason, readingQuery, durationMs } of reads) {
-      const skip =
-        report && result
-          ? ((retain ? undefined : unusablePage(result)) ??
-            (duplicate(result) ? 'duplicate' : undefined))
-          : reason;
+    const available = reads.flatMap(({ candidate }) =>
+      candidate && !candidate.delivered() ? [candidate.result] : [],
+    );
+    for (const { item, candidate, reason, durationMs } of reads) {
+      const result = candidate?.result;
+      let skip = reason;
+      if (candidate?.delivered()) skip = 'unchanged';
+      if (!skip && result && report) {
+        if (isEmbeddedPreview(result, available)) skip = 'preview';
+        else if (duplicate(result)) skip = 'duplicate';
+      }
+      if (!skip && candidate) selected.push(candidate);
       traceEvent('search.evidence', {
         batchId,
         wave,
         url: item.metadata.url,
         query: item.metadata.query,
-        // A statistical release may need the series named in a previous
-        // query. Record the exact local input so replays select the same rows.
-        ...(readingQuery !== item.metadata.query && { readingQuery }),
         durationMs,
         cached: cached.has(sourceKey(item.metadata.url)),
-        maxChars: budget,
         excerptCharacters: result?.content.length,
         reason: skip,
         result: skip ? undefined : result,
       });
-      if (!skip && result) excerpts.push(result);
     }
+  }
+  // A later wave can still throw, leaving this search with no delivered
+  // results. Commit the selected originals only after all reads succeed.
+  const excerpts: Chunk[] = [];
+  for (const candidate of selected) {
+    if (candidate.delivered()) continue;
+    candidate.accept();
+    excerpts.push(candidate.result);
   }
   traceEvent('search.batch.end', {
     batchId,

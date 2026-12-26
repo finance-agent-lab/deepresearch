@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { registerHooks } from 'node:module';
 import test from 'node:test';
-import { eq } from 'drizzle-orm';
+import { reportDigest } from '../src/lib/utils/reportIntegrity.ts';
+import { beginTurn } from '../src/lib/db/chatTurns.ts';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { messages } from '../src/lib/db/schema.ts';
 import SessionManager from '../src/lib/session.ts';
@@ -39,15 +40,17 @@ hooks.deregister();
 function conversation(t) {
   const db = drizzle(':memory:', { schema: { messages } });
   t.after(() => db.$client.close());
-  db.$client.exec(`CREATE TABLE messages (
+  db.$client
+    .exec(`CREATE TABLE chats(id TEXT PRIMARY KEY,title TEXT,createdAt TEXT,sources TEXT,files TEXT); CREATE TABLE messages (
     id INTEGER PRIMARY KEY, messageId TEXT, chatId TEXT, backendId TEXT,
     query TEXT, optimizationMode TEXT, createdAt TEXT, errorMessage TEXT,
-    responseBlocks TEXT, status TEXT
+    responseBlocks TEXT, status TEXT,replacement TEXT
   )`);
   let searches = 0;
   return async function attempt({
     fail = false,
     publish = false,
+    refresh = false,
     change = {},
   } = {}) {
     const session = SessionManager.createSession();
@@ -76,6 +79,7 @@ function conversation(t) {
           searching: ['行业产量 ' + searches],
         });
         return {
+          intent: { policy: 'open' },
           widgetOutputs: [],
           searchResults: {
             findings: [],
@@ -88,13 +92,35 @@ function conversation(t) {
                 },
               },
             ],
-            report: { sections: ['产量', '销量'], limitations: [] },
+            report: {
+              intent: { policy: 'open' },
+              sections: ['产量', '销量'],
+              limitations: [],
+            },
           },
         };
       },
-      prepareAnswer({ draftState }, results) {
+      prepareAnswer({ draftState, onReportSources }, results) {
         incoming = structuredClone(draftState.groups);
         async function* write() {
+          if (refresh) {
+            const rows = results.searchFindings;
+            rows[0].metadata.verifiedFigures = [
+              { code: '旧', points: [{ index: 1, page: 0, quote: '原始' }] },
+            ];
+            onReportSources(rows);
+            rows[0].metadata.verifiedFigures = [];
+            rows.push({
+              content: '补查原文',
+              metadata: { evidenceType: 'excerpt' },
+            });
+            onReportSources(rows);
+            rows[1].metadata.verifiedFigures = [
+              { code: '新', points: [{ index: 1, page: 0, quote: '补查' }] },
+            ];
+            onReportSources(rows);
+            onReportSources(rows);
+          }
           if (fail) {
             draftState.groups.push('私有草稿 ' + (incoming.length + 1));
             if (publish) yield { contentChunk: '已公开的第一句' };
@@ -102,34 +128,60 @@ function conversation(t) {
               name: 'APIConnectionTimeoutError',
             });
           }
-          yield { contentChunk: '复核完成的正文' };
+          const contentChunk = '复核完成的正文';
+          const reportReview = '通过';
+          yield {
+            contentChunk,
+            additionalInfo: {
+              reportReview,
+              reportDigest: reportDigest(
+                contentChunk,
+                results.searchFindings,
+                reportReview,
+              ),
+            },
+          };
         }
         return { sources: results.searchFindings, answerStream: write() };
       },
     });
-    const run = new SearchAgent().searchAsync(session, {
-      chatId: 'chat',
-      messageId: 'message',
-      followUp: '比较产销量',
-      chatHistory: [{ role: 'user', content: '只研究国内市场' }],
-      config: {
-        llm: {},
-        mode: 'quality',
-        deepResearch: true,
-        modelKey: 'provider/model',
-        sources: ['web'],
-        fileIds: [],
-        systemInstructions: '',
+    const previous = db.select().from(messages).get()?.backendId;
+    const turn = beginTurn(
+      db,
+      session,
+      {
+        chatId: 'chat',
+        messageId: 'message',
+        content: change.followUp ?? '比较产销量',
+        replace: previous ? { target: previous, tail: previous } : undefined,
       },
-      ...change,
-    });
+      'deepResearch',
+      { files: [], sources: ['web'] },
+    );
+    const run = new SearchAgent().searchAsync(
+      session,
+      {
+        chatId: 'chat',
+        messageId: 'message',
+        followUp: '比较产销量',
+        chatHistory: [{ role: 'user', content: '只研究国内市场' }],
+        config: {
+          llm: { modelId: 'gpt-4o' },
+          mode: 'quality',
+          deepResearch: true,
+          modelKey: 'provider/model',
+          sources: ['web'],
+          fileIds: [],
+          systemInstructions: '',
+        },
+        ...change,
+      },
+      turn,
+    );
     if (fail) {
       await assert.rejects(run, { name: 'APIConnectionTimeoutError' });
       // The chat route records the failure after searchAsync rethrows it.
-      db.update(messages)
-        .set({ status: 'error', responseBlocks: session.getAllBlocks() })
-        .where(eq(messages.backendId, session.id))
-        .run();
+      turn.fail('timed out');
       session.emit('error', { data: 'timed out' });
     } else await run;
 
@@ -143,9 +195,24 @@ function conversation(t) {
       JSON.stringify([saved, live]),
       /evidenceTraceId|evidenceSessionId/,
     );
-    return { session, trace, events, incoming, searches };
+    return { session, trace, events, incoming, searches, live };
   };
 }
+
+test('chart approvals and new originals update the same live source without resending previous documents', async (t) => {
+  const { session, live } = await conversation(t)({ refresh: true });
+  const sources = session.getAllBlocks().filter((b) => b.type === 'source');
+  assert.equal(sources.length, 1);
+  const block = sources[0];
+  assert.equal(block.data.length, 2);
+  assert.deepEqual(block.data[0].metadata.verifiedFigures, []);
+  assert.equal(block.data[1].metadata.verifiedFigures[0].code, '新');
+  const patches = live.filter(([, e]) => e.blockId === block.id);
+  assert.equal(patches.length, 3);
+  assert.equal(patches[0][1].patch[0].value[0].code, '旧');
+  assert.equal(JSON.stringify(live).split('原始资料 1').length, 2);
+  assert.equal(JSON.stringify(live).split('补查原文').length, 2);
+});
 
 for (const [failures, label] of [
   [1, 'one interruption'],
@@ -175,7 +242,11 @@ for (const [failures, label] of [
           groups: i,
           queries: ['行业产量 1'],
           sources: 1,
-          report: { sections: ['产量', '销量'], limitations: [] },
+          report: {
+            intent: { policy: 'open' },
+            sections: ['产量', '销量'],
+            limitations: [],
+          },
         },
         ...(fail
           ? [{ name: 'report.interrupted', ...origin, groups: i + 1 }]
@@ -196,6 +267,7 @@ for (const [failures, label] of [
       'source',
       'researchComplete',
       'text',
+      'reportReview',
       'end',
     ]);
   });

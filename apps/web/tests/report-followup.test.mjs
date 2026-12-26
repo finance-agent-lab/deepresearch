@@ -1,3 +1,19 @@
+import {
+  fixtureInput,
+  requiredBody,
+  fixtureBrief,
+  intent,
+  checked,
+} from './research-fixtures.mjs';
+const researchReport = (session, input, ...args) =>
+  runresearchReport(session, fixtureInput(input), ...args);
+const prepareAnswer = (input, results, widgets = []) =>
+  runprepareAnswer(
+    fixtureInput(input),
+    results,
+    widgets,
+    results?.report?.intent ?? intent(input.decision),
+  );
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { registerHooks } from 'node:module';
@@ -5,18 +21,15 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { zodResponseFormat } from 'openai/helpers/zod';
-import { validateDesign } from '../src/lib/agents/search/reportDesign.ts';
+import {
+  validateDesign,
+  initialPlanIssue,
+} from '../src/lib/agents/search/reportDesign.ts';
 import {
   followupFor,
-  localReading,
   readRequests,
 } from '../src/lib/agents/search/reportFollowup.ts';
-import {
-  chapterFocus,
-  focusEvidence,
-} from '../src/lib/agents/search/reportFocus.ts';
-import { evidenceContext } from '../src/lib/agents/search/evidence.ts';
-import { figurePassages } from '../src/lib/agents/search/reportFigures.ts';
+import { publicFollowup } from '../src/lib/agents/search/reportQueries.ts';
 import { readReportEvidence } from '../src/lib/agents/search/researcher/actions/search/originals.ts';
 const root = mkdtempSync(join(tmpdir(), 'vane-reopen-'));
 const prior = process.env.DATA_DIR;
@@ -42,9 +55,10 @@ const hooks = registerHooks({
     return next(s, c);
   },
 });
-const { researchReport, validateCoverage } =
+const { researchReport: runresearchReport, validateCoverage } =
   await import('../src/lib/agents/search/reportResearch.ts');
-const { prepareAnswer } = await import('../src/lib/agents/search/answer.ts');
+const { prepareAnswer: runprepareAnswer } =
+  await import('../src/lib/agents/search/answer.ts');
 hooks.deregister();
 const first = '路面观测比较了同一时段遮阴区与无遮阴区的表面温度。';
 const extra = '传感器另外测量了同一街段的风速，林下的风速较低。';
@@ -80,8 +94,13 @@ const plan = {
     chapters: [chapter],
   },
 };
-function request(llm, followUp = '## 路面温度\n纯文字') {
+function request(
+  llm,
+  followUp = '## 路面温度\n纯文字',
+  decision = { ...requiredBody('路面温度'), textOnly: true },
+) {
   return {
+    decision,
     config: {
       llm,
       deepResearch: true,
@@ -167,7 +186,7 @@ test('adapt a generated outline to evidence, preserve chapter indices and label 
   };
   const { report } = await researchReport(
     session(),
-    request(llm, '分析路树降温的依据'),
+    request(llm, '分析路树降温的依据', {}),
     async () => result([source(first)]),
   );
   assert.deepEqual(report.sections, ['实测', '基准', '风速差异', '外推']);
@@ -177,7 +196,7 @@ test('adapt a generated outline to evidence, preserve chapter indices and label 
   );
   assert.match(report.sectionEvidence[2].gap, /缺少独立/);
 });
-test('deep writer reopens a complete original within a links-only task and verifies the revision against the new stable ID', async () => {
+test('deep writer sees the end of a complete links-only original immediately under one stable ID', async () => {
   const job = session();
   let reads = 0,
     drafts = 0,
@@ -185,12 +204,21 @@ test('deep writer reopens a complete original within a links-only task and verif
   const llm = {
     async generateObject({ messages, schema }) {
       if (schema.shape.sections) return plan;
+      if (schema.shape.checkedLines)
+        return {
+          checkedLines: JSON.parse(
+            messages[1].content.split('\n')[0],
+          ).lines.map((l) => l.line),
+          quantities: [],
+          problems: [],
+        };
       if (schema.shape.coverage) return review;
       if (schema.shape.synthesis)
         return {
           facts: [
             {
               subject: '道路',
+              quote: first,
               metric: '地表温度',
               sourceIndex: 1,
               passageIndex: 1,
@@ -226,7 +254,6 @@ test('deep writer reopens a complete original within a links-only task and verif
             claim: '同一时段有树荫与没有树荫的区域配对',
             quote: first,
           },
-          { id: 2, line: 3, claim: '林下的风速较低', quote: extra },
         ],
         chapterChecks: [
           {
@@ -250,27 +277,31 @@ test('deep writer reopens a complete original within a links-only task and verif
     },
     async *streamText({ messages }) {
       drafts++;
-      if (drafts === 1) {
-        assert.ok(!messages[0].content.includes(extra));
-        yield {
-          contentChunk:
-            '## 路面温度\n\n地表温度可以同时比较，但缺少风速[1]。\n\n[[RESEARCH 1 1 传感器 林下 风速]]',
-        };
-        return;
-      }
-      assert.ok(messages[0].content.includes(extra));
-      assert.ok(messages[0].content.includes('"index":2'));
+      const block = drafts % 2 === 1 ? 1 : 2;
+      assert.match(
+        messages.at(-1).content,
+        new RegExp('only block ' + block + ' of 2'),
+      );
+      assert.equal(messages[0].content.split(extra).length, 2);
+      assert.ok(!messages[0].content.includes('"index":2'));
       yield {
         contentChunk: [
           '## 路面温度',
-          '测量对象是地表温度。记录将同一时段有树荫与没有树荫的区域配对[1]。林下的风速较低[2]。比较时间一致可以减少日照随时段变化带来的干扰，不能排除测点材质的差异。',
+          '测量对象是地表温度。记录将同一时段有树荫与没有树荫的区域配对[1]。林下的风速较低[1]。比较时间一致可以减少日照随时段变化带来的干扰，不能排除测点材质的差异。',
           '即使两处路面受热程度不同，也不能把它直接解释为行人体感改善。树冠会改变入射辐射，行人实际承受的热量还取决于周围气流和湿度。若要区分这些解释，应同步测量同高度的辐射与风速，比较植树前后相似街段的变动。',
-        ].join('\n\n'),
+        ]
+          .slice(block === 1 ? 0 : 2, block === 1 ? 2 : 3)
+          .join('\n\n'),
       };
     },
   };
   const input = {
-    ...request(llm, '## 路面温度\n纯文字，仅参考以下链接 ' + url),
+    ...request(llm, '## 路面温度\n纯文字，仅参考以下链接 ' + url, {
+      ...requiredBody('路面温度'),
+      textOnly: true,
+      policy: 'links',
+      approvedLinks: [url],
+    }),
     onReportSources(s) {
       updates++;
       assert.equal(s.length, 2);
@@ -278,38 +309,54 @@ test('deep writer reopens a complete original within a links-only task and verif
   };
   const research = await researchReport(job, input, async (_, name) => {
     assert.equal(name, 'scrape_url');
-    const original = await readReportEvidence(
-      job,
-      source(first),
-      async () => {
-        reads++;
-        return {
-          title: '成对观测记录',
-          content:
-            first +
-            '\n' +
-            Array.from(
-              { length: 45 },
-              (_, i) => '街区' + i + '路面观测记录。'.repeat(24),
-            ).join('\n') +
-            '\n' +
-            extra,
-        };
-      },
-      4000,
-      '路面温度',
-    );
-    assert.ok(!original.content.includes(extra));
+    const original = await readReportEvidence(job, source(first), async () => {
+      reads++;
+      return {
+        title: '成对观测记录',
+        content:
+          first +
+          '\n' +
+          Array.from(
+            { length: 45 },
+            (_, i) => '街区' + i + '路面观测记录。'.repeat(24),
+          ).join('\n') +
+          '\n' +
+          extra,
+      };
+    });
+    assert.ok(original.content.includes(extra));
     return result([original]);
   });
   const { sources, answerStream } = prepareAnswer(input, research, []);
   const chunks = await Array.fromAsync(answerStream);
-  assert.equal(chunks.length, 1);
-  assert.match(chunks[0].contentChunk, /林下的风速较低\[2\]/);
-  assert.doesNotMatch(chunks[0].contentChunk, /RESEARCH/);
-  assert.deepEqual([reads, drafts, updates], [1, 2, 1]);
+  assert.equal(chunks.length, 2);
+  const final = chunks.map((c) => c.contentChunk).join('');
+  assert.match(final, /林下的风速较低\[1\]/);
+  assert.doesNotMatch(final, /RESEARCH|缺少风速|缺少实测/);
+  assert.deepEqual([reads, drafts, updates], [1, 2, 0]);
   assert.deepEqual(research.searchFindings, sources);
-  assert.equal(sources[0].metadata.url, sources[1].metadata.url);
+  assert.equal(sources.length, 1);
+});
+
+test('public gap retrieval preserves all authorized terms in order or sends nothing', () => {
+  const used = new Set(['甲 收购 乙', '并购 交易 2024 2025', '气象局 风速']);
+  const build = publicFollowup(used);
+  const anchor = '投资 备忘录';
+  for (const requested of ['甲 收购 乙 2024 交易', '乙 收购 甲 2025 交易']) {
+    const query = anchor + ' ' + requested;
+    assert.deepEqual(build(anchor, requested), { query });
+    assert.deepEqual(build(anchor, query), { query });
+  }
+  used.add('未获批准');
+  for (const keyword of ['气象', '未获批准', '不含', '私密']) {
+    assert.deepEqual(build(anchor, '风速 ' + keyword), {
+      reason: 'outside_public_vocabulary',
+    });
+  }
+  assert.deepEqual(build('甲'.repeat(119), '风速'), { reason: 'too_long' });
+  assert.deepEqual(build(anchor, '风速 password＝value'), {
+    reason: 'sensitive_or_link',
+  });
 });
 
 test('public gap retrieval dispatches only planned keywords, appends novel evidence once and respects the request budget', async () => {
@@ -351,12 +398,15 @@ test('public gap retrieval dispatches only planned keywords, appends novel evide
     [],
   );
   assert.equal(calls.length, previous);
-  const added = await run([need], searchFindings);
+  assert.deepEqual(await run([need], searchFindings), []);
+  assert.equal(calls.length, previous);
+  const authorized = { ...need, query: '风速' };
+  const added = await run([authorized], searchFindings);
   assert.equal(calls.length, previous + 1);
   assert.ok(!calls.flat().join('').includes('私密'));
-  assert.match(calls.at(-1)[0], /风速/);
+  assert.deepEqual(calls.at(-1), ['公园 降温 风速']);
   assert.equal(added[0].content, extra);
-  assert.deepEqual(await run([need], searchFindings), []);
+  assert.deepEqual(await run([authorized], searchFindings), []);
   assert.deepEqual(
     await run([{ ...need, query: '降温对照' }], [...searchFindings, ...added]),
     [],
@@ -374,14 +424,21 @@ test('a draft cannot create a task capability or send full private text to a sea
     plan.sections,
     1,
   );
-  assert.deepEqual(requests, [
-    { sourceIndex: 1, sectionIndex: 1, query: chapter.query },
-  ]);
+  assert.deepEqual(requests, []);
   assert.equal(
     readRequests('初稿\n[[RESEARCH 1 1 风速]]', plan, plan.sections, 1)
       .requests[0].query,
     '风速',
   );
+  for (const draft of [
+    '初稿\n[[RESEARCH 1 1 ' + '样本'.repeat(51) + ']]',
+    '初稿\n[[RESEARCH 1 1 风速]]\n[[RESEARCH 1 1 温度]]\n[[RESEARCH 1 1 风向]]',
+  ]) {
+    assert.deepEqual(readRequests(draft, plan, plan.sections, 1), {
+      requests: [],
+      content: draft,
+    });
+  }
   assert.equal(followupFor(structuredClone(plan)), undefined);
   const input = request(
     {
@@ -391,6 +448,7 @@ test('a draft cannot create a task capability or send full private text to a sea
     },
     '## 路面温度\n仅基于附件，纯文字',
   );
+  input.decision.policy = 'local';
   input.config.fileIds = ['f'];
   const { report } = await researchReport(session(), input, async (_, name) => {
     assert.equal(name, 'uploads_search');
@@ -402,63 +460,6 @@ test('a draft cannot create a task capability or send full private text to a sea
     ]);
   });
   assert.equal(followupFor(report), undefined);
-});
-test('passage windows do not discard a short final qualification or split a decimal', () => {
-  const line = '温'.repeat(350) + '123.45度的说法尚未证实。';
-  const rows = figurePassages(source(line));
-  assert.equal(rows.map((r) => r.text).join(''), line);
-  assert.ok(rows.some((r) => r.text.includes('123.45')));
-});
-test('focused requests preserve whole assigned and conflicting originals, stable numbering and earlier premises', () => {
-  const originals = Array.from({ length: 8 }, (_, i) =>
-    source('标题' + i + '\n' + '一段材料。'.repeat(190) + i, i),
-  );
-  originals[5].metadata.evidenceRole = 'conflict';
-  const context = evidenceContext(originals);
-  const ref = (n) => ({
-    sourceIndex: n,
-    quote: originals[n - 1].content.slice(0, 20),
-  });
-  const sections = [1, 2, 3, 4, 5, 6, 7].map((n) => ({
-    section: '章' + n,
-    gap: '',
-    supporting: [ref(n)],
-    counter: [],
-  }));
-  sections[0].supporting.push(ref(3));
-  sections[2].counter.push(ref(5));
-  const selection = chapterFocus(
-    context,
-    originals,
-    sections,
-    [sections[0], sections[2]],
-    [2],
-    [4],
-    '~~~\n误导性数据[3]。\n~~~\n先前论据[3]。',
-  );
-  assert.deepEqual(
-    selection.reserveFor.map((x) => x.section),
-    ['章3'],
-  );
-  assert.deepEqual(
-    selection.directory.map((r) => r.index),
-    [7],
-  );
-  assert.deepEqual(selection.earlier, ['先前论据[3]。']);
-  const getIds = (c) =>
-    c
-      .split('\n')
-      .map(JSON.parse)
-      .map((r) => {
-        assert.equal(originals[r.index - 1].content, r.content);
-        return r.index;
-      });
-  assert.deepEqual(getIds(selection.context), [1, 2, 3, 4, 5, 6, 8]);
-  assert.deepEqual(
-    getIds(focusEvidence(context, [sections[2]], '论据[2]。')),
-    [2, 3, 5, 6],
-  );
-  assert.equal(focusEvidence(context, [], '未知[99]。'), context);
 });
 test('a repeated quote or unreadable transcription cannot close a second question', () => {
   const rows = [1, 2].map((n) => ({
@@ -475,39 +476,6 @@ test('a repeated quote or unreadable transcription cannot close a second questio
   assert.equal(validate(), undefined);
   items[0].metadata.unverified = true;
   assert.match(validate(), /Section 1/);
-});
-test('an unsent candidate is still in the library, and a specified original accepts generic table labels', async () => {
-  const job = session();
-  const match = '年度数据列出不同测点的风速分布，林下风速较低。';
-  const item = await readReportEvidence(
-    job,
-    source(first, 33),
-    async () => ({
-      title: '风速记录',
-      content:
-        first +
-        '\n' +
-        Array.from(
-          { length: 45 },
-          (_, i) => '街区' + i + '路面观测记录。'.repeat(24),
-        ).join('\n') +
-        '\n' +
-        match,
-    }),
-    4000,
-    '路面温度',
-  );
-  assert.ok(!item.content.includes(match));
-  const others = Array.from({ length: 32 }, (_, i) => source(first, i));
-  const all = [[...others, item]];
-  assert.ok(
-    localReading(job, others, all, 0, '风速记录', 8500).content.includes(match),
-  );
-  assert.ok(
-    localReading(job, [item], all, 1, '年度 数据', 8500).content.includes(
-      match,
-    ),
-  );
 });
 test('a supplemental timeout keeps earlier findings, whereas an invalid tool response stops the report', async () => {
   const llm = {
@@ -535,7 +503,7 @@ test('a supplemental timeout keeps earlier findings, whereas an invalid tool res
     );
     late = true;
     const lookup = followupFor(report)(
-      [{ sectionIndex: 1, sourceIndex: 0, query: '风速 分布' }],
+      [{ sectionIndex: 1, sourceIndex: 0, query: '风速' }],
       searchFindings,
     );
     if (error) assert.deepEqual(await lookup, []);
@@ -563,4 +531,65 @@ test('two consecutive audits of the same lead stop repetitive rounds despite new
   assert.equal(audits, 3);
   assert.equal(calls, 3);
   assert.equal(report.sectionEvidence[0].gap, '缺少风速');
+});
+
+test('a pre-retrieval plan cannot publish guessed measurements or reuse URL digits as evidence', () => {
+  const requests = [
+    '核对2024年用电量，来源 https://example.org/63821亿',
+    '比较旧假设 15％ 和 2,500 万元',
+  ];
+  for (const phrase of [
+    '用电量63821亿千瓦时',
+    '同比5.1%',
+    '提高了 5 个百分点',
+    '下降5%',
+    'spent $4,200',
+  ]) {
+    assert.match(initialPlanIssue([phrase], requests), /No source/);
+  }
+  assert.equal(
+    initialPlanIssue(
+      [
+        '核对2023年与2024年结构、ISO 12345、5G 和 15% 假设',
+        '核实2500万元的口径',
+      ],
+      requests,
+    ),
+    undefined,
+  );
+});
+
+test('a percentage conversion in the plan exempts only the scale factor of a ratio', () => {
+  const formula = '（2025年单票净利润÷2024年单票净利润－1）×100%';
+  for (const field of [
+    '变化率统一按“' + formula + '”复算',
+    'Compare (current value / prior value − 1) * 100 %',
+    '按有效件数 / 总件数 × １００％ 核算',
+    '复核（本期－上期）÷上期×100%',
+  ]) {
+    assert.equal(initialPlanIssue([field], ['核对变化率和占比']), undefined);
+  }
+  for (const field of [
+    '利润增长100%',
+    '核对（增长率）×100%',
+    '复算（本期÷上期－1）×99%',
+    '复算（本期÷上期－1）×100‰',
+    '复算（250万元÷上期金额－1）×100%',
+    '复算（增长5%的本期值÷上期－1）×100%',
+    formula + '=100%',
+    formula + '，预计增长3.5%',
+  ]) {
+    assert.match(initialPlanIssue([field], []), /No source/);
+  }
+  for (const request of [
+    formula,
+    '用比率 * 100 % 换算',
+    '按100%×（甲÷乙）计算',
+  ]) {
+    assert.match(
+      initialPlanIssue([formula, '增幅为100%'], [request]),
+      /No source/,
+    );
+  }
+  assert.equal(initialPlanIssue(['核对100%假设'], ['核对100%假设']), undefined);
 });

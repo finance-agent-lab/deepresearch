@@ -1,4 +1,3 @@
-import type { Finance } from './financialResearch';
 import type { ResearchDesign } from './reportDesign';
 import type z from 'zod';
 import type BaseLLM from '../../models/base/llm';
@@ -10,6 +9,8 @@ export type SearchSources = 'web' | 'discussions' | 'academic';
 export type ReportProgress = {
   stage: 'evidence' | 'figures' | 'draft' | 'rewrite' | 'review' | 'publish';
   group?: number;
+  block?: number;
+  blocks?: number;
   total: number;
 };
 
@@ -82,7 +83,9 @@ export type AdditionalConfig = {
 };
 
 export type ResearcherInput = {
-  policy?: 'open' | 'local' | 'links';
+  policy: 'open' | 'local' | 'links';
+  requirePublic: boolean;
+  approvedLinks: string[];
   chatHistory: ChatTurnMessage[];
   followUp: string;
   classification: ClassifierOutput;
@@ -94,25 +97,42 @@ export type SectionPassage = {
   quote: string;
   page?: number;
   needsReview?: boolean;
+  // A challenge is an instruction to re-evaluate a proposition. It does
+  // not assign a direction to the source, even within the same chapter.
+  challenge?: {
+    question: string;
+    scope: string;
+    proposition?: string;
+    historical?: boolean;
+  };
 };
 
 export type SectionEvidence = {
+  role?: import('./requestScope').RequestScope['headings'][number]['role'];
   section: string;
   gap: string;
   supporting: SectionPassage[];
   counter: SectionPassage[];
 };
 
+export type WritingScope = import('./reportIntent').ResearchIntent['writing'];
 export type ResearcherOutput = {
   findings: ActionOutput[];
   searchFindings: Chunk[];
   report?: {
     sections: string[];
-    forecastRequested: boolean;
     limitations: string[];
     sectionEvidence?: SectionEvidence[];
     design?: ResearchDesign;
-    finance?: Finance;
+    intent: import('./reportIntent').ResearchIntent;
+    analysis: import('./semanticCalculations').VerifiedAnalysis;
+    questions?: import('./reportQuestions').QuestionState[];
+    taskSections?: number[];
+    taskChildren?: number[];
+    taskEvidence?: import('./reportTasks').TaskEvidence[];
+    challengeSections?: number[];
+    challengeChildren?: number[];
+    challengeEvidence?: import('./reportChallengeEvidence').ChallengeEvidence[];
   };
 };
 
